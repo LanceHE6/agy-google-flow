@@ -4,12 +4,24 @@ import os from "node:os";
 import net from "node:net";
 import crypto from "node:crypto";
 import { spawn, execFileSync } from "node:child_process";
-import { chromium } from "playwright-core";
+import { chromium, request as playwrightRequest } from "playwright-core";
 
 const VIEWPORT = { width: 1280, height: 800 };
 const DEFAULT_IDLE_TIMEOUT_MS = 5 * 60 * 1000;
 const FALLBACK_USER_AGENT =
   "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36";
+
+export function sanitizeErrorMessage(msg = "") {
+  let text = String(msg || "");
+  const callLogIdx = text.indexOf("Call log:");
+  if (callLogIdx !== -1) {
+    text = text.slice(0, callLogIdx).trim();
+  }
+  text = text
+    .replace(/(cookie|authorization|x-goog-api-key)\s*:\s*[^\r\n]+/gi, "$1: [REDACTED]")
+    .replace(/\b(__Secure-[A-Z0-9_-]+|OSID|SID|HSID|SSID|APISID|SAPISID|SIDCC|NID)=[^;\s]+/gi, "$1=[REDACTED]");
+  return text.slice(0, 400).trim() || "请求失败";
+}
 
 export class FlowBrowserError extends Error {
   constructor(code, message, details = null) {
@@ -1441,6 +1453,45 @@ export class FlowBrowserManager {
     });
   }
 
+  async downloadMedia(page, url, { timeoutMs = 90000, retries = 2 } = {}) {
+    const effectiveProxy = this._activeProxy || resolveProxyServer(this.store.getState().settings.proxyServer || "");
+    const userAgent = await page.evaluate(() => navigator.userAgent).catch(() => FALLBACK_USER_AGENT);
+    const storageState = this.context
+      ? await this.context.storageState().catch(() => undefined)
+      : undefined;
+
+    const reqCtx = await playwrightRequest.newContext({
+      proxy: effectiveProxy ? { server: effectiveProxy } : undefined,
+      storageState,
+      userAgent: normalizeUserAgent(userAgent),
+      ignoreHTTPSErrors: false,
+    });
+
+    let lastErr = null;
+    try {
+      for (let attempt = 0; attempt <= retries; attempt++) {
+        try {
+          const resp = await reqCtx.get(url, { timeout: timeoutMs });
+          const status = resp.status();
+          const headers = resp.headers();
+          const body = await resp.body();
+          return { ok: resp.ok(), status, headers, body };
+        } catch (err) {
+          lastErr = err;
+          if (attempt < retries) {
+            await new Promise((r) => setTimeout(r, 1200 * (attempt + 1)));
+          }
+        }
+      }
+      throw new FlowBrowserError(
+        "DOWNLOAD_FAILED",
+        `媒体下载请求失败: ${sanitizeErrorMessage(lastErr?.message || lastErr)}`
+      );
+    } finally {
+      await reqCtx.dispose().catch(() => {});
+    }
+  }
+
   async syncProjectMedia({ projectId = "", limit = 30 } = {}) {
     const maxItems = Math.max(1, Math.min(100, Math.round(Number(limit) || 30)));
     return this.runExclusive(async () => {
@@ -1573,13 +1624,13 @@ export class FlowBrowserManager {
           continue;
         }
         try {
-          const resp = await context.request.get(item.url, { timeout: 45000 });
-          if (!resp.ok()) {
+          const resp = await this.downloadMedia(page, item.url, { timeoutMs: 60000, retries: 1 });
+          if (!resp.ok) {
             failedCount += 1;
             continue;
           }
-          const ct = (resp.headers()["content-type"] || "").toLowerCase();
-          const body = await resp.body();
+          const ct = (resp.headers["content-type"] || "").toLowerCase();
+          const body = resp.body;
           if (!body || body.length === 0) {
             failedCount += 1;
             continue;

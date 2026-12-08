@@ -1117,16 +1117,14 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
     for (let idx = 0; idx < mediaUrls.length; idx++) {
       assertNotAborted(signal);
       const url = mediaUrls[idx];
-      const resp = await context.request.get(url, { timeout: 60000 }).catch((err) => {
-        throw new FlowBrowserError("DOWNLOAD_FAILED", `媒体下载请求失败: ${err.message}`);
-      });
-      if (!resp.ok()) {
+      const resp = await browserMgr.downloadMedia(page, url, { timeoutMs: 90000, retries: 2 });
+      if (!resp.ok) {
         throw new FlowBrowserError(
           "DOWNLOAD_FAILED",
-          `媒体下载返回 HTTP ${resp.status()} (${url})`
+          `媒体下载返回 HTTP ${resp.status}`
         );
       }
-      const headers = resp.headers();
+      const headers = resp.headers || {};
       const contentType = headers["content-type"] || "";
       if (job.mode === "video" && contentType && !contentType.toLowerCase().includes("video/")) {
         throw new FlowBrowserError(
@@ -1134,7 +1132,7 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
           `视频下载返回非视频 MIME 类型: ${contentType}`
         );
       }
-      const body = await resp.body();
+      const body = resp.body;
       if (!body || body.length === 0) {
         throw new FlowBrowserError("DOWNLOAD_FAILED", "下载到的媒体文件内容为空。");
       }
