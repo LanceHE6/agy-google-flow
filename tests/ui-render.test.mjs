@@ -675,7 +675,7 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
       await frame.locator("#btn-toggle-settings-drawer").click();
       await frame.locator("#settings-drawer").waitFor({ state: "visible" });
       await frame.locator("#cfg-proxy").fill("http://127.0.0.1:7890");
-      await frame.locator("#cfg-max-credits").fill("150");
+      assert.equal(await frame.locator("#cfg-max-credits").count(), 0, "maxCredits setting should be removed");
       await frame.locator("#btn-save-settings").click();
       await frame.locator(".alert-banner").getByText("设置已保存。").waitFor({ state: "visible" });
       await frame.locator("#settings-drawer").waitFor({ state: "detached" });
@@ -715,12 +715,17 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
         assert.equal(inv.popoverOutOfBounds, null, `${vp.width}x${vp.height} params popover clipped: ${JSON.stringify(inv.popoverOutOfBounds)}`);
       }
 
-      // Switch to video mode inside params popover & verify resolution/duration controls fit cleanly
+      // Switch to video mode inside params popover & verify model-specific duration controls
       await frame.locator("#mode-video").click();
       await frame.locator("[data-select-resolution='720p']").waitFor({ state: "visible" });
+      assert.equal(await frame.locator("#duration-slider").count(), 0, "Veo 3.1 series must not show duration slider");
+      await frame.locator("#model-select").selectOption("Omni 1.2 Flash");
       await frame.locator("#duration-slider").waitFor({ state: "visible" });
       assert.equal(await frame.locator("#duration-slider").getAttribute("min"), "3");
       assert.equal(await frame.locator("#duration-slider").getAttribute("max"), "15");
+      await frame.locator("#model-select").selectOption("Omni 1.1 Flash");
+      await frame.locator("[data-select-duration='4']").waitFor({ state: "visible" });
+      await frame.locator("[data-select-duration='10']").waitFor({ state: "visible" });
       {
         const inv = await inspectFrameInvariants(contentFrame);
         assert.equal(inv.overflowX, false, `${vp.width}x${vp.height} video params popover caused overflow`);
@@ -963,6 +968,9 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
 
     await frame.locator("#mode-video").click();
     assert.equal(await frame.locator("#ratio-select").inputValue(), "16:9");
+    // Veo 3.1 has no duration control; Omni 1.2 Flash has 3-15s slider; Omni 1.1 Flash has 4/6/8/10s tabs
+    assert.equal(await frame.locator("#duration-slider").count(), 0);
+    await frame.locator("#model-select").selectOption("Omni 1.2 Flash");
     await frame.locator("#duration-slider").waitFor({ state: "visible" });
     await frame.locator("#duration-slider").fill("12");
     await frame.locator("#duration-slider-value").getByText("12s").waitFor({ state: "visible" });
@@ -1017,25 +1025,13 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
     assert.deepEqual(genCall.params.arguments.referenceImagePaths, ["/tmp/flow-uploads/start-frame.png"]);
     assert.equal(genCall.params.arguments.endFramePath, "/tmp/flow-uploads/end-frame.png");
 
-    // Part B: canMessage === true exposes #btn-ai-generate and sends create_job + ui/message
-    await page.evaluate(() => {
-      window.__mcpCalls = [];
-      window.__setMockConfig({
-        capabilities: { message: {}, openLinks: {}, serverTools: {} },
-        context: { theme: "light", styles: { variables: {} } },
-      });
-      window.__mountStudio();
-    });
-    await frame.locator("#btn-ai-generate").waitFor({ state: "visible" });
+    // Part B: Verify auto-translate checkbox & AI polish button are removed and inline clear X works
+    assert.equal(await frame.locator("#translate-check").count(), 0, "auto-translate checkbox should be removed");
+    assert.equal(await frame.locator("#btn-ai-generate").count(), 0, "#btn-ai-generate should be removed");
     await frame.locator("#prompt-input").fill("赛博朋克猫武士");
-    await frame.locator("#btn-ai-generate").click();
-    await frame.locator(".alert-banner").getByText(/已发送至 AI 助手润色并生成/).waitFor({ state: "visible" });
-
-    const callsB = await page.evaluate(() => window.__mcpCalls);
-    assert.ok(callsB.some((c) => c.method === "tools/call" && c.params?.name === "create_job"));
-    const msgCall = callsB.find((c) => c.method === "ui/message");
-    assert.ok(msgCall);
-    assert.match(msgCall.params.content[0].text, /\[google-flow-action:generate\]/);
+    await frame.locator("#btn-clear-prompt").waitFor({ state: "visible" });
+    await frame.locator("#btn-clear-prompt").click();
+    assert.equal(await frame.locator("#prompt-input").inputValue(), "");
 
     assert.deepEqual(errors, []);
     await context.close();
@@ -1285,13 +1281,17 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
     await frame.locator("[data-media-path='/tmp/flow-outputs/g_missing.png']").getByText("文件不存在/已移除").waitFor({ state: "visible" });
     assert.ok(!previewCalls.some((c) => c.path === "/tmp/flow-outputs/g_missing.png"), "Must skip get_media_preview when out.exists === false");
 
-    // Empty completed job renders as status card with 复用参数 and 删除
+    // Empty completed job renders as status card with 复用 and 删除 (requires confirmation modal)
     await frame.locator("[data-job-card='job_g_empty']").getByText("任务已完成（暂无本地输出文件）").waitFor({ state: "visible" });
     await frame.locator("[data-job-card='job_g_empty'] [data-delete-job='job_g_empty']").click();
+    await frame.locator("#confirm-modal").waitFor({ state: "visible" });
+    await frame.locator("#btn-confirm-ok").click();
     await frame.locator("[data-job-card='job_g_empty']").waitFor({ state: "detached" });
 
-    // Clean stale missing-file output via delete_media
+    // Clean stale missing-file output via delete_media (requires confirmation modal)
     await frame.locator("[data-delete-media='/tmp/flow-outputs/g_missing.png']").click();
+    await frame.locator("#confirm-modal").waitFor({ state: "visible" });
+    await frame.locator("#btn-confirm-ok").click();
     await frame.locator("[data-media-path='/tmp/flow-outputs/g_missing.png']").waitFor({ state: "detached" });
 
     // Open image lightbox modal
@@ -1338,6 +1338,8 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
     await frame.locator(".alert-banner").getByText("/tmp/exports/custom_g_1.png").waitFor({ state: "visible" });
     await frame.locator("#lightbox-modal [data-open-path='/tmp/flow-outputs/g_1.png']").click();
     await frame.locator("#btn-lightbox-delete").click();
+    await frame.locator("#confirm-modal").waitFor({ state: "visible" });
+    await frame.locator("#btn-confirm-ok").click();
     await frame.locator("#lightbox-modal").waitFor({ state: "detached" });
     await frame.locator("[data-media-path='/tmp/flow-outputs/g_1.png']").waitFor({ state: "detached" });
 
@@ -1626,18 +1628,9 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
       const contentFrame = await frameHandle.contentFrame();
 
       await frame.locator("#active-queue-section").getByText("50%", { exact: true }).waitFor({ state: "visible" });
-      await frame.locator("[data-toggle-save-copy='/tmp/flow-outputs/poll_img.png']").click();
-      await frame.locator("#save-copy-input").focus();
-      await frame.locator("#save-copy-input").fill("/tmp/my-copy-1.png");
-
-      // Wait for next 2s poll tick (50% -> 70%) while #save-copy-input stays focused
+      // Verify download button exists on card and poll tick progresses cleanly
+      await frame.locator("[data-download-media='/tmp/flow-outputs/poll_img.png']").waitFor({ state: "visible" });
       await frame.locator("#active-queue-section").getByText("70%", { exact: true }).waitFor({ state: "visible", timeout: 4500 });
-      const cardSaveState = await contentFrame.evaluate(() => ({
-        activeId: document.activeElement?.id || "",
-        val: document.getElementById("save-copy-input")?.value || "",
-      }));
-      assert.equal(cardSaveState.activeId, "save-copy-input", "2s poll tick must preserve #save-copy-input focus");
-      assert.equal(cardSaveState.val, "/tmp/my-copy-1.png", "2s poll tick must preserve #save-copy-input value");
 
       // Open video lightbox (async 600ms video preview), immediately focus #lightbox-save-copy-input
       await frame.locator("[data-lightbox-path='/tmp/flow-outputs/poll_vid.mp4']").first().click();
@@ -1808,7 +1801,7 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
       await frame.locator(".sidebar-label").waitFor({ state: "visible" });
       await frame.locator(".gallery-meta-line").first().waitFor({ state: "visible" });
       await frame.locator("#active-queue-section .badge-accent").first().waitFor({ state: "visible" });
-      await frame.locator("#btn-ai-generate").waitFor({ state: "visible" });
+      assert.equal(await frame.locator("#btn-refresh-state").count(), 0, "Redundant topbar refresh button should be removed");
 
       // Add a reference image so .composer-ref-badge renders
       await frame.locator("#btn-popover-refs").click();
@@ -1816,10 +1809,6 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
       await frame.locator("#btn-add-ref").click();
       await frame.locator("#btn-close-popover").click();
       await frame.locator(".composer-ref-badge").waitFor({ state: "visible" });
-
-      // Open inline save-copy box so .save-copy-box .btn-primary renders
-      await frame.locator("[data-toggle-save-copy='/tmp/flow-outputs/c_1.png']").click();
-      await frame.locator(".save-copy-box .btn-primary").waitFor({ state: "visible" });
 
       const measureContrastAll = async () =>
         contentFrame.evaluate(() => {
@@ -1883,9 +1872,8 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
             ".sidebar-label",
             ".gallery-meta-line",
             ".credits-pill",
-            ".save-copy-box .btn-primary",
             ".badge-accent",
-            ".btn-secondary",
+            ".btn-tinted",
             ".composer-ref-badge",
           ];
           const ratios = {};
@@ -2057,11 +2045,11 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
       await page.keyboard.press("Escape");
       await frame.locator("#settings-drawer").waitFor({ state: "detached" });
 
-      // Enter key submission in gallery card #save-copy-input
-      await frame.locator("[data-toggle-save-copy='/tmp/flow-outputs/m3_1.png']").click();
-      await frame.locator("#save-copy-input").fill("/tmp/exports/enter_card.png");
-      await frame.locator("#save-copy-input").press("Enter");
-      await frame.locator(".alert-banner").getByText("/tmp/exports/enter_card.png").waitFor({ state: "visible" });
+      // Download button opens directory browser modal for choosing local save folder
+      await frame.locator("[data-download-media='/tmp/flow-outputs/m3_1.png']").click();
+      await frame.locator("#dir-browser-modal").waitFor({ state: "visible" });
+      await frame.locator("#btn-dir-confirm").click();
+      await frame.locator("#dir-browser-modal").waitFor({ state: "detached" });
 
       // Lightbox Prev/Next & ArrowLeft/ArrowRight navigation (3 existing items, excluding missing item)
       await frame.locator("[data-lightbox-path='/tmp/flow-outputs/m3_1.png']").first().click();
@@ -2117,9 +2105,9 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
           (c) =>
             c.method === "tools/call" &&
             c.params?.name === "save_media_copy" &&
-            c.params?.arguments?.targetPath === "/tmp/exports/enter_card.png"
+            c.params?.arguments?.sourcePath === "/tmp/flow-outputs/m3_1.png"
         ),
-        "Enter in #save-copy-input must call save_media_copy"
+        "Directory browser download confirm must call save_media_copy for m3_1.png"
       );
       assert.ok(
         calls.some(

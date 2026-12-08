@@ -735,22 +735,29 @@ body {
   color: var(--accent);
 }
 
-/* Floating Toast Container (#alert-slot) */
+/* Floating Toast Container (#alert-slot) — anchored above composer input */
+.composer-area-wrap {
+  position: relative;
+  flex-shrink: 0;
+}
+
 #alert-slot {
-  position: fixed;
-  top: 56px;
-  right: 16px;
-  z-index: 85;
-  max-width: min(400px, calc(100vw - 28px));
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(460px, calc(100% - 24px));
+  z-index: 65;
   pointer-events: none;
 }
 
 @media (max-width: 767px) {
   #alert-slot {
-    top: 86px;
-    left: 12px;
-    right: 12px;
-    max-width: none;
+    bottom: calc(100% + 6px);
+    left: 10px;
+    right: 10px;
+    transform: none;
+    width: auto;
   }
 }
 
@@ -2743,4 +2750,146 @@ select:focus {
   width: 100%;
   justify-content: center;
   margin-top: 2px;
+}
+
+/* Topbar Right User Avatar Pill */
+.user-account-pill {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px 3px 4px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-subtle);
+  color: var(--fg);
+  cursor: pointer;
+  max-width: 240px;
+  min-width: 0;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.user-account-pill:hover,
+.user-account-pill.active-toggle {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.user-avatar-img,
+.user-avatar-fallback {
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  object-fit: cover;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.user-avatar-fallback {
+  background: var(--accent-solid, var(--accent));
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+/* Inline Prompt Clear X */
+.prompt-input-wrap {
+  position: relative;
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+}
+
+.prompt-input-wrap textarea#prompt-input {
+  width: 100%;
+  padding-right: 26px;
+}
+
+.prompt-clear-x {
+  position: absolute;
+  right: 2px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  border: none;
+  background: var(--bg-subtle);
+  color: var(--fg-2);
+  font-size: 14px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.prompt-clear-x:hover:not(:disabled) {
+  background: var(--border-strong);
+  color: var(--fg);
+}
+
+.prompt-clear-x.is-hidden {
+  display: none;
+}
+
+@media (max-width: 560px) {
+  .composer-bar .prompt-input-wrap {
+    flex: 1 1 calc(100% - 44px);
+  }
+}
+
+/* Multi-select Checkbox on Gallery Cards */
+.gallery-card.is-selected {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.gallery-select-check {
+  position: absolute;
+  top: 6px;
+  left: 6px;
+  z-index: 4;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  border: 2px solid rgba(255, 255, 255, 0.85);
+  background: rgba(15, 18, 24, 0.65);
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.gallery-select-check.checked {
+  background: var(--accent-solid, var(--accent));
+  border-color: var(--accent-solid, var(--accent));
+}
+
+.gallery-overlay-badges.with-select {
+  left: 34px;
+}
+
+/* Delete Confirmation Dialog */
+.confirm-dialog {
+  max-width: 400px;
+}
+
+.confirm-message {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--fg);
+}
+
+/* Ensure confirm dialog & directory browser always stack above Lightbox */
+.modal-backdrop.modal-layer-top {
+  z-index: 120;
 }

@@ -750,7 +750,7 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
         }
       }
 
-      // Pre-submit credit guard using per-job maxCredits ?? settings.maxCreditsPerJob
+      // Pre-submit credit guard only when per-job maxCredits is explicitly specified
       await page.waitForTimeout(150);
       const { quote, warningVisible } = await readCreditQuoteFromOverlay(page);
       const maxCredits =
@@ -759,12 +759,12 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
         Number.isFinite(Number(job.maxCredits)) &&
         Number(job.maxCredits) >= 0
           ? Number(job.maxCredits)
-          : state.settings.maxCreditsPerJob ?? 100;
+          : null;
       const liveCredits = store.getAccount().credits;
 
       if (quote !== null) {
         estimatedCreditsCost = quote;
-        if (quote > maxCredits) {
+        if (maxCredits !== null && quote > maxCredits) {
           await closeSettingsOverlay(page);
           throw new FlowBrowserError(
             "CREDIT_CAP_EXCEEDED",

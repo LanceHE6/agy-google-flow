@@ -80,7 +80,7 @@ test("legacy state.json migration preserves auth, settings, and jobs while mergi
   assert.equal(state.settings.defaultVideoModel, "Veo 3.1 - Lite");
   assert.equal(state.settings.defaultDuration, 8);
   assert.equal(state.settings.defaultResolution, "720p");
-  assert.equal(state.settings.maxCreditsPerJob, 100);
+  assert.equal(state.settings.maxCreditsPerJob, null);
   assert.equal(state.settings.outputDir, path.join(dir, "custom-outputs"));
 
   assert.equal(state.jobs.length, 1);

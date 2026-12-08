@@ -1107,6 +1107,28 @@ export class FlowBrowserManager {
     }
 
     const currentAccount = this.store.getAccount();
+    let avatarDataUrl = currentAccount.avatarDataUrl || "";
+    try {
+      const avatarSrc = await page
+        .evaluate(() => {
+          const img =
+            document.querySelector('a[aria-label*="Google Account"] img, button[aria-label*="Google Account"] img, img[src*="googleusercontent.com/ogw"], img[src*="googleusercontent.com/a/"]');
+          return img?.currentSrc || img?.src || "";
+        })
+        .catch(() => "");
+      if (avatarSrc && /^https:\/\//i.test(avatarSrc)) {
+        const avResp = await this.downloadMedia(page, avatarSrc, { timeoutMs: 12000, retries: 0 }).catch(() => null);
+        if (avResp?.ok && avResp.body && avResp.body.length > 0 && avResp.body.length <= 128 * 1024) {
+          const ct = (avResp.headers?.["content-type"] || "image/png").split(";")[0].trim();
+          if (ct.startsWith("image/")) {
+            avatarDataUrl = `data:${ct};base64,${avResp.body.toString("base64")}`;
+          }
+        }
+      }
+    } catch {
+      // non-fatal
+    }
+
     let activeProjectId = currentAccount.activeProjectId || "";
     if (projects.length > 0 && (!activeProjectId || !projects.some((p) => p.id === activeProjectId))) {
       activeProjectId = projects[0].id;
@@ -1139,6 +1161,7 @@ export class FlowBrowserManager {
     });
     const state = this.store.updateAccount({
       email,
+      avatarDataUrl,
       credits,
       creditsResetAt,
       activeProjectId,
@@ -1299,6 +1322,7 @@ export class FlowBrowserManager {
       const state = this.store.updateAccount({
         email: "",
         displayName: "",
+        avatarDataUrl: "",
         credits: null,
         creditsResetAt: null,
         recaptchaReady: null,

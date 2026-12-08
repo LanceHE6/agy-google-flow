@@ -161,10 +161,16 @@ let showSettingsDrawer = false;
 let activePopover = null; // null | "params" | "refs"
 
 let promptModalJobId = null;
+let confirmModal = null; // { title, message, confirmText, onConfirm }
+let multiSelectMode = false;
+let selectedMediaMap = new Map(); // path -> { path, jobId }
+
 let dirBrowser = {
   open: false,
   loading: false,
   autoSave: false,
+  mode: "outputDir", // "outputDir" | "download"
+  downloadPaths: [],
   currentPath: "",
   parentPath: null,
   shortcuts: [],
@@ -995,15 +1001,11 @@ async function handleSaveSettings() {
   busySettings = true;
   renderSettingsDrawer();
   try {
-    const maxCreditsNum = Number(draftSettings.maxCreditsPerJob);
     const patch = {
       proxyServer: draftSettings.proxyServer.trim(),
       flowUrl: draftSettings.flowUrl.trim() || "https://flow.google.com",
       outputDir: draftSettings.outputDir.trim(),
-      maxCreditsPerJob:
-        Number.isFinite(maxCreditsNum) && maxCreditsNum >= 0
-          ? Math.round(maxCreditsNum)
-          : 100,
+      maxCreditsPerJob: null,
       defaultImageModel: draftSettings.defaultImageModel.trim() || undefined,
       defaultVideoModel: draftSettings.defaultVideoModel.trim() || undefined,
     };
@@ -1467,17 +1469,20 @@ function ensureAppShell() {
       <div class="studio-body">
         <div id="sidebar-slot"></div>
         <div class="studio-main-col">
-          <div id="alert-slot"></div>
           <main id="main-stage-slot"></main>
-          <div id="composer-slot"></div>
+          <div class="composer-area-wrap">
+            <div id="alert-slot"></div>
+            <div id="composer-slot"></div>
+          </div>
         </div>
       </div>
       <div id="auth-drawer-slot"></div>
       <div id="settings-drawer-slot"></div>
-      <div id="dir-browser-slot"></div>
       <div id="prompt-modal-slot"></div>
       <div id="project-modal-slot"></div>
       <div id="lightbox-slot"></div>
+      <div id="dir-browser-slot"></div>
+      <div id="confirm-modal-slot"></div>
     </div>
   `;
 }
@@ -1489,7 +1494,9 @@ function renderTopbar() {
   const authInfo = authBadgeInfo(state.auth?.status);
   const rawAccountLabel = state.account?.email || state.auth?.accountHint || "";
   const accountLabel =
-    rawAccountLabel || (state.auth?.status === "logged_in" ? "已登录账号" : "未登录账号");
+    rawAccountLabel || (state.auth?.status === "logged_in" ? "已登录账号" : "未登录");
+  const avatarDataUrl = state.account?.avatarDataUrl || "";
+  const avatarInitial = (rawAccountLabel || "U").trim().charAt(0).toUpperCase();
   const creditsLabel = formatCredits(state.account?.credits);
   const sidebarActive = isNarrowViewport() ? sidebarOpenNarrow : !sidebarCollapsedWide;
 
@@ -1509,10 +1516,6 @@ function renderTopbar() {
         </div>
       </div>
       <div class="topbar-right">
-        <div class="account-strip">
-          <span class="account-email" title="${escapeHtml(accountLabel)}">${escapeHtml(accountLabel)}</span>
-          <span class="badge ${authInfo.cls}">${authInfo.label}</span>
-        </div>
         <div class="credits-pill" id="credits-pill">
           <span class="credits-pill-val">${ICON_SPARK}<span>${escapeHtml(creditsLabel)}</span></span>
           <button
@@ -1524,11 +1527,21 @@ function renderTopbar() {
             ${busyCredits ? "disabled" : ""}
           >${ICON_REFRESH}</button>
         </div>
-        <div class="topbar-actions">
-          <button class="btn btn-xs ${showAuthDrawer ? "active-toggle" : ""}" id="btn-toggle-auth-drawer" type="button">账号/Cookie</button>
-          <button class="btn btn-xs ${showSettingsDrawer ? "active-toggle" : ""}" id="btn-toggle-settings-drawer" type="button">设置</button>
-          <button class="btn btn-xs" id="btn-refresh-state" type="button" title="刷新本地任务队列与画廊状态">${ICON_REFRESH}<span>刷新</span></button>
-        </div>
+        <button class="btn btn-xs ${showSettingsDrawer ? "active-toggle" : ""}" id="btn-toggle-settings-drawer" type="button">设置</button>
+        <button
+          class="user-account-pill ${showAuthDrawer ? "active-toggle" : ""}"
+          id="btn-toggle-auth-drawer"
+          type="button"
+          title="${escapeHtml(accountLabel)} · 点击管理账号与 Cookie"
+        >
+          ${
+            isSafeDataUrl(avatarDataUrl)
+              ? `<img class="user-avatar-img" src="${escapeHtml(avatarDataUrl)}" alt="用户头像" />`
+              : `<span class="user-avatar-fallback" aria-hidden="true">${escapeHtml(avatarInitial)}</span>`
+          }
+          <span class="account-email">${escapeHtml(accountLabel)}</span>
+          <span class="badge ${authInfo.cls}">${authInfo.label}</span>
+        </button>
       </div>
     </header>
   `;
@@ -1569,10 +1582,6 @@ function renderTopbar() {
     renderTopbar();
     renderSettingsDrawer();
     renderAuthDrawer();
-  });
-
-  document.getElementById("btn-refresh-state")?.addEventListener("click", () => {
-    refreshState({ silent: false });
   });
 
   document.getElementById("btn-refresh-credits")?.addEventListener("click", handleRefreshCredits);
@@ -1823,17 +1832,17 @@ function renderMediaThumbMarkup(out, job) {
 
   if (isVideo) {
     if (cached?.previewable && isSafeDataUrl(cached.dataUrl)) {
-      return `<video class="media-video-player" controls playsinline preload="metadata" src="${escapeHtml(cached.dataUrl)}"></video>`;
+      return `<video class="media-video-player" controls playsinline preload="none" src="${escapeHtml(cached.dataUrl)}"></video>`;
     }
     const filename = out.filename || "Veo 视频";
     return `
-      <button class="media-thumb-btn" data-lightbox-path="${escapeHtml(out.path)}" data-lightbox-job="${escapeHtml(job.id)}" type="button" title="点击查看详情">
+      <button class="media-thumb-btn" data-lightbox-path="${escapeHtml(out.path)}" data-lightbox-job="${escapeHtml(job.id)}" type="button" title="点击查看详情或播放">
         <div class="media-placeholder">
           <span class="media-placeholder-title" title="${escapeHtml(filename)}">
             ${ICON_VIDEO}
             <span class="media-placeholder-filename">${escapeHtml(filename)}</span>
           </span>
-          <span>${cached?.loading ? "正在读取视频…" : "支持内联或侧边栏播放"}</span>
+          <span>${cached?.loading ? "正在读取视频…" : "点击查看详情或内联预览"}</span>
         </div>
       </button>
     `;
@@ -1851,11 +1860,26 @@ function renderGalleryMediaCard(out, job) {
   const modeLabel = isVideo || job.mode === "video" ? "Veo" : "图片";
   const badgeRight = job.aspectRatio || "16:9";
 
+  const isSelected = multiSelectMode && selectedMediaMap.has(out.path);
   return `
-    <article class="gallery-card ${isFocus ? "highlight" : ""}" data-media-path="${escapeHtml(out.path)}" data-job-id="${escapeHtml(job.id)}">
+    <article class="gallery-card ${isFocus ? "highlight" : ""} ${isSelected ? "is-selected" : ""}" data-media-path="${escapeHtml(out.path)}" data-job-id="${escapeHtml(job.id)}">
       <div class="gallery-media-wrap">
         ${renderMediaThumbMarkup(out, job)}
-        <div class="gallery-overlay-badges">
+        ${
+          multiSelectMode && !isMissing
+            ? `
+              <button
+                class="gallery-select-check ${isSelected ? "checked" : ""}"
+                type="button"
+                data-toggle-select-media="${escapeHtml(out.path)}"
+                data-select-job-id="${escapeHtml(job.id)}"
+                aria-label="${isSelected ? "取消选中" : "选中此项"}"
+                aria-pressed="${isSelected ? "true" : "false"}"
+              >${isSelected ? "✓" : ""}</button>
+            `
+            : ""
+        }
+        <div class="gallery-overlay-badges ${multiSelectMode ? "with-select" : ""}">
           <span class="overlay-pill">${escapeHtml(modeLabel)}${job.model ? ` · ${escapeHtml(job.model)}` : ""}</span>
           <span class="overlay-pill">${escapeHtml(badgeRight)}</span>
         </div>
@@ -1873,24 +1897,14 @@ function renderGalleryMediaCard(out, job) {
                     ? `<button class="btn btn-xs" data-preview-video="${escapeHtml(out.path)}" type="button" ${cached?.loading ? "disabled" : ""} title="内联加载并播放视频">内联预览</button>`
                     : ""
                 }
-                <button class="btn btn-xs" data-open-path="${escapeHtml(out.path)}" type="button" title="${isVideo ? "在侧边栏播放" : "在侧边栏打开"}">侧边栏</button>
-                <button class="btn btn-xs" data-toggle-save-copy="${escapeHtml(out.path)}" type="button" title="另存副本">另存</button>
+                <button class="btn btn-xs" data-open-path="${escapeHtml(out.path)}" type="button" title="${isVideo ? "在侧边栏播放" : "在侧边栏打开"}">在侧边栏打开</button>
+                <button class="btn btn-xs btn-tinted" data-download-media="${escapeHtml(out.path)}" type="button" title="选择下载目录并保存到本地">下载</button>
               `
               : ""
           }
           <button class="btn btn-xs" data-reuse-job="${escapeHtml(job.id)}" type="button" title="复用任务参数">复用</button>
           <button class="btn btn-xs btn-danger" data-delete-media="${escapeHtml(out.path)}" data-media-job-id="${escapeHtml(job.id)}" type="button" title="删除文件及记录">删除</button>
         </div>
-        ${
-          isSaveOpen && !isMissing
-            ? `
-              <div class="save-copy-box">
-                <input type="text" id="save-copy-input" placeholder="目标路径（留空存到下载目录）" value="${escapeHtml(saveCopyTargetDraft)}" />
-                <button class="btn btn-xs btn-primary" data-confirm-save-copy="${escapeHtml(out.path)}" type="button">保存</button>
-              </div>
-            `
-            : ""
-        }
       </div>
     </article>
   `;
@@ -2151,9 +2165,26 @@ function renderMainStage({ force = false } = {}) {
     <section class="stage-section" id="gallery-section">
       <div class="stage-section-header">
         <h2 class="stage-section-title">${galleryTitle} (${galleryCount})</h2>
-        <button class="btn btn-xs btn-tinted" id="btn-stage-sync-media" type="button" ${busySyncMedia ? "disabled" : ""}>
-          ${busySyncMedia ? "同步中…" : "同步 Flow 媒体"}
-        </button>
+        ${
+          activeFilter !== "queue"
+            ? `
+              <div class="row" style="gap:6px;">
+                ${
+                  multiSelectMode
+                    ? `
+                      <span class="muted-text">已选 ${selectedMediaMap.size} 项</span>
+                      <button class="btn btn-xs" id="btn-select-all-media" type="button">全选</button>
+                      <button class="btn btn-xs" id="btn-clear-selected-media" type="button" ${selectedMediaMap.size === 0 ? "disabled" : ""}>取消全选</button>
+                      <button class="btn btn-xs btn-tinted" id="btn-batch-download" type="button" ${selectedMediaMap.size === 0 ? "disabled" : ""}>批量下载 (${selectedMediaMap.size})</button>
+                      <button class="btn btn-xs btn-danger" id="btn-batch-delete" type="button" ${selectedMediaMap.size === 0 ? "disabled" : ""}>批量删除 (${selectedMediaMap.size})</button>
+                      <button class="btn btn-xs" id="btn-toggle-multiselect" type="button">完成</button>
+                    `
+                    : `<button class="btn btn-xs btn-tinted" id="btn-toggle-multiselect" type="button">多选</button>`
+                }
+              </div>
+            `
+            : ""
+        }
       </div>
       ${galleryBodyHtml}
     </section>
@@ -2161,8 +2192,65 @@ function renderMainStage({ force = false } = {}) {
 
   slot.scrollTop = prevScrollTop;
 
-  // Bind narrow filter chips
-  document.getElementById("btn-stage-sync-media")?.addEventListener("click", handleSyncProjectMedia);
+  // Bind multi-select & narrow filter chips
+  document.getElementById("btn-toggle-multiselect")?.addEventListener("click", () => {
+    multiSelectMode = !multiSelectMode;
+    if (!multiSelectMode) selectedMediaMap.clear();
+    renderMainStage();
+  });
+  document.getElementById("btn-select-all-media")?.addEventListener("click", () => {
+    slot.querySelectorAll("[data-toggle-select-media]").forEach((el) => {
+      const p = el.getAttribute("data-toggle-select-media");
+      const jid = el.getAttribute("data-select-job-id") || "";
+      if (p) selectedMediaMap.set(p, { path: p, jobId: jid });
+    });
+    renderMainStage();
+  });
+  document.getElementById("btn-clear-selected-media")?.addEventListener("click", () => {
+    selectedMediaMap.clear();
+    renderMainStage();
+  });
+  document.getElementById("btn-batch-download")?.addEventListener("click", () => {
+    const paths = Array.from(selectedMediaMap.keys());
+    if (paths.length === 0) return;
+    openDirBrowser(state.outputDir || state.settings?.outputDir || "", {
+      mode: "download",
+      downloadPaths: paths,
+    });
+  });
+  document.getElementById("btn-batch-delete")?.addEventListener("click", () => {
+    const items = Array.from(selectedMediaMap.values());
+    if (items.length === 0) return;
+    openConfirmModal({
+      title: "批量删除确认",
+      message: `确定要删除选中的 ${items.length} 个媒体文件及其记录吗？此操作不可撤销。`,
+      confirmText: `确认删除 (${items.length})`,
+      onConfirm: async () => {
+        await handleBatchDeleteMedia(items);
+      },
+    });
+  });
+  slot.querySelectorAll("[data-toggle-select-media]").forEach((el) => {
+    el.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const p = el.getAttribute("data-toggle-select-media");
+      const jid = el.getAttribute("data-select-job-id") || "";
+      if (!p) return;
+      if (selectedMediaMap.has(p)) selectedMediaMap.delete(p);
+      else selectedMediaMap.set(p, { path: p, jobId: jid });
+      renderMainStage();
+    });
+  });
+  slot.querySelectorAll("[data-download-media]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const p = el.getAttribute("data-download-media");
+      if (!p) return;
+      openDirBrowser(state.outputDir || state.settings?.outputDir || "", {
+        mode: "download",
+        downloadPaths: [p],
+      });
+    });
+  });
   slot.querySelectorAll("[data-narrow-filter]").forEach((el) => {
     el.addEventListener("click", () => {
       setActiveFilter(el.getAttribute("data-narrow-filter") || "all");
@@ -2184,15 +2272,29 @@ function renderMainStage({ force = false } = {}) {
     el.addEventListener("click", () => handleReuseJob(el.getAttribute("data-reuse-job")));
   });
   slot.querySelectorAll("[data-delete-job]").forEach((el) => {
-    el.addEventListener("click", () => handleDeleteJob(el.getAttribute("data-delete-job")));
+    el.addEventListener("click", () => {
+      const jobId = el.getAttribute("data-delete-job");
+      if (!jobId) return;
+      openConfirmModal({
+        title: "删除任务确认",
+        message: "确定要删除这条任务记录吗？此操作不可撤销。",
+        confirmText: "确认删除",
+        onConfirm: () => handleDeleteJob(jobId),
+      });
+    });
   });
   slot.querySelectorAll("[data-delete-media]").forEach((el) => {
-    el.addEventListener("click", () =>
-      handleDeleteMedia(
-        el.getAttribute("data-delete-media"),
-        el.getAttribute("data-media-job-id")
-      )
-    );
+    el.addEventListener("click", () => {
+      const p = el.getAttribute("data-delete-media");
+      const jid = el.getAttribute("data-media-job-id");
+      if (!p) return;
+      openConfirmModal({
+        title: "删除媒体确认",
+        message: `确定要删除「${fileBaseName(p)}」及其本地文件吗？此操作不可撤销。`,
+        confirmText: "确认删除",
+        onConfirm: () => handleDeleteMedia(p, jid),
+      });
+    });
   });
   slot.querySelectorAll("[data-open-path]").forEach((el) => {
     el.addEventListener("click", () => openInSidePane(el.getAttribute("data-open-path")));
@@ -2274,8 +2376,30 @@ function resizePromptTextarea() {
 function syncClearPromptButton() {
   const btn = document.getElementById("btn-clear-prompt");
   if (btn) {
-    btn.disabled = !draft.prompt;
+    const empty = !draft.prompt;
+    btn.disabled = empty;
+    btn.classList.toggle("is-hidden", empty);
   }
+}
+
+function getVideoDurationControlKind(modelName) {
+  const m = String(modelName || "");
+  if (/omni\s*1\.2/i.test(m)) return "slider"; // 3s - 15s slider
+  if (/omni\s*1\.1/i.test(m)) return "tabs";   // 4, 6, 8, 10s tabs
+  return "none"; // Veo 3.1 series: no duration selector
+}
+
+function normalizeDurationForModel(modelName, currentDuration) {
+  const kind = getVideoDurationControlKind(modelName);
+  const num = Math.round(Number(currentDuration) || 8);
+  if (kind === "slider") {
+    return String(Math.max(3, Math.min(15, num)));
+  }
+  if (kind === "tabs") {
+    const allowed = [4, 6, 8, 10];
+    return String(allowed.includes(num) ? num : 8);
+  }
+  return "8";
 }
 
 function estimateCreditsHint() {
@@ -2284,7 +2408,7 @@ function estimateCreditsHint() {
     return "预计消耗 0 积分（或按模型实时计费）";
   }
   const perClip = /quality/i.test(draft.model) ? 100 : /fast/i.test(draft.model) ? 20 : 10;
-  return `预计约 ${perClip * count} 积分（上限 ${state.settings?.maxCreditsPerJob ?? 100}）`;
+  return `预计约 ${perClip * count} 积分`;
 }
 
 function renderPopoverContent(models, ratios) {
@@ -2348,39 +2472,62 @@ function renderPopoverContent(models, ratios) {
 
         ${
           draft.mode === "video"
-            ? `
-              <div class="flow-sub-section">
-                <div class="flow-sub-label">输出分辨率</div>
-                <div class="flow-seg-bar" role="group" aria-label="输出分辨率">
-                  ${["720p", "360p"]
-                    .map(
-                      (res) =>
-                        `<button class="flow-seg-btn ${draft.resolution === res ? "active" : ""}" data-select-resolution="${res}" type="button">${res}</button>`
-                    )
-                    .join("")}
-                </div>
-              </div>
-              <div class="flow-sub-section">
-                <div class="flow-slider-header">
-                  <span class="flow-sub-label">视频时长</span>
-                  <span class="flow-slider-value" id="duration-slider-value">${escapeHtml(draft.duration)}s</span>
-                </div>
-                <div class="flow-slider-wrap">
-                  <span class="flow-slider-bound">3s</span>
-                  <input
-                    id="duration-slider"
-                    class="flow-range-slider"
-                    type="range"
-                    min="3"
-                    max="15"
-                    step="1"
-                    value="${escapeHtml(draft.duration)}"
-                    aria-label="视频时长"
-                  />
-                  <span class="flow-slider-bound">15s</span>
-                </div>
-              </div>
-            `
+            ? (() => {
+                const durKind = getVideoDurationControlKind(draft.model);
+                const durationHtml =
+                  durKind === "slider"
+                    ? `
+                      <div class="flow-sub-section">
+                        <div class="flow-slider-header">
+                          <span class="flow-sub-label">视频时长</span>
+                          <span class="flow-slider-value" id="duration-slider-value">${escapeHtml(draft.duration)}s</span>
+                        </div>
+                        <div class="flow-slider-wrap">
+                          <span class="flow-slider-bound">3s</span>
+                          <input
+                            id="duration-slider"
+                            class="flow-range-slider"
+                            type="range"
+                            min="3"
+                            max="15"
+                            step="1"
+                            value="${escapeHtml(draft.duration)}"
+                            aria-label="视频时长"
+                          />
+                          <span class="flow-slider-bound">15s</span>
+                        </div>
+                      </div>
+                    `
+                    : durKind === "tabs"
+                      ? `
+                        <div class="flow-sub-section">
+                          <div class="flow-sub-label">视频时长</div>
+                          <div class="flow-seg-bar" role="group" aria-label="视频时长">
+                            ${["4", "6", "8", "10"]
+                              .map(
+                                (sec) =>
+                                  `<button class="flow-seg-btn ${draft.duration === sec ? "active" : ""}" data-select-duration="${sec}" type="button">${sec}s</button>`
+                              )
+                              .join("")}
+                          </div>
+                        </div>
+                      `
+                      : "";
+                return `
+                  <div class="flow-sub-section">
+                    <div class="flow-sub-label">输出分辨率</div>
+                    <div class="flow-seg-bar" role="group" aria-label="输出分辨率">
+                      ${["720p", "360p"]
+                        .map(
+                          (res) =>
+                            `<button class="flow-seg-btn ${draft.resolution === res ? "active" : ""}" data-select-resolution="${res}" type="button">${res}</button>`
+                        )
+                        .join("")}
+                    </div>
+                  </div>
+                  ${durationHtml}
+                `;
+              })()
             : ""
         }
 
@@ -2611,15 +2758,25 @@ function renderComposer() {
           ${refCount > 0 ? `<span class="composer-ref-badge">${refCount}</span>` : ""}
         </button>
 
-        <textarea
-          id="prompt-input"
-          rows="1"
-          placeholder="${
-            draft.mode === "video"
-              ? "描述动态画面与运镜…（Ctrl+Enter 提交）"
-              : "描述你想生成的画面…（Ctrl+Enter 提交）"
-          }"
-        >${escapeHtml(draft.prompt)}</textarea>
+        <div class="prompt-input-wrap">
+          <textarea
+            id="prompt-input"
+            rows="1"
+            placeholder="${
+              draft.mode === "video"
+                ? "描述动态画面与运镜…（Ctrl+Enter 提交）"
+                : "描述你想生成的画面…（Ctrl+Enter 提交）"
+            }"
+          >${escapeHtml(draft.prompt)}</textarea>
+          <button
+            class="prompt-clear-x ${!draft.prompt ? "is-hidden" : ""}"
+            id="btn-clear-prompt"
+            type="button"
+            title="清空提示词"
+            aria-label="清空提示词"
+            ${!draft.prompt ? "disabled" : ""}
+          >×</button>
+        </div>
 
         <div class="composer-bar-right">
           <button
@@ -2650,23 +2807,6 @@ function renderComposer() {
           </button>
         </div>
       </div>
-
-      <div class="composer-footer">
-        <div class="row">
-          <label class="checkbox-row" title="直接提交生成时，由服务端自动将中文提示词翻译并优化为英文">
-            <input type="checkbox" id="translate-check" ${draft.autoTranslatePrompt ? "checked" : ""} title="直接提交生成时，由服务端自动将中文提示词翻译并优化为英文" />
-            自动中译英与润色
-          </label>
-          <button class="btn btn-xs" id="btn-clear-prompt" type="button" ${!draft.prompt ? "disabled" : ""}>清空</button>
-        </div>
-        <div class="composer-footer-actions">
-          ${
-            canMessage
-              ? `<button class="btn btn-secondary btn-xs" id="btn-ai-generate" type="button" title="将提示词发送给 AI 助手进行深度润色、翻译并代为调用生成" ${busyGenerate ? "disabled" : ""}>AI 润色并生成</button>`
-              : ""
-          }
-        </div>
-      </div>
     </section>
   `;
 
@@ -2689,6 +2829,9 @@ function renderComposer() {
   // Popover inner controls
   document.getElementById("model-select")?.addEventListener("change", (e) => {
     draft.model = e.target.value;
+    if (draft.mode === "video") {
+      draft.duration = normalizeDurationForModel(draft.model, draft.duration);
+    }
     renderComposer();
   });
 
@@ -2718,6 +2861,13 @@ function renderComposer() {
     if (valEl) valEl.textContent = `${val}s`;
     const footEl = document.querySelector(".flow-popover-foot");
     if (footEl) footEl.textContent = estimateCreditsHint();
+  });
+
+  slot.querySelectorAll("[data-select-duration]").forEach((el) => {
+    el.addEventListener("click", () => {
+      draft.duration = el.getAttribute("data-select-duration") || draft.duration;
+      renderComposer();
+    });
   });
 
   // Reference upload & path bindings
@@ -2969,10 +3119,6 @@ function renderSettingsDrawer() {
                   .join("")}
               </select>
             </div>
-            <div class="field param-span-2">
-              <label for="cfg-max-credits">单次积分上限 (Max Credits)</label>
-              <input id="cfg-max-credits" type="number" min="0" value="${escapeHtml(draftSettings.maxCreditsPerJob)}" />
-            </div>
           </div>
         </div>
         <div class="modal-footer">
@@ -3060,11 +3206,13 @@ function closeDirBrowser({ restoreFocus = false } = {}) {
   if (restoreFocus) restoreFocusEl(prev);
 }
 
-async function openDirBrowser(startPath, { autoSave = false } = {}) {
+async function openDirBrowser(startPath, { autoSave = false, mode = "outputDir", downloadPaths = [] } = {}) {
   dirBrowserReturnFocusEl = document.activeElement;
   dirBrowser.open = true;
   dirBrowser.loading = true;
   dirBrowser.autoSave = Boolean(autoSave);
+  dirBrowser.mode = mode === "download" ? "download" : "outputDir";
+  dirBrowser.downloadPaths = Array.isArray(downloadPaths) ? [...downloadPaths] : [];
   dirBrowser.error = "";
   dirBrowser.newFolderName = "";
   renderDirBrowserModal();
@@ -3106,12 +3254,46 @@ async function loadDirectoryListing(targetPath, createFolder = "") {
 async function confirmDirBrowserSelection() {
   const chosen = (dirBrowser.currentPath || "").trim();
   if (!chosen) return;
-  draftSettings.outputDir = chosen;
+  const mode = dirBrowser.mode || "outputDir";
+  const downloadPaths = [...(dirBrowser.downloadPaths || [])];
   const shouldAutoSave = dirBrowser.autoSave;
   dirBrowser.open = false;
+  dirBrowser.downloadPaths = [];
   dirBrowserReturnFocusEl = null;
   renderDirBrowserModal();
 
+  if (mode === "download" && downloadPaths.length > 0) {
+    let okCount = 0;
+    let failCount = 0;
+    const sep = chosen.endsWith("/") ? "" : "/";
+    for (const srcPath of downloadPaths) {
+      const targetPath = `${chosen}${sep}${fileBaseName(srcPath)}`;
+      try {
+        const res = await app.callServerTool({
+          name: "save_media_copy",
+          arguments: { sourcePath: srcPath, targetPath },
+        });
+        if (!res?.isError && res?.structuredContent?.ok !== false) {
+          okCount += 1;
+        } else {
+          failCount += 1;
+        }
+      } catch {
+        failCount += 1;
+      }
+    }
+    if (okCount > 0) {
+      setBanner(
+        `已下载 ${okCount} 个文件至：${chosen}${failCount ? `（${failCount} 个失败）` : ""}`,
+        failCount ? "warn" : "ok"
+      );
+    } else {
+      setBanner(`下载失败（${failCount} 个文件未保存成功）。`, "err");
+    }
+    return;
+  }
+
+  draftSettings.outputDir = chosen;
   if (showSettingsDrawer) {
     renderSettingsDrawer();
     document.getElementById("btn-browse-outdir")?.focus();
@@ -3128,11 +3310,88 @@ async function confirmDirBrowserSelection() {
       } else if (!res?.isError && res?.structuredContent) {
         applyIncomingState(res.structuredContent);
       }
-      setBanner(`输出目录已更新为：${chosen}`, "info");
+      setBanner(`输出目录已更新为：${chosen}`, "ok");
     } catch (err) {
       setBanner(`保存输出目录失败：${err?.message || err}`, "err");
     }
   }
+}
+
+async function handleBatchDeleteMedia(items) {
+  let okCount = 0;
+  let failCount = 0;
+  for (const item of items) {
+    try {
+      const args = { path: item.path, deleteFile: true };
+      if (item.jobId) args.jobId = item.jobId;
+      const res = await app.callServerTool({ name: "delete_media", arguments: args });
+      if (!res?.isError && res?.structuredContent?.ok !== false) {
+        okCount += 1;
+        previewCache.delete(item.path);
+        selectedMediaMap.delete(item.path);
+      } else {
+        failCount += 1;
+      }
+    } catch {
+      failCount += 1;
+    }
+  }
+  await refreshState({ silent: true });
+  if (selectedMediaMap.size === 0) {
+    multiSelectMode = false;
+  }
+  renderMainStage();
+  setBanner(
+    `已删除 ${okCount} 个媒体文件${failCount ? `（${failCount} 个失败）` : ""}。`,
+    failCount ? "warn" : "ok"
+  );
+}
+
+function openConfirmModal({ title, message, confirmText = "确认", onConfirm }) {
+  confirmModal = { title, message, confirmText, onConfirm };
+  renderConfirmModal();
+}
+
+function closeConfirmModal() {
+  confirmModal = null;
+  renderConfirmModal();
+}
+
+function renderConfirmModal() {
+  const slot = document.getElementById("confirm-modal-slot");
+  if (!slot) return;
+  if (!confirmModal) {
+    slot.innerHTML = "";
+    return;
+  }
+  const { title, message, confirmText, onConfirm } = confirmModal;
+  slot.innerHTML = `
+    <div class="modal-backdrop modal-layer-top" id="confirm-modal-backdrop">
+      <section class="modal-dialog confirm-dialog" id="confirm-modal" role="dialog" aria-modal="true" aria-label="${escapeHtml(title)}">
+        <div class="modal-header">
+          <h2 class="modal-title">${escapeHtml(title)}</h2>
+          <button class="modal-close-btn" id="btn-confirm-cancel-x" type="button" aria-label="取消">×</button>
+        </div>
+        <div class="modal-body">
+          <p class="confirm-message">${escapeHtml(message)}</p>
+        </div>
+        <div class="modal-footer">
+          <button class="btn btn-sm" id="btn-confirm-cancel" type="button">取消</button>
+          <button class="btn btn-sm btn-danger" id="btn-confirm-ok" type="button">${escapeHtml(confirmText)}</button>
+        </div>
+      </section>
+    </div>
+  `;
+  document.getElementById("confirm-modal-backdrop")?.addEventListener("click", (e) => {
+    if (e.target?.id === "confirm-modal-backdrop") closeConfirmModal();
+  });
+  document.getElementById("btn-confirm-cancel-x")?.addEventListener("click", closeConfirmModal);
+  document.getElementById("btn-confirm-cancel")?.addEventListener("click", closeConfirmModal);
+  document.getElementById("btn-confirm-ok")?.addEventListener("click", async () => {
+    const fn = onConfirm;
+    closeConfirmModal();
+    if (typeof fn === "function") await fn();
+  });
 }
 
 function renderDirBrowserModal() {
@@ -3146,10 +3405,14 @@ function renderDirBrowserModal() {
   const crumbs = buildDirBreadcrumbs(dirBrowser.currentPath);
 
   slot.innerHTML = `
-    <div class="modal-backdrop" id="dir-browser-backdrop">
+    <div class="modal-backdrop modal-layer-top" id="dir-browser-backdrop">
       <section class="modal-dialog dir-browser-dialog" id="dir-browser-modal" role="dialog" aria-modal="true" aria-label="选择输出目录">
         <div class="modal-header">
-          <h2 class="modal-title">选择输出目录</h2>
+          <h2 class="modal-title">${
+            dirBrowser.mode === "download"
+              ? `选择下载目录${dirBrowser.downloadPaths.length > 1 ? ` (${dirBrowser.downloadPaths.length} 项)` : ""}`
+              : "选择输出目录"
+          }</h2>
           <button class="modal-close-btn" id="btn-close-dir-browser" type="button" title="取消并关闭" aria-label="关闭目录选择">×</button>
         </div>
         <div class="modal-body">
@@ -3207,8 +3470,14 @@ function renderDirBrowserModal() {
           </div>
         </div>
         <div class="modal-footer">
-          <span class="muted-text">选定后图片/视频将默认保存到此目录</span>
-          <button class="btn btn-primary btn-sm" id="btn-dir-confirm" type="button" ${!dirBrowser.currentPath || dirBrowser.loading ? "disabled" : ""}>选择此目录</button>
+          <span class="muted-text">${
+            dirBrowser.mode === "download"
+              ? "选定目录后将把所选媒体文件下载到该路径"
+              : "选定后图片/视频将默认保存到此目录"
+          }</span>
+          <button class="btn btn-primary btn-sm" id="btn-dir-confirm" type="button" ${!dirBrowser.currentPath || dirBrowser.loading ? "disabled" : ""}>${
+            dirBrowser.mode === "download" ? "下载到此目录" : "选择此目录"
+          }</button>
         </div>
       </section>
     </div>
@@ -3667,8 +3936,8 @@ function renderLightbox({ force = false } = {}) {
                 `
                 : ""
             }
-            <button class="btn btn-sm" data-open-path="${escapeHtml(lightboxMedia.path)}" type="button">侧边栏打开</button>
-            <button class="btn btn-sm btn-primary" id="btn-lightbox-save-copy" type="button">另存副本</button>
+            <button class="btn btn-sm" data-open-path="${escapeHtml(lightboxMedia.path)}" type="button">在侧边栏打开</button>
+            <button class="btn btn-sm btn-primary" id="btn-lightbox-save-copy" type="button">下载</button>
           </div>
         </div>
       </div>
@@ -3755,15 +4024,27 @@ function renderLightbox({ force = false } = {}) {
   });
 
   document.getElementById("btn-lightbox-save-copy")?.addEventListener("click", () => {
-    if (lightboxMedia?.path) {
+    if (!lightboxMedia?.path) return;
+    if (lightboxSaveCopyDraft && lightboxSaveCopyDraft.trim()) {
       handleSaveMediaCopy(lightboxMedia.path, lightboxSaveCopyDraft);
+    } else {
+      openDirBrowser(state.outputDir || state.settings?.outputDir || "", {
+        mode: "download",
+        downloadPaths: [lightboxMedia.path],
+      });
     }
   });
 
   document.getElementById("btn-lightbox-delete")?.addEventListener("click", () => {
-    if (lightboxMedia?.path) {
-      handleDeleteMedia(lightboxMedia.path, lightboxMedia.jobId);
-    }
+    if (!lightboxMedia?.path) return;
+    const targetPath = lightboxMedia.path;
+    const targetJobId = lightboxMedia.jobId;
+    openConfirmModal({
+      title: "删除媒体确认",
+      message: `确定要删除「${fileBaseName(targetPath)}」及其本地文件吗？此操作不可撤销。`,
+      confirmText: "确认删除",
+      onConfirm: () => handleDeleteMedia(targetPath, targetJobId),
+    });
   });
 }
 
@@ -3811,6 +4092,10 @@ document.addEventListener("keydown", (e) => {
   if (e.key !== "Escape") return;
   if (lightboxMedia) {
     closeLightbox();
+    return;
+  }
+  if (confirmModal) {
+    closeConfirmModal();
     return;
   }
   if (createProjectModalOpen) {

@@ -445,6 +445,7 @@ export class FlowStore {
       account: {
         email: "",
         displayName: "",
+        avatarDataUrl: "",
         credits: null,
         creditsResetAt: null,
         recaptchaReady: null,
@@ -464,7 +465,7 @@ export class FlowStore {
         defaultDuration: 8,
         defaultResolution: "720p",
         defaultCount: 1,
-        maxCreditsPerJob: 100,
+        maxCreditsPerJob: null,
         autoTranslatePrompt: true,
         outputDir: this.defaultOutputDir,
       },
@@ -569,6 +570,12 @@ export class FlowStore {
     if (patch.displayName !== undefined) {
       next.displayName = String(patch.displayName || "").trim();
     }
+    if (patch.avatarDataUrl !== undefined) {
+      const val = String(patch.avatarDataUrl || "").trim();
+      next.avatarDataUrl = /^data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+$/i.test(val)
+        ? val
+        : "";
+    }
     if (patch.credits !== undefined) {
       if (patch.credits === null) {
         next.credits = null;
@@ -669,9 +676,13 @@ export class FlowStore {
       }
     }
     if (patch.maxCreditsPerJob !== undefined) {
-      const mc = Number(patch.maxCreditsPerJob);
-      if (Number.isFinite(mc) && mc >= 0) {
-        next.maxCreditsPerJob = Math.round(mc);
+      if (patch.maxCreditsPerJob === null || patch.maxCreditsPerJob === "") {
+        next.maxCreditsPerJob = null;
+      } else {
+        const mc = Number(patch.maxCreditsPerJob);
+        if (Number.isFinite(mc) && mc >= 0) {
+          next.maxCreditsPerJob = Math.round(mc);
+        }
       }
     }
     if (patch.autoTranslatePrompt !== undefined) {
