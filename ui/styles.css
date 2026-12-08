@@ -36,9 +36,11 @@
   --safe-right: 0px;
   --safe-bottom: 0px;
   --safe-left: 0px;
+  color-scheme: light;
 }
 
 :root[data-theme="dark"] {
+  color-scheme: dark;
   --bg: var(--color-background-primary, #111317);
   --bg-elevated: var(--color-background-secondary, #1a1d24);
   --bg-subtle: var(--color-background-tertiary, #252932);
@@ -1683,6 +1685,14 @@ select {
   background: var(--bg);
   color: var(--fg);
   border: 1px solid var(--border-strong);
+  color-scheme: inherit;
+}
+
+select option,
+select optgroup {
+  background-color: var(--bg-elevated);
+  color: var(--fg);
+}
   border-radius: var(--radius-sm);
   padding: 7px 9px;
   font-family: var(--font);
