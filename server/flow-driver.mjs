@@ -453,6 +453,58 @@ async function uploadReferenceFiles(page, { mode, referenceImagePaths, endFrameP
   }
 }
 
+async function resolveVideoTileThumbs(page) {
+  return page
+    .evaluate(() => {
+      return Array.from(document.querySelectorAll("flow-video-tile img.thumbnail, flow-video-tile img"))
+        .map((img) => img.currentSrc || img.src || img.getAttribute("src") || "")
+        .filter(Boolean);
+    })
+    .catch(() => []);
+}
+
+async function resolveVideoUrlsWithHover(page, previousUrlsSet, previousThumbsSet) {
+  const direct = await resolveMediaUrlsFromDom(page, "video", previousUrlsSet);
+  if (direct.length > 0) return direct;
+
+  // flow-video-tile lazily mounts <video src> on hover
+  const tiles = page.locator("flow-video-tile");
+  const count = await tiles.count().catch(() => 0);
+  const collected = [];
+  for (let i = 0; i < Math.min(count, 8); i++) {
+    const tile = tiles.nth(i);
+    const thumbSrc = await tile
+      .locator("img")
+      .first()
+      .evaluate((img) => img.currentSrc || img.src || img.getAttribute("src") || "")
+      .catch(() => "");
+    if (thumbSrc && previousThumbsSet.has(thumbSrc)) {
+      continue;
+    }
+    if (await tile.isVisible().catch(() => false)) {
+      await tile.hover({ timeout: 2000 }).catch(() => {});
+      await page.waitForTimeout(800);
+      const vidSrc = await tile
+        .locator("video, video source")
+        .first()
+        .evaluate((el) => {
+          const raw = el.currentSrc || el.src || el.getAttribute("src") || "";
+          if (!raw) return "";
+          try {
+            return new URL(raw, location.href).href;
+          } catch {
+            return raw;
+          }
+        })
+        .catch(() => "");
+      if (vidSrc && !previousUrlsSet.has(vidSrc)) {
+        collected.push(vidSrc);
+      }
+    }
+  }
+  return [...new Set(collected)];
+}
+
 async function resolveMediaUrlsFromDom(page, mode, previousUrlsSet) {
   const found = await page
     .evaluate((m) => {
@@ -779,6 +831,9 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
     const existingDomUrls = new Set(
       await resolveMediaUrlsFromDom(page, job.mode, new Set())
     );
+    const existingVideoThumbs = new Set(
+      job.mode === "video" ? await resolveVideoTileThumbs(page) : []
+    );
 
     const targetRpcSet = job.mode === "video" ? VIDEO_SUBMIT_RPCS : IMAGE_SUBMIT_RPCS;
     let capturedSubmitResponse = null;
@@ -856,6 +911,16 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
         mediaUrls.push(...extracted.urls);
       }
     }
+    // Fallback: scan all frames if model used a newer/alternate RPC ID
+    if (mediaIds.length === 0 && mediaUrls.length === 0) {
+      for (const frame of parsedSubmit.frames) {
+        if (frame.data) {
+          const extracted = extractGenerationMedia(frame.data);
+          mediaIds.push(...extracted.mediaIds);
+          mediaUrls.push(...extracted.urls);
+        }
+      }
+    }
     mediaIds = [...new Set(mediaIds)];
     mediaUrls = [...new Set(mediaUrls)];
 
@@ -863,30 +928,26 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
       store.updateJob({ jobId: job.id, mediaIds });
     }
 
-    // Step 6: Video polling via jwpduf
+    // Step 6: Video polling via jwpduf + DOM hover fallback (supports Veo & Omni models)
     if (job.mode === "video" && mediaUrls.length === 0) {
-      if (mediaIds.length === 0) {
-        throw new FlowBrowserError(
-          "UI_DRIFT",
-          "Veo 视频提交成功但未解析到 mediaId，无法轮询渲染进度。"
-        );
-      }
-      updateProgress("generating", 60, "Veo 视频正在队列渲染中…");
+      updateProgress("generating", 60, "视频正在队列渲染中…");
       const deadline = Date.now() + VIDEO_POLL_TIMEOUT_MS;
       let pollCount = 0;
 
       while (Date.now() < deadline) {
         if (signal?.aborted) {
-          await browserMgr
-            .callBatchExecute(page, "CK0Pk", [mediaIds.map((id) => [id])], {
-              sourcePath: `/project/${projectId}`,
-            })
-            .catch(() => {});
+          if (mediaIds.length > 0) {
+            await browserMgr
+              .callBatchExecute(page, "CK0Pk", [mediaIds.map((id) => [id])], {
+                sourcePath: `/project/${projectId}`,
+              })
+              .catch(() => {});
+          }
           throw new FlowBrowserError("CANCELLED", "任务已取消");
         }
 
         await sleepAbortable(VIDEO_POLL_INTERVAL_MS, signal).catch(async (err) => {
-          if (err?.code === "CANCELLED") {
+          if (err?.code === "CANCELLED" && mediaIds.length > 0) {
             await browserMgr
               .callBatchExecute(page, "CK0Pk", [mediaIds.map((id) => [id])], {
                 sourcePath: `/project/${projectId}`,
@@ -897,38 +958,47 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
         });
 
         pollCount += 1;
-        const pct = Math.min(85, 60 + pollCount * 2);
-        updateProgress("generating", pct, `正在渲染 Veo 视频 (第 ${pollCount} 次轮询)…`);
+        const pct = Math.min(88, 60 + pollCount * 2);
+        updateProgress("generating", pct, `正在渲染视频 (第 ${pollCount} 次轮询)…`);
 
-        const pollRes = await browserMgr
-          .callBatchExecute(page, "jwpduf", [null, null, mediaIds.map((id) => [id])], {
-            sourcePath: `/project/${projectId}`,
-          })
-          .catch(() => null);
+        if (mediaIds.length > 0) {
+          const pollRes = await browserMgr
+            .callBatchExecute(page, "jwpduf", [null, null, mediaIds.map((id) => [id])], {
+              sourcePath: `/project/${projectId}`,
+            })
+            .catch(() => null);
 
-        if (pollRes) {
-          const pollErr = classifyPublicError(pollRes.errors, pollRes.rawText);
-          if (pollErr) {
-            if (pollErr.code === "CAPTCHA_OR_CHALLENGE") {
-              store.setAuthStatus({ status: "needs_attention", notes: pollErr.message });
+          if (pollRes) {
+            const pollErr = classifyPublicError(pollRes.errors, pollRes.rawText);
+            if (pollErr) {
+              if (pollErr.code === "CAPTCHA_OR_CHALLENGE") {
+                store.setAuthStatus({ status: "needs_attention", notes: pollErr.message });
+              }
+              throw new FlowBrowserError(pollErr.code, pollErr.message);
             }
-            throw new FlowBrowserError(pollErr.code, pollErr.message);
+
+            if (pollRes.rpcResult?.data) {
+              const vStat = extractVideoStatusFromJwpduf(pollRes.rpcResult.data);
+              const vErr = classifyPublicError(vStat.publicErrors);
+              if (vErr) {
+                throw new FlowBrowserError(vErr.code, vErr.message);
+              }
+              if (vStat.failed) {
+                throw new FlowBrowserError("POLICY_BLOCKED", "视频生成失败或被策略拒绝。");
+              }
+              if (vStat.done && vStat.urls.length > 0) {
+                mediaUrls.push(...vStat.urls);
+                break;
+              }
+            }
           }
+        }
 
-          if (pollRes.rpcResult?.data) {
-            const vStat = extractVideoStatusFromJwpduf(pollRes.rpcResult.data);
-            const vErr = classifyPublicError(vStat.publicErrors);
-            if (vErr) {
-              throw new FlowBrowserError(vErr.code, vErr.message);
-            }
-            if (vStat.failed) {
-              throw new FlowBrowserError("POLICY_BLOCKED", "Veo 视频生成失败或被策略拒绝。");
-            }
-            if (vStat.done) {
-              mediaUrls.push(...vStat.urls);
-              break;
-            }
-          }
+        // Also check DOM tiles with hover fallback (essential when model omits UUID mediaId)
+        const hoverUrls = await resolveVideoUrlsWithHover(page, existingDomUrls, existingVideoThumbs);
+        if (hoverUrls.length > 0) {
+          mediaUrls.push(...hoverUrls);
+          break;
         }
       }
 
@@ -943,7 +1013,7 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
           }
         }
         if (mediaUrls.length === 0) {
-          const domUrls = await resolveMediaUrlsFromDom(page, "video", existingDomUrls);
+          const domUrls = await resolveVideoUrlsWithHover(page, existingDomUrls, existingVideoThumbs);
           mediaUrls.push(...domUrls);
         }
       }
@@ -951,7 +1021,7 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
       if (mediaUrls.length === 0) {
         throw new FlowBrowserError(
           "GENERATION_TIMEOUT",
-          "Veo 视频生成超时（超过 10 分钟仍未返回成品链接）。"
+          "视频生成超时（超过 10 分钟仍未返回成品链接）。"
         );
       }
     }
