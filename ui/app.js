@@ -110,7 +110,20 @@ let showAuthDrawer = false;
 let authDrawerToggledByUser = false;
 let showSettingsDrawer = false;
 
-let activePopover = null; // null | "model" | "ratio" | "count" | "resolution" | "duration" | "refs"
+let activePopover = null; // null | "params" | "refs"
+
+let promptModalJobId = null;
+let dirBrowser = {
+  open: false,
+  loading: false,
+  autoSave: false,
+  currentPath: "",
+  parentPath: null,
+  shortcuts: [],
+  directories: [],
+  newFolderName: "",
+  error: "",
+};
 
 let busyGenerate = false;
 let busyAuth = false;
@@ -1305,6 +1318,8 @@ function ensureAppShell() {
       </div>
       <div id="auth-drawer-slot"></div>
       <div id="settings-drawer-slot"></div>
+      <div id="dir-browser-slot"></div>
+      <div id="prompt-modal-slot"></div>
       <div id="lightbox-slot"></div>
     </div>
   `;
@@ -1449,11 +1464,13 @@ function renderSidebar() {
             : ""
         }
         <div class="sidebar-meta-box">
-          <span class="sidebar-meta-title">输出目录</span>
+          <div class="row-between">
+            <span class="sidebar-meta-title">输出目录</span>
+            <button class="btn btn-xs" id="btn-sidebar-browse-outdir" type="button">浏览</button>
+          </div>
           <span class="sidebar-meta-val" title="${escapeHtml(outDirSummary)}">${escapeHtml(outDirSummary)}</span>
         </div>
         <div class="sidebar-quick-actions">
-          <button class="btn btn-xs" id="btn-sidebar-auth" type="button">账号/Cookie</button>
           <button class="btn btn-xs" id="btn-sidebar-settings" type="button">设置</button>
         </div>
       </div>
@@ -1479,15 +1496,13 @@ function renderSidebar() {
     });
   });
 
-  document.getElementById("btn-sidebar-auth")?.addEventListener("click", () => {
-    authDrawerToggledByUser = true;
-    showAuthDrawer = true;
-    showSettingsDrawer = false;
-    if (isNarrowViewport()) sidebarOpenNarrow = false;
-    renderTopbar();
-    renderSidebar();
-    renderAuthDrawer();
-    renderSettingsDrawer();
+  document.getElementById("btn-sidebar-browse-outdir")?.addEventListener("click", () => {
+    if (isNarrowViewport()) {
+      sidebarOpenNarrow = false;
+      renderTopbar();
+      renderSidebar();
+    }
+    openDirBrowser(state.outputDir || state.settings?.outputDir || "", { autoSave: true });
   });
 
   document.getElementById("btn-sidebar-settings")?.addEventListener("click", () => {
@@ -1698,34 +1713,74 @@ function renderJobCard(job) {
     `
     : "";
 
+  const outputs = Array.isArray(job.outputs) ? job.outputs : [];
+  const thumbsHtml =
+    outputs.length > 0
+      ? `
+        <div class="job-thumbs">
+          ${outputs
+            .slice(0, 4)
+            .map((out) => {
+              const cached = previewCache.get(out.path);
+              const isImg = Boolean(out?.mimeType?.startsWith("image/"));
+              if (out?.exists === false) {
+                return `<span class="job-thumb-item job-thumb-missing" title="文件已移除">已删</span>`;
+              }
+              if (isImg && cached?.previewable && isSafeDataUrl(cached.dataUrl)) {
+                return `
+                  <button class="job-thumb-item" type="button" data-lightbox-path="${escapeHtml(out.path)}" data-lightbox-job="${escapeHtml(job.id)}" title="查看原图：${escapeHtml(out.filename || fileBaseName(out.path))}">
+                    <img src="${escapeHtml(cached.dataUrl)}" alt="${escapeHtml(out.filename || "缩略图")}" />
+                  </button>
+                `;
+              }
+              if (isImg) {
+                return `
+                  <button class="job-thumb-item job-thumb-placeholder" type="button" data-lightbox-path="${escapeHtml(out.path)}" data-lightbox-job="${escapeHtml(job.id)}" title="${escapeHtml(out.filename || "图片")}">
+                    IMG
+                  </button>
+                `;
+              }
+              return `
+                <button class="job-thumb-item job-thumb-video" type="button" data-lightbox-path="${escapeHtml(out.path)}" data-lightbox-job="${escapeHtml(job.id)}" title="查看视频：${escapeHtml(out.filename || fileBaseName(out.path))}">
+                  ▶
+                </button>
+              `;
+            })
+            .join("")}
+          ${outputs.length > 4 ? `<span class="job-thumb-more">+${outputs.length - 4}</span>` : ""}
+        </div>
+      `
+      : "";
+
   return `
     <article class="job-card ${isFocus ? "highlight" : ""} ${isActive ? "active-job" : ""}" data-job-id="${escapeHtml(job.id)}">
-      <div class="row-between">
-        <div class="row">
-          <span class="badge badge-muted">${modeLabel}</span>
-          <span class="badge ${badge.cls}">${badge.label}</span>
-          ${creditsHtml}
-        </div>
-        <div class="row">
-          ${
-            isActive
-              ? `<button class="btn btn-xs btn-danger" data-cancel-job="${escapeHtml(job.id)}" type="button">取消</button>`
-              : `<button class="btn btn-xs" data-reuse-job="${escapeHtml(job.id)}" type="button">复用参数</button>`
-          }
-          <button class="btn btn-xs" data-delete-job="${escapeHtml(job.id)}" type="button">删除</button>
+      <div class="job-card-layout">
+        ${thumbsHtml}
+        <div class="job-card-main">
+          <div class="row-between">
+            <div class="row">
+              <span class="badge badge-muted">${modeLabel}</span>
+              <span class="badge ${badge.cls}">${badge.label}</span>
+              ${creditsHtml}
+            </div>
+            <div class="row">
+              <button class="btn btn-xs" data-view-prompt="${escapeHtml(job.id)}" type="button">查看提示词</button>
+              ${
+                isActive
+                  ? `<button class="btn btn-xs btn-danger" data-cancel-job="${escapeHtml(job.id)}" type="button">取消</button>`
+                  : `<button class="btn btn-xs" data-reuse-job="${escapeHtml(job.id)}" type="button">复用</button>`
+              }
+              <button class="btn btn-xs" data-delete-job="${escapeHtml(job.id)}" type="button">删除</button>
+            </div>
+          </div>
+          <div class="muted-text">
+            ${escapeHtml(job.aspectRatio || "16:9")} · x${escapeHtml(String(job.count || 1))}${escapeHtml(modelText)}${escapeHtml(extraVideo)} · ${escapeHtml(formatTime(job.createdAt))}
+          </div>
+          <div class="job-prompt job-prompt-single" title="${escapeHtml(job.prompt)}">${escapeHtml(job.prompt)}</div>
+          ${progressHtml}
+          ${job.error ? `<div class="job-error">${escapeHtml(job.error)}</div>` : ""}
         </div>
       </div>
-      <div class="muted-text">
-        ${escapeHtml(job.aspectRatio || "16:9")} · x${escapeHtml(String(job.count || 1))}${escapeHtml(modelText)}${escapeHtml(extraVideo)} · ${escapeHtml(formatTime(job.createdAt))}
-      </div>
-      <div class="job-prompt">${escapeHtml(job.prompt)}</div>
-      ${
-        job.optimizedPrompt
-          ? `<div class="job-subprompt">执行提示词：${escapeHtml(job.optimizedPrompt)}</div>`
-          : ""
-      }
-      ${progressHtml}
-      ${job.error ? `<div class="job-error">${escapeHtml(job.error)}</div>` : ""}
     </article>
   `;
 }
@@ -1865,6 +1920,12 @@ function renderMainStage({ force = false } = {}) {
   });
 
   // Bind queue & gallery actions
+  slot.querySelectorAll("[data-view-prompt]").forEach((el) => {
+    el.addEventListener("click", () => {
+      promptModalJobId = el.getAttribute("data-view-prompt");
+      renderPromptModal();
+    });
+  });
   slot.querySelectorAll("[data-cancel-job]").forEach((el) => {
     el.addEventListener("click", () => handleCancelJob(el.getAttribute("data-cancel-job")));
   });
@@ -1928,49 +1989,61 @@ function renderMainStage({ force = false } = {}) {
   });
 }
 
+function ratioIconSvg(ratio) {
+  if (ratio === "9:16" || ratio === "3:4") {
+    return `<svg class="ratio-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="4" y="2" width="8" height="12" rx="1.8"/></svg>`;
+  }
+  if (ratio === "1:1") {
+    return `<svg class="ratio-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="3" y="3" width="10" height="10" rx="1.8"/></svg>`;
+  }
+  return `<svg class="ratio-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="2" y="4" width="12" height="8" rx="1.8"/></svg>`;
+}
+
+function modelIconText(mode) {
+  return mode === "video" ? "🎬" : "🍌";
+}
+
+function estimateCreditsHint() {
+  const count = Math.max(1, Number(draft.count || 1));
+  if (draft.mode === "image") {
+    return "预计消耗 0 积分（或按模型实时计费）";
+  }
+  const perClip = /quality/i.test(draft.model) ? 100 : /fast/i.test(draft.model) ? 20 : 10;
+  return `预计约 ${perClip * count} 积分（上限 ${state.settings?.maxCreditsPerJob ?? 100}）`;
+}
+
 function renderPopoverContent(models, ratios) {
   if (!activePopover) return "";
 
-  if (activePopover === "model") {
+  if (activePopover === "params") {
     return `
-      <div class="composer-popover" id="composer-popover" role="dialog" aria-label="选择生成模型">
-        <div class="popover-header">
-          <h3 class="popover-title">选择生成模型</h3>
-          <button class="btn btn-xs" id="btn-close-popover" type="button">完成</button>
+      <div class="composer-popover flow-params-popover" id="composer-popover" role="dialog" aria-label="生成参数设置">
+        <div class="flow-mode-tabs" role="tablist" aria-label="生成模式">
+          <button
+            class="flow-mode-tab ${draft.mode === "image" ? "active" : ""}"
+            id="mode-image"
+            role="tab"
+            type="button"
+            aria-selected="${draft.mode === "image"}"
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>
+            <span>Image</span>
+          </button>
+          <button
+            class="flow-mode-tab ${draft.mode === "video" ? "active" : ""}"
+            id="mode-video"
+            role="tab"
+            type="button"
+            aria-selected="${draft.mode === "video"}"
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="2" y="5" width="15" height="14" rx="2"/><polygon points="23 7 17 12 23 17 23 7"/></svg>
+            <span>Video</span>
+          </button>
         </div>
-        <div class="field">
-          <label for="model-select">模型列表</label>
-          <select id="model-select">
-            ${models
-              .map(
-                (m) =>
-                  `<option value="${escapeHtml(m.id)}" ${draft.model === m.id ? "selected" : ""}>${escapeHtml(m.label)}</option>`
-              )
-              .join("")}
-          </select>
-        </div>
-        <div class="popover-option-grid">
-          ${models
-            .map(
-              (m) =>
-                `<button class="popover-option-btn ${draft.model === m.id ? "selected" : ""}" data-select-model="${escapeHtml(m.id)}" type="button">${escapeHtml(m.label)}</button>`
-            )
-            .join("")}
-        </div>
-      </div>
-    `;
-  }
 
-  if (activePopover === "ratio") {
-    return `
-      <div class="composer-popover" id="composer-popover" role="dialog" aria-label="选择画幅比例">
-        <div class="popover-header">
-          <h3 class="popover-title">画幅比例</h3>
-          <button class="btn btn-xs" id="btn-close-popover" type="button">完成</button>
-        </div>
-        <div class="field">
-          <label for="ratio-select">比例</label>
-          <select id="ratio-select">
+        <div class="flow-select-row">
+          <span class="flow-select-icon">${ratioIconSvg(draft.aspectRatio)}</span>
+          <select id="ratio-select" class="flow-select" aria-label="画幅比例">
             ${ratios
               .map(
                 (r) =>
@@ -1979,88 +2052,57 @@ function renderPopoverContent(models, ratios) {
               .join("")}
           </select>
         </div>
-        <div class="popover-option-grid">
-          ${ratios
-            .map(
-              (r) =>
-                `<button class="popover-option-btn ${draft.aspectRatio === r.value ? "selected" : ""}" data-select-ratio="${escapeHtml(r.value)}" type="button">${escapeHtml(r.label)}</button>`
-            )
-            .join("")}
-        </div>
-      </div>
-    `;
-  }
 
-  if (activePopover === "count") {
-    return `
-      <div class="composer-popover" id="composer-popover" role="dialog" aria-label="选择生成数量">
-        <div class="popover-header">
-          <h3 class="popover-title">生成数量</h3>
-          <button class="btn btn-xs" id="btn-close-popover" type="button">完成</button>
-        </div>
-        <div class="field">
-          <label for="count-select">每次输出数量</label>
-          <select id="count-select">
-            <option value="1" ${draft.count === "1" ? "selected" : ""}>1</option>
-            <option value="2" ${draft.count === "2" ? "selected" : ""}>2</option>
-            <option value="3" ${draft.count === "3" ? "selected" : ""}>3</option>
-            <option value="4" ${draft.count === "4" ? "selected" : ""}>4</option>
+        <div class="flow-popover-divider"></div>
+
+        <div class="flow-select-row">
+          <span class="flow-select-icon">${modelIconText(draft.mode)}</span>
+          <select id="model-select" class="flow-select" aria-label="生成模型">
+            ${models
+              .map(
+                (m) =>
+                  `<option value="${escapeHtml(m.id)}" ${draft.model === m.id ? "selected" : ""}>${escapeHtml(m.label)}</option>`
+              )
+              .join("")}
           </select>
         </div>
-        <div class="popover-option-grid">
-          ${["1", "2", "3", "4"]
-            .map(
-              (n) =>
-                `<button class="popover-option-btn ${draft.count === n ? "selected" : ""}" data-select-count="${n}" type="button">x${n}</button>`
-            )
-            .join("")}
-        </div>
-      </div>
-    `;
-  }
 
-  if (activePopover === "resolution" && draft.mode === "video") {
-    return `
-      <div class="composer-popover" id="composer-popover" role="dialog" aria-label="选择输出分辨率">
-        <div class="popover-header">
-          <h3 class="popover-title">输出分辨率</h3>
-          <button class="btn btn-xs" id="btn-close-popover" type="button">完成</button>
-        </div>
-        <div class="field">
-          <label for="resolution-select">分辨率</label>
-          <select id="resolution-select">
-            <option value="720p" ${draft.resolution === "720p" ? "selected" : ""}>720p</option>
-            <option value="360p" ${draft.resolution === "360p" ? "selected" : ""}>360p</option>
-          </select>
-        </div>
-        <div class="popover-option-grid">
-          ${["720p", "360p"]
-            .map(
-              (res) =>
-                `<button class="popover-option-btn ${draft.resolution === res ? "selected" : ""}" data-select-resolution="${res}" type="button">${res}</button>`
-            )
-            .join("")}
-        </div>
-      </div>
-    `;
-  }
+        ${
+          draft.mode === "video"
+            ? `
+              <div class="flow-sub-section">
+                <div class="flow-sub-label">分辨率与时长</div>
+                <div class="flow-inline-segments">
+                  <div class="flow-seg-bar" role="group" aria-label="输出分辨率">
+                    ${["720p", "360p"]
+                      .map(
+                        (res) =>
+                          `<button class="flow-seg-btn ${draft.resolution === res ? "active" : ""}" data-select-resolution="${res}" type="button">${res}</button>`
+                      )
+                      .join("")}
+                  </div>
+                  <div class="flow-seg-bar" role="group" aria-label="视频时长">
+                    <button class="flow-seg-btn ${draft.duration === "8" ? "active" : ""}" data-select-duration="8" type="button">8s</button>
+                  </div>
+                </div>
+              </div>
+            `
+            : ""
+        }
 
-  if (activePopover === "duration" && draft.mode === "video") {
-    return `
-      <div class="composer-popover" id="composer-popover" role="dialog" aria-label="选择视频时长">
-        <div class="popover-header">
-          <h3 class="popover-title">视频时长</h3>
-          <button class="btn btn-xs" id="btn-close-popover" type="button">完成</button>
+        <div class="flow-sub-section">
+          <div class="flow-sub-label">生成数量</div>
+          <div class="flow-seg-bar flow-count-bar" role="group" aria-label="生成数量">
+            ${["1", "2", "3", "4"]
+              .map(
+                (n) =>
+                  `<button class="flow-seg-btn ${draft.count === n ? "active" : ""}" data-select-count="${n}" type="button">x${n}</button>`
+              )
+              .join("")}
+          </div>
         </div>
-        <div class="field">
-          <label for="duration-select">时长</label>
-          <select id="duration-select">
-            <option value="8" ${draft.duration === "8" ? "selected" : ""}>8s</option>
-          </select>
-        </div>
-        <div class="popover-option-grid">
-          <button class="popover-option-btn ${draft.duration === "8" ? "selected" : ""}" data-select-duration="8" type="button">8s</button>
-        </div>
+
+        <div class="flow-popover-foot">${escapeHtml(estimateCreditsHint())}</div>
       </div>
     `;
   }
@@ -2253,64 +2295,58 @@ function renderComposer() {
   slot.innerHTML = `
     <section class="composer-dock" id="creation-workbench" aria-label="创作提示词区">
       ${renderPopoverContent(models, ratios)}
-
-      <div class="composer-top-row">
-        <div class="segmented" role="tablist" aria-label="生成模式">
-          <button
-            class="segmented-btn ${draft.mode === "image" ? "active" : ""}"
-            id="mode-image"
-            role="tab"
-            type="button"
-            aria-selected="${draft.mode === "image"}"
-          >图片</button>
-          <button
-            class="segmented-btn ${draft.mode === "video" ? "active" : ""}"
-            id="mode-video"
-            role="tab"
-            type="button"
-            aria-selected="${draft.mode === "video"}"
-          >Veo 视频</button>
-        </div>
-
-        <div class="composer-pills">
-          <button class="param-pill-btn ${activePopover === "model" ? "active" : ""}" id="btn-popover-model" type="button" title="选择模型">
-            <span class="param-pill-text">${escapeHtml(draft.model)}</span>
-          </button>
-          <button class="param-pill-btn ${activePopover === "ratio" ? "active" : ""}" id="btn-popover-ratio" type="button" title="选择画幅比例">
-            <span>${escapeHtml(draft.aspectRatio)}</span>
-          </button>
-          <button class="param-pill-btn ${activePopover === "count" ? "active" : ""}" id="btn-popover-count" type="button" title="选择生成数量">
-            <span>x${escapeHtml(draft.count)}</span>
-          </button>
-          ${
-            draft.mode === "video"
-              ? `
-                <button class="param-pill-btn ${activePopover === "resolution" ? "active" : ""}" id="btn-popover-resolution" type="button" title="选择分辨率">
-                  <span>${escapeHtml(draft.resolution)}</span>
-                </button>
-                <button class="param-pill-btn ${activePopover === "duration" ? "active" : ""}" id="btn-popover-duration" type="button" title="选择时长">
-                  <span>${escapeHtml(draft.duration)}s</span>
-                </button>
-              `
-              : ""
-          }
-          <button class="param-pill-btn ${activePopover === "refs" ? "active" : ""}" id="btn-popover-refs" type="button" title="参考图与首尾帧">
-            <span>${draft.mode === "video" ? "首尾帧/参考" : "参考图"}${refCount > 0 ? ` (${refCount})` : ""}</span>
-          </button>
-        </div>
-      </div>
-
       ${attachmentChipsHtml}
 
-      <div class="composer-input-row">
+      <div class="composer-bar">
+        <button
+          class="composer-icon-btn ${activePopover === "refs" ? "active" : ""}"
+          id="btn-popover-refs"
+          type="button"
+          title="${draft.mode === "video" ? "添加首尾帧 / 参考素材" : "添加参考图"}"
+          aria-label="添加参考图"
+        >
+          <span>+</span>
+          ${refCount > 0 ? `<span class="composer-ref-badge">${refCount}</span>` : ""}
+        </button>
+
         <textarea
           id="prompt-input"
+          rows="2"
           placeholder="${
             draft.mode === "video"
-              ? "描述动态画面、运镜与光影（Ctrl/Cmd + Enter 提交）…"
-              : "描述画面主体、构图、材质与光线（Ctrl/Cmd + Enter 提交）…"
+              ? "What do you want to create? 描述动态画面与运镜（Ctrl+Enter 提交）"
+              : "What do you want to create? 描述你想生成的画面（Ctrl+Enter 提交）"
           }"
         >${escapeHtml(draft.prompt)}</textarea>
+
+        <div class="composer-bar-right">
+          <button
+            class="flow-params-trigger ${activePopover === "params" ? "active" : ""}"
+            id="btn-popover-params"
+            type="button"
+            title="切换模式、模型、画幅比例与数量"
+          >
+            <span class="flow-trigger-icon">${modelIconText(draft.mode)}</span>
+            <span class="flow-trigger-model">${escapeHtml(draft.model)}</span>
+            <span class="flow-trigger-ratio">${ratioIconSvg(draft.aspectRatio)}</span>
+            <span class="flow-trigger-count">x${escapeHtml(draft.count)}</span>
+          </button>
+
+          <button
+            class="composer-send-btn"
+            id="btn-generate"
+            type="button"
+            title="${draft.mode === "video" ? "生成视频 (Veo)" : "生成图片"}"
+            aria-label="${draft.mode === "video" ? "生成视频 (Veo)" : "生成图片"}"
+            ${busyGenerate ? "disabled" : ""}
+          >
+            ${
+              busyGenerate
+                ? `<span class="send-spinner">…</span>`
+                : `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>`
+            }
+          </button>
+        </div>
       </div>
 
       <div class="composer-footer">
@@ -2324,18 +2360,15 @@ function renderComposer() {
         <div class="composer-footer-actions">
           ${
             canMessage
-              ? `<button class="btn btn-secondary btn-sm" id="btn-ai-generate" type="button" ${busyGenerate ? "disabled" : ""}>AI 润色并生成</button>`
+              ? `<button class="btn btn-secondary btn-xs" id="btn-ai-generate" type="button" ${busyGenerate ? "disabled" : ""}>AI 润色并生成</button>`
               : ""
           }
-          <button class="btn btn-primary btn-sm" id="btn-generate" type="button" ${busyGenerate ? "disabled" : ""}>
-            ${busyGenerate ? "提交中…" : draft.mode === "video" ? "生成视频 (Veo)" : "生成图片"}
-          </button>
         </div>
       </div>
     </section>
   `;
 
-  // Mode buttons
+  // Mode buttons (inside params popover)
   document.getElementById("mode-image")?.addEventListener("click", () => switchMode("image"));
   document.getElementById("mode-video")?.addEventListener("click", () => switchMode("video"));
 
@@ -2344,11 +2377,7 @@ function renderComposer() {
     activePopover = activePopover === name ? null : name;
     renderComposer();
   };
-  document.getElementById("btn-popover-model")?.addEventListener("click", () => togglePopover("model"));
-  document.getElementById("btn-popover-ratio")?.addEventListener("click", () => togglePopover("ratio"));
-  document.getElementById("btn-popover-count")?.addEventListener("click", () => togglePopover("count"));
-  document.getElementById("btn-popover-resolution")?.addEventListener("click", () => togglePopover("resolution"));
-  document.getElementById("btn-popover-duration")?.addEventListener("click", () => togglePopover("duration"));
+  document.getElementById("btn-popover-params")?.addEventListener("click", () => togglePopover("params"));
   document.getElementById("btn-popover-refs")?.addEventListener("click", () => togglePopover("refs"));
   document.getElementById("btn-close-popover")?.addEventListener("click", () => {
     activePopover = null;
@@ -2360,58 +2389,29 @@ function renderComposer() {
     draft.model = e.target.value;
     renderComposer();
   });
-  slot.querySelectorAll("[data-select-model]").forEach((el) => {
-    el.addEventListener("click", () => {
-      draft.model = el.getAttribute("data-select-model") || draft.model;
-      activePopover = null;
-      renderComposer();
-    });
-  });
 
   document.getElementById("ratio-select")?.addEventListener("change", (e) => {
     draft.aspectRatio = e.target.value;
     renderComposer();
   });
-  slot.querySelectorAll("[data-select-ratio]").forEach((el) => {
-    el.addEventListener("click", () => {
-      draft.aspectRatio = el.getAttribute("data-select-ratio") || draft.aspectRatio;
-      activePopover = null;
-      renderComposer();
-    });
-  });
 
-  document.getElementById("count-select")?.addEventListener("change", (e) => {
-    draft.count = e.target.value;
-    renderComposer();
-  });
   slot.querySelectorAll("[data-select-count]").forEach((el) => {
     el.addEventListener("click", () => {
       draft.count = el.getAttribute("data-select-count") || draft.count;
-      activePopover = null;
       renderComposer();
     });
   });
 
-  document.getElementById("resolution-select")?.addEventListener("change", (e) => {
-    draft.resolution = e.target.value;
-    renderComposer();
-  });
   slot.querySelectorAll("[data-select-resolution]").forEach((el) => {
     el.addEventListener("click", () => {
       draft.resolution = el.getAttribute("data-select-resolution") || draft.resolution;
-      activePopover = null;
       renderComposer();
     });
   });
 
-  document.getElementById("duration-select")?.addEventListener("change", (e) => {
-    draft.duration = e.target.value;
-    renderComposer();
-  });
   slot.querySelectorAll("[data-select-duration]").forEach((el) => {
     el.addEventListener("click", () => {
       draft.duration = el.getAttribute("data-select-duration") || draft.duration;
-      activePopover = null;
       renderComposer();
     });
   });
@@ -2615,7 +2615,10 @@ function renderSettingsDrawer() {
             </div>
             <div class="field param-span-2">
               <label for="cfg-outdir">输出目录</label>
-              <input id="cfg-outdir" type="text" value="${escapeHtml(draftSettings.outputDir)}" />
+              <div class="ref-input-row">
+                <input id="cfg-outdir" type="text" value="${escapeHtml(draftSettings.outputDir)}" />
+                <button class="btn btn-sm" id="btn-browse-outdir" type="button">浏览…</button>
+              </div>
             </div>
             <div class="field">
               <label for="cfg-max-credits">单次积分上限 (Max Credits)</label>
@@ -2676,6 +2679,9 @@ function renderSettingsDrawer() {
   document.getElementById("cfg-outdir")?.addEventListener("input", (e) => {
     draftSettings.outputDir = e.target.value;
   });
+  document.getElementById("btn-browse-outdir")?.addEventListener("click", () => {
+    openDirBrowser(draftSettings.outputDir || state.outputDir || "", { autoSave: false });
+  });
   document.getElementById("cfg-max-credits")?.addEventListener("input", (e) => {
     draftSettings.maxCreditsPerJob = e.target.value;
   });
@@ -2686,6 +2692,241 @@ function renderSettingsDrawer() {
     draftSettings.defaultVideoModel = e.target.value;
   });
   document.getElementById("btn-save-settings")?.addEventListener("click", handleSaveSettings);
+}
+
+async function openDirBrowser(startPath, { autoSave = false } = {}) {
+  dirBrowser.open = true;
+  dirBrowser.loading = true;
+  dirBrowser.autoSave = Boolean(autoSave);
+  dirBrowser.error = "";
+  dirBrowser.newFolderName = "";
+  renderDirBrowserModal();
+  await loadDirectoryListing(startPath);
+}
+
+async function loadDirectoryListing(targetPath, createFolder = "") {
+  dirBrowser.loading = true;
+  dirBrowser.error = "";
+  renderDirBrowserModal();
+  try {
+    const args = {};
+    if (targetPath) args.path = targetPath;
+    if (createFolder) args.createFolder = createFolder;
+    const res = await app.callServerTool({
+      name: "browse_directories",
+      arguments: args,
+    });
+    dirBrowser.loading = false;
+    if (res?.isError || res?.structuredContent?.ok === false) {
+      dirBrowser.error = extractToolError(res, "无法读取目录");
+      renderDirBrowserModal();
+      return;
+    }
+    const sc = res?.structuredContent || {};
+    dirBrowser.currentPath = sc.currentPath || targetPath || "";
+    dirBrowser.parentPath = sc.parentPath || null;
+    dirBrowser.shortcuts = Array.isArray(sc.shortcuts) ? sc.shortcuts : [];
+    dirBrowser.directories = Array.isArray(sc.directories) ? sc.directories : [];
+    dirBrowser.newFolderName = "";
+    renderDirBrowserModal();
+  } catch (err) {
+    dirBrowser.loading = false;
+    dirBrowser.error = err?.message || String(err);
+    renderDirBrowserModal();
+  }
+}
+
+async function confirmDirBrowserSelection() {
+  const chosen = (dirBrowser.currentPath || "").trim();
+  if (!chosen) return;
+  draftSettings.outputDir = chosen;
+  const shouldAutoSave = dirBrowser.autoSave;
+  dirBrowser.open = false;
+  renderDirBrowserModal();
+
+  if (showSettingsDrawer) {
+    renderSettingsDrawer();
+  }
+
+  if (shouldAutoSave) {
+    try {
+      const res = await app.callServerTool({
+        name: "update_settings",
+        arguments: { outputDir: chosen },
+      });
+      if (!res?.isError && res?.structuredContent?.state) {
+        applyIncomingState(res.structuredContent.state);
+      } else if (!res?.isError && res?.structuredContent) {
+        applyIncomingState(res.structuredContent);
+      }
+      setBanner(`输出目录已更新为：${chosen}`, "info");
+    } catch (err) {
+      setBanner(`保存输出目录失败：${err?.message || err}`, "err");
+    }
+  }
+}
+
+function renderDirBrowserModal() {
+  const slot = document.getElementById("dir-browser-slot");
+  if (!slot) return;
+  if (!dirBrowser.open) {
+    slot.innerHTML = "";
+    return;
+  }
+
+  slot.innerHTML = `
+    <div class="modal-backdrop" id="dir-browser-backdrop">
+      <section class="modal-dialog dir-browser-dialog" id="dir-browser-modal" role="dialog" aria-modal="true" aria-label="选择输出目录">
+        <div class="modal-header">
+          <h2 class="modal-title">选择输出目录</h2>
+          <button class="btn btn-xs" id="btn-close-dir-browser" type="button">取消</button>
+        </div>
+        <div class="modal-body">
+          ${
+            dirBrowser.shortcuts.length > 0
+              ? `
+                <div class="dir-shortcuts">
+                  ${dirBrowser.shortcuts
+                    .map(
+                      (s) =>
+                        `<button class="btn btn-xs" data-dir-nav="${escapeHtml(s.path)}" type="button">${escapeHtml(s.label)}</button>`
+                    )
+                    .join("")}
+                </div>
+              `
+              : ""
+          }
+          <div class="dir-path-bar">
+            <button class="btn btn-xs" id="btn-dir-up" type="button" ${!dirBrowser.parentPath || dirBrowser.loading ? "disabled" : ""}>上一级</button>
+            <span class="dir-current-path" title="${escapeHtml(dirBrowser.currentPath)}">${escapeHtml(dirBrowser.currentPath || "加载中…")}</span>
+          </div>
+          ${dirBrowser.error ? `<div class="job-error">${escapeHtml(dirBrowser.error)}</div>` : ""}
+          <div class="dir-list">
+            ${
+              dirBrowser.loading
+                ? `<div class="muted-text" style="padding:12px;text-align:center;">正在读取目录…</div>`
+                : dirBrowser.directories.length === 0
+                  ? `<div class="muted-text" style="padding:12px;text-align:center;">当前目录下无子文件夹</div>`
+                  : dirBrowser.directories
+                      .map(
+                        (d) =>
+                          `<button class="dir-item" data-dir-nav="${escapeHtml(d.path)}" type="button"><span>📁</span><span class="dir-item-name">${escapeHtml(d.name)}</span></button>`
+                      )
+                      .join("")
+            }
+          </div>
+          <div class="ref-input-row">
+            <input id="dir-new-folder-input" type="text" placeholder="新建子文件夹名称…" value="${escapeHtml(dirBrowser.newFolderName)}" />
+            <button class="btn btn-xs" id="btn-dir-create-folder" type="button" ${dirBrowser.loading ? "disabled" : ""}>新建</button>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <span class="muted-text">选定后图片/视频将默认保存到此目录</span>
+          <button class="btn btn-primary btn-sm" id="btn-dir-confirm" type="button" ${!dirBrowser.currentPath || dirBrowser.loading ? "disabled" : ""}>选择此目录</button>
+        </div>
+      </section>
+    </div>
+  `;
+
+  document.getElementById("dir-browser-backdrop")?.addEventListener("click", (e) => {
+    if (e.target?.id === "dir-browser-backdrop") {
+      dirBrowser.open = false;
+      renderDirBrowserModal();
+    }
+  });
+  document.getElementById("btn-close-dir-browser")?.addEventListener("click", () => {
+    dirBrowser.open = false;
+    renderDirBrowserModal();
+  });
+  document.getElementById("btn-dir-up")?.addEventListener("click", () => {
+    if (dirBrowser.parentPath) loadDirectoryListing(dirBrowser.parentPath);
+  });
+  slot.querySelectorAll("[data-dir-nav]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const target = el.getAttribute("data-dir-nav");
+      if (target) loadDirectoryListing(target);
+    });
+  });
+  document.getElementById("dir-new-folder-input")?.addEventListener("input", (e) => {
+    dirBrowser.newFolderName = e.target.value;
+  });
+  document.getElementById("btn-dir-create-folder")?.addEventListener("click", () => {
+    const name = (dirBrowser.newFolderName || "").trim();
+    if (!name) return;
+    loadDirectoryListing(dirBrowser.currentPath, name);
+  });
+  document.getElementById("btn-dir-confirm")?.addEventListener("click", confirmDirBrowserSelection);
+}
+
+function renderPromptModal() {
+  const slot = document.getElementById("prompt-modal-slot");
+  if (!slot) return;
+  if (!promptModalJobId) {
+    slot.innerHTML = "";
+    return;
+  }
+  const job = (state.jobs || []).find((j) => j.id === promptModalJobId);
+  if (!job) {
+    promptModalJobId = null;
+    slot.innerHTML = "";
+    return;
+  }
+
+  slot.innerHTML = `
+    <div class="modal-backdrop" id="prompt-modal-backdrop">
+      <section class="modal-dialog" id="prompt-modal" role="dialog" aria-modal="true" aria-label="完整提示词">
+        <div class="modal-header">
+          <h2 class="modal-title">完整提示词</h2>
+          <button class="btn btn-xs" id="btn-close-prompt-modal" type="button">关闭</button>
+        </div>
+        <div class="modal-body">
+          <div class="field">
+            <label>原始提示词</label>
+            <div class="prompt-modal-box">${escapeHtml(job.prompt || "")}</div>
+          </div>
+          ${
+            job.optimizedPrompt
+              ? `
+                <div class="field">
+                  <label>润色后执行提示词</label>
+                  <div class="prompt-modal-box">${escapeHtml(job.optimizedPrompt)}</div>
+                </div>
+              `
+              : ""
+          }
+        </div>
+        <div class="modal-footer">
+          <button class="btn btn-sm" id="btn-prompt-reuse" type="button">复用参数</button>
+          <button class="btn btn-primary btn-sm" id="btn-prompt-copy" type="button">复制提示词</button>
+        </div>
+      </section>
+    </div>
+  `;
+
+  document.getElementById("prompt-modal-backdrop")?.addEventListener("click", (e) => {
+    if (e.target?.id === "prompt-modal-backdrop") {
+      promptModalJobId = null;
+      renderPromptModal();
+    }
+  });
+  document.getElementById("btn-close-prompt-modal")?.addEventListener("click", () => {
+    promptModalJobId = null;
+    renderPromptModal();
+  });
+  document.getElementById("btn-prompt-reuse")?.addEventListener("click", () => {
+    const id = job.id;
+    promptModalJobId = null;
+    renderPromptModal();
+    handleReuseJob(id);
+  });
+  document.getElementById("btn-prompt-copy")?.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(job.prompt || "");
+      setBanner("已复制提示词到剪贴板。", "info");
+    } catch {
+      setBanner("当前环境不支持一键复制，请手动选中复制。", "warn");
+    }
+  });
 }
 
 function getLightboxStageHtml() {
@@ -2912,6 +3153,16 @@ document.addEventListener("keydown", (e) => {
     renderSettingsDrawer();
     return;
   }
+  if (dirBrowser.open) {
+    dirBrowser.open = false;
+    renderDirBrowserModal();
+    return;
+  }
+  if (promptModalJobId) {
+    promptModalJobId = null;
+    renderPromptModal();
+    return;
+  }
   if (showAuthDrawer) {
     authDrawerToggledByUser = true;
     showAuthDrawer = false;
@@ -2930,9 +3181,11 @@ document.addEventListener("click", (e) => {
   if (!activePopover) return;
   if (!document.contains(e.target)) return;
   const popoverEl = document.getElementById("composer-popover");
-  const pillsEl = document.querySelector(".composer-pills");
+  const triggerEl = document.getElementById("btn-popover-params");
+  const refsTriggerEl = document.getElementById("btn-popover-refs");
   if (popoverEl && popoverEl.contains(e.target)) return;
-  if (pillsEl && pillsEl.contains(e.target)) return;
+  if (triggerEl && triggerEl.contains(e.target)) return;
+  if (refsTriggerEl && refsTriggerEl.contains(e.target)) return;
   activePopover = null;
   renderComposer();
 });

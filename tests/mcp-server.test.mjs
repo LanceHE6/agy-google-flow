@@ -33,6 +33,7 @@ const EXPECTED_TOOLS = [
   "save_media_copy",
   "delete_media",
   "upload_reference_media",
+  "browse_directories",
 ];
 
 function makeTempDir(prefix = "flow-mcp-test-") {
@@ -100,8 +101,19 @@ test("MCP stdio server exposes resource + all 19 tools with unified error envelo
   assert.deepEqual(toolNames, [...EXPECTED_TOOLS].sort());
   const delMediaTool = toolsRes.tools.find((tool) => tool.name === "delete_media");
   const uploadRefTool = toolsRes.tools.find((tool) => tool.name === "upload_reference_media");
+  const browseDirTool = toolsRes.tools.find((tool) => tool.name === "browse_directories");
   assert.deepEqual(delMediaTool._meta?.ui?.visibility, ["app"]);
   assert.deepEqual(uploadRefTool._meta?.ui?.visibility, ["app"]);
+  assert.deepEqual(browseDirTool._meta?.ui?.visibility, ["app"]);
+
+  // Verify browse_directories lists and creates subdirectories safely
+  const browseRes = await client.callTool({
+    name: "browse_directories",
+    arguments: { path: dataDir, createFolder: "custom_out" },
+  });
+  assert.equal(browseRes.structuredContent.ok, true);
+  assert.equal(browseRes.structuredContent.currentPath, path.join(dataDir, "custom_out"));
+  assert.ok(fs.existsSync(path.join(dataDir, "custom_out")));
 
   // 3. open_studio
   const openRes = await client.callTool({

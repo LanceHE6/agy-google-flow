@@ -878,6 +878,105 @@ server.registerTool(
   })
 );
 
+// 20. App-only: browse local directories for selecting output folder
+server.registerTool(
+  "browse_directories",
+  {
+    title: "Browse local directories",
+    description:
+      "App-only tool to list subdirectories and shortcuts so the user can visually pick or create an output directory.",
+    inputSchema: {
+      path: z.string().optional(),
+      createFolder: z.string().max(120).optional(),
+    },
+    _meta: { ui: { visibility: ["app"] } },
+  },
+  wrapTool(async ({ path: dirPath, createFolder }) => {
+    const home = os.homedir();
+    const defaultOut = store.defaultOutputDir;
+    const currentOut = store.getState().outputDir || defaultOut;
+    let target = path.resolve(
+      dirPath && dirPath.trim() ? dirPath.trim().replace(/^~(?=\/|$)/, home) : currentOut
+    );
+
+    const blockedRoots = [
+      path.join(home, ".ssh"),
+      path.join(home, ".gnupg"),
+      path.join(home, ".aws"),
+      path.join(home, ".config", "gh"),
+    ];
+    if (blockedRoots.some((b) => target === b || target.startsWith(b + path.sep))) {
+      throw new Error("出于安全限制，不允许浏览该敏感目录。");
+    }
+
+    if (!fs.existsSync(target) || !fs.statSync(target).isDirectory()) {
+      target = fs.existsSync(home) ? home : "/";
+    }
+
+    if (createFolder && createFolder.trim()) {
+      const cleanName = createFolder.trim();
+      if (cleanName.includes("/") || cleanName.includes("\\") || cleanName === "." || cleanName === "..") {
+        throw new Error("文件夹名称不能包含路径分隔符。");
+      }
+      const createdPath = path.join(target, cleanName);
+      fs.mkdirSync(createdPath, { recursive: true });
+      target = createdPath;
+    }
+
+    const parent = path.dirname(target);
+    const parentPath = parent && parent !== target ? parent : null;
+
+    const entries = [];
+    try {
+      const dirents = fs.readdirSync(target, { withFileTypes: true });
+      for (const d of dirents) {
+        if (!d.name || d.name.startsWith(".")) continue;
+        const full = path.join(target, d.name);
+        let isDir = d.isDirectory();
+        if (!isDir && d.isSymbolicLink()) {
+          try {
+            isDir = fs.statSync(full).isDirectory();
+          } catch {
+            isDir = false;
+          }
+        }
+        if (isDir) {
+          entries.push({ name: d.name, path: full });
+        }
+      }
+    } catch {
+      // Unreadable directory: return empty list
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name, "zh-CN"));
+
+    const shortcutCandidates = [
+      { label: "默认输出目录", path: defaultOut },
+      { label: "主目录 (~)", path: home },
+      { label: "Pictures", path: path.join(home, "Pictures") },
+      { label: "Downloads", path: path.join(home, "Downloads") },
+      { label: "code", path: path.join(home, "code") },
+    ];
+    const shortcuts = shortcutCandidates.filter((s) => {
+      try {
+        return fs.existsSync(s.path) && fs.statSync(s.path).isDirectory();
+      } catch {
+        return false;
+      }
+    });
+
+    return {
+      content: [{ type: "text", text: target }],
+      structuredContent: {
+        ok: true,
+        currentPath: target,
+        parentPath,
+        shortcuts,
+        directories: entries.slice(0, 200),
+      },
+    };
+  })
+);
+
 const transport = new StdioServerTransport(process.stdin, process.stdout, {
   maxBufferSize: 20 * 1024 * 1024,
 });

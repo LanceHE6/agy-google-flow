@@ -700,26 +700,38 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
       );
       await frame.locator("#chip-filter-all").click();
 
-      // Open and inspect every composer popover at narrow viewport (must not clip or overflow)
-      for (const trigger of ["#btn-popover-model", "#btn-popover-ratio", "#btn-popover-count", "#btn-popover-refs"]) {
-        await frame.locator(trigger).click();
-        await frame.locator("#composer-popover").waitFor({ state: "visible" });
+      // Confirm no duplicate 账号/Cookie button in sidebar
+      assert.equal(await frame.locator("#btn-sidebar-auth").count(), 0, "Sidebar must NOT duplicate 账号/Cookie button");
+
+      // Open and inspect Flow-style unified params popover & refs popover at narrow viewport
+      await frame.locator("#btn-popover-params").click();
+      await frame.locator("#composer-popover").waitFor({ state: "visible" });
+      {
         const inv = await inspectFrameInvariants(contentFrame);
-        assert.equal(inv.overflowX, false, `${vp.width}x${vp.height} ${trigger} caused overflow`);
-        assert.equal(inv.popoverOutOfBounds, null, `${vp.width}x${vp.height} ${trigger} clipped: ${JSON.stringify(inv.popoverOutOfBounds)}`);
-        await frame.locator("#btn-close-popover").click();
+        assert.equal(inv.overflowX, false, `${vp.width}x${vp.height} params popover caused overflow`);
+        assert.equal(inv.popoverOutOfBounds, null, `${vp.width}x${vp.height} params popover clipped: ${JSON.stringify(inv.popoverOutOfBounds)}`);
       }
 
-      // Switch to video mode & inspect resolution + duration popovers
+      // Switch to video mode inside params popover & verify resolution/duration controls fit cleanly
       await frame.locator("#mode-video").click();
-      for (const trigger of ["#btn-popover-resolution", "#btn-popover-duration", "#btn-popover-refs"]) {
-        await frame.locator(trigger).click();
-        await frame.locator("#composer-popover").waitFor({ state: "visible" });
+      await frame.locator("[data-select-resolution='720p']").waitFor({ state: "visible" });
+      await frame.locator("[data-select-duration='8']").waitFor({ state: "visible" });
+      {
         const inv = await inspectFrameInvariants(contentFrame);
-        assert.equal(inv.overflowX, false, `${vp.width}x${vp.height} video ${trigger} caused overflow`);
-        assert.equal(inv.popoverOutOfBounds, null, `${vp.width}x${vp.height} video ${trigger} clipped: ${JSON.stringify(inv.popoverOutOfBounds)}`);
-        await frame.locator("#btn-close-popover").click();
+        assert.equal(inv.overflowX, false, `${vp.width}x${vp.height} video params popover caused overflow`);
+        assert.equal(inv.popoverOutOfBounds, null, `${vp.width}x${vp.height} video params popover clipped: ${JSON.stringify(inv.popoverOutOfBounds)}`);
       }
+      await frame.locator("#btn-popover-params").click();
+
+      // Inspect refs popover
+      await frame.locator("#btn-popover-refs").click();
+      await frame.locator("#composer-popover").waitFor({ state: "visible" });
+      {
+        const inv = await inspectFrameInvariants(contentFrame);
+        assert.equal(inv.overflowX, false, `${vp.width}x${vp.height} video refs popover caused overflow`);
+        assert.equal(inv.popoverOutOfBounds, null, `${vp.width}x${vp.height} video refs popover clipped: ${JSON.stringify(inv.popoverOutOfBounds)}`);
+      }
+      await frame.locator("#btn-close-popover").click();
 
       const finalInv = await inspectFrameInvariants(contentFrame);
       assert.equal(finalInv.overflowX, false);
@@ -795,7 +807,7 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
 
     const frame = page.frameLocator("#studio-frame");
     await frame.locator(".gallery-card").waitFor({ state: "visible" });
-    await frame.locator("#btn-popover-model").click();
+    await frame.locator("#btn-popover-params").click();
     await frame.locator("#composer-popover").waitFor({ state: "visible" });
 
     const frameHandle = await page.$("#studio-frame");
@@ -939,15 +951,16 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
     await frame.locator("#btn-generate").waitFor({ state: "visible" });
     assert.equal(await frame.locator("#btn-ai-generate").count(), 0, "#btn-ai-generate must hide when canMessage=false");
 
-    // Choose 1:1 via popover -> switch to Video -> must clamp to 16:9
-    await frame.locator("#btn-popover-ratio").click();
-    await frame.locator("[data-select-ratio='1:1']").click();
-    await frame.locator("#btn-popover-ratio").getByText("1:1").waitFor({ state: "visible" });
+    // Choose 1:1 via Flow-style params popover -> switch to Video -> must clamp to 16:9
+    await frame.locator("#btn-popover-params").click();
+    await frame.locator("#ratio-select").selectOption("1:1");
+    assert.equal(await frame.locator("#ratio-select").inputValue(), "1:1");
 
     await frame.locator("#mode-video").click();
-    await frame.locator("#btn-popover-ratio").getByText("16:9").waitFor({ state: "visible" });
-    await frame.locator("#btn-popover-duration").waitFor({ state: "visible" });
-    await frame.locator("#btn-popover-resolution").waitFor({ state: "visible" });
+    assert.equal(await frame.locator("#ratio-select").inputValue(), "16:9");
+    await frame.locator("[data-select-duration='8']").waitFor({ state: "visible" });
+    await frame.locator("[data-select-resolution='720p']").waitFor({ state: "visible" });
+    await frame.locator("#btn-popover-params").click();
 
     // Open refs popover & verify >10 MiB upload is rejected client-side without calling upload_reference_media
     await frame.locator("#btn-popover-refs").click();
@@ -1094,8 +1107,8 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
     await frame.locator("#active-queue-section").waitFor({ state: "visible" });
     await frame.locator("#active-queue-section").getByText("55%").waitFor({ state: "visible" });
 
-    // Open a popover, focus #prompt-input, type unsaved text + simulate IME compositionstart
-    await frame.locator("#btn-popover-count").click();
+    // Open Flow params popover, focus #prompt-input, type unsaved text + simulate IME compositionstart
+    await frame.locator("#btn-popover-params").click();
     await frame.locator("#composer-popover").waitFor({ state: "visible" });
     await frame.locator("#prompt-input").focus();
     await frame.locator("#prompt-input").fill("未提交的中文提示词");
@@ -1103,6 +1116,9 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
       const el = document.getElementById("prompt-input");
       el.dispatchEvent(new CompositionEvent("compositionstart", { data: "zhongwen" }));
     });
+
+    // Verify queue card uses single-line prompt and supports 查看提示词 modal
+    assert.ok(await frame.locator(".job-prompt-single").count() >= 1, "Queue cards should render single-line prompt");
 
     // Wait for first 2s poll tick (55% -> 85%) and check composer was NOT clobbered
     await frame.locator("#active-queue-section").getByText("85%").waitFor({ state: "visible", timeout: 4000 });
@@ -1287,13 +1303,26 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
     await frame.locator("[data-lightbox-path='/tmp/flow-outputs/g_1.png']").first().click();
     await frame.locator("#btn-lightbox-set-end-frame").click();
     await frame.locator(".composer-attachments .chip").getByText("尾帧: g_1.png").waitFor({ state: "visible" });
+    await frame.locator("#btn-popover-params").click();
     assert.equal(await frame.locator("#mode-video").getAttribute("aria-selected"), "true");
+    await frame.locator("#btn-popover-params").click();
 
     // Reopen image lightbox -> 复用参数
     await frame.locator("[data-lightbox-path='/tmp/flow-outputs/g_1.png']").first().click();
     await frame.locator("#btn-lightbox-reuse").click();
     assert.equal(await frame.locator("#prompt-input").inputValue(), "玻璃温室阳光植物");
+    await frame.locator("#btn-popover-params").click();
     assert.equal(await frame.locator("#mode-image").getAttribute("aria-selected"), "true");
+    await frame.locator("#btn-popover-params").click();
+
+    // Verify Queue & History view shows thumbnails and prompt viewer modal
+    await frame.locator("#sidebar-filter-queue").click();
+    await frame.locator(".job-thumbs .job-thumb-item").first().waitFor({ state: "visible" });
+    await frame.locator("[data-view-prompt='job_g_img']").click();
+    await frame.locator("#prompt-modal").waitFor({ state: "visible" });
+    await frame.locator("#prompt-modal").getByText("玻璃温室阳光植物").waitFor({ state: "visible" });
+    await frame.locator("#btn-close-prompt-modal").click();
+    await frame.locator("#sidebar-filter-all").click();
 
     // Reopen image lightbox -> 另存副本 with custom path & 侧边栏打开 & 删除
     await frame.locator("[data-lightbox-path='/tmp/flow-outputs/g_1.png']").first().click();
@@ -1457,6 +1486,7 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
       const frameHandle = await page.$("#studio-frame");
       const contentFrame = await frameHandle.contentFrame();
 
+      await frame.locator("#btn-popover-params").click();
       await frame.locator("#mode-video").click();
       await frame.locator("#btn-popover-refs").click();
       await frame.locator("#composer-popover").waitFor({ state: "visible" });
