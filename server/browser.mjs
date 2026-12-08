@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import net from "node:net";
+import crypto from "node:crypto";
 import { spawn, execFileSync } from "node:child_process";
 import { chromium } from "playwright-core";
 
@@ -1130,6 +1131,7 @@ export class FlowBrowserManager {
       creditsResetAt,
       activeProjectId,
       activeProjectTitle,
+      projects: projects.length > 0 ? projects : currentAccount.projects || [],
       recaptchaReady,
       lastError: "",
     });
@@ -1289,9 +1291,332 @@ export class FlowBrowserManager {
         creditsResetAt: null,
         recaptchaReady: null,
         activeProjectId: "",
+        activeProjectTitle: "",
+        projects: [],
         lastError: "",
       });
       return { cleared: true, state };
+    });
+  }
+
+  async listProjects({ refresh = true } = {}) {
+    if (!refresh) {
+      const st = this.store.getState();
+      return {
+        projects: st.account.projects || [],
+        activeProjectId: st.account.activeProjectId || "",
+        activeProjectTitle: st.account.activeProjectTitle || "",
+        state: st,
+      };
+    }
+
+    return this.runExclusive(async () => {
+      const { page } = await this.ensureStarted();
+      const flowUrl = withEnglishLocaleUrl(
+        this.store.getState().settings.flowUrl || "https://flow.google.com"
+      );
+      await this._gotoTarget(page, flowUrl, 30000);
+      await page.waitForTimeout(2000);
+
+      const challenge = await this.detectChallengeOrAuthWall(page);
+      if (challenge.blocked) {
+        this.store.setAuthStatus({ status: challenge.authStatus, notes: challenge.message });
+        throw new FlowBrowserError(challenge.code, challenge.message);
+      }
+
+      let projects = [];
+      try {
+        const projRes = await this.callBatchExecute(page, "UpteDb", []);
+        if (projRes.rpcResult?.data) {
+          projects = extractProjectsFromUpteDb(projRes.rpcResult.data);
+        }
+      } catch {
+        // fallback to DOM
+      }
+
+      if (projects.length === 0) {
+        projects = await page
+          .evaluate(() => {
+            const links = Array.from(document.querySelectorAll('a[href*="/project/"]'));
+            const out = [];
+            const seen = new Set();
+            for (const a of links) {
+              const href = a.getAttribute("href") || "";
+              const m = href.match(/\/project\/([0-9a-f-]{16,})/i);
+              if (!m || seen.has(m[1])) continue;
+              seen.add(m[1]);
+              const card = a.closest("article, div, li") || a.parentElement;
+              const titleText =
+                (a.getAttribute("aria-label") && a.getAttribute("aria-label") !== "Open project"
+                  ? a.getAttribute("aria-label")
+                  : "") ||
+                (card?.innerText || "").split("\n").map((s) => s.trim()).find((s) => s && !/^(edit|delete|more_vert)$/i.test(s)) ||
+                "";
+              out.push({ id: m[1], title: titleText.slice(0, 80) });
+            }
+            return out;
+          })
+          .catch(() => []);
+      }
+
+      const cur = this.store.getAccount();
+      let activeProjectId = cur.activeProjectId || "";
+      if (projects.length > 0 && (!activeProjectId || !projects.some((p) => p.id === activeProjectId))) {
+        activeProjectId = projects[0].id;
+      }
+      const activeObj = projects.find((p) => p.id === activeProjectId);
+      const activeProjectTitle = activeObj?.title || cur.activeProjectTitle || "";
+
+      const state = this.store.updateAccount({
+        projects,
+        activeProjectId,
+        activeProjectTitle,
+      });
+
+      return {
+        projects: state.account.projects || [],
+        activeProjectId: state.account.activeProjectId || "",
+        activeProjectTitle: state.account.activeProjectTitle || "",
+        state,
+      };
+    });
+  }
+
+  async createProject({ title = "" } = {}) {
+    return this.runExclusive(async () => {
+      const { page } = await this.ensureStarted();
+      const flowUrl = withEnglishLocaleUrl(
+        this.store.getState().settings.flowUrl || "https://flow.google.com"
+      );
+      await this._gotoTarget(page, flowUrl, 30000);
+      await page.waitForTimeout(2000);
+
+      const challenge = await this.detectChallengeOrAuthWall(page);
+      if (challenge.blocked) {
+        this.store.setAuthStatus({ status: challenge.authStatus, notes: challenge.message });
+        throw new FlowBrowserError(challenge.code, challenge.message);
+      }
+
+      const newBtn = page
+        .locator('button:has-text("New project"), button[aria-label*="New project" i], a:has-text("New project")')
+        .first();
+      await newBtn.waitFor({ state: "visible", timeout: 10000 }).catch(() => {
+        throw new FlowBrowserError("UI_DRIFT", "未在 Flow 首页找到「New project」按钮。");
+      });
+      await newBtn.click({ timeout: 5000 });
+
+      await page.waitForURL(/\/project\/[0-9a-f-]{16,}/i, { timeout: 20000 }).catch(() => {
+        throw new FlowBrowserError("UI_DRIFT", "点击新建项目后未跳转到新项目页面。");
+      });
+      await page.waitForTimeout(2000);
+
+      const urlMatch = page.url().match(/\/project\/([0-9a-f-]{16,})/i);
+      const projectId = urlMatch ? urlMatch[1] : "";
+      if (!projectId) {
+        throw new FlowBrowserError("UI_DRIFT", "无法从新项目 URL 解析项目 ID。");
+      }
+
+      let finalTitle = String(title || "").trim();
+      const titleInput = page.locator('input[aria-label="Editable text"]').first();
+      if (finalTitle && (await titleInput.isVisible().catch(() => false))) {
+        await titleInput.click({ timeout: 2000 }).catch(() => {});
+        await titleInput.fill(finalTitle).catch(() => {});
+        await page.keyboard.press("Enter").catch(() => {});
+        await page.waitForTimeout(800);
+      } else if (await titleInput.isVisible().catch(() => false)) {
+        finalTitle = (await titleInput.inputValue().catch(() => "")).trim();
+      }
+      if (!finalTitle) {
+        finalTitle = `Project ${projectId.slice(0, 8)}`;
+      }
+
+      const state = this.store.selectProject(projectId, finalTitle);
+      return {
+        project: { id: projectId, title: finalTitle },
+        activeProjectId: projectId,
+        activeProjectTitle: finalTitle,
+        projects: state.account.projects || [],
+        state,
+      };
+    });
+  }
+
+  async syncProjectMedia({ projectId = "", limit = 30 } = {}) {
+    const maxItems = Math.max(1, Math.min(100, Math.round(Number(limit) || 30)));
+    return this.runExclusive(async () => {
+      const { context, page } = await this.ensureStarted();
+      const st = this.store.getState();
+      const targetProjectId = String(projectId || st.account.activeProjectId || "").trim();
+      if (!targetProjectId) {
+        throw new FlowBrowserError("INVALID_ARGUMENT", "当前未选中任何 Flow 项目，请先刷新或新建项目。");
+      }
+
+      const flowOrigin = new URL(
+        withEnglishLocaleUrl(st.settings.flowUrl || "https://flow.google.com")
+      ).origin;
+      const projectUrl = `${flowOrigin}/project/${targetProjectId}?hl=en`;
+      await this._gotoTarget(page, projectUrl, 30000);
+      await page.waitForTimeout(3500);
+
+      const challenge = await this.detectChallengeOrAuthWall(page);
+      if (challenge.blocked) {
+        this.store.setAuthStatus({ status: challenge.authStatus, notes: challenge.message });
+        throw new FlowBrowserError(challenge.code, challenge.message);
+      }
+
+      // Sync project title from editable header if visible
+      const titleInput = page.locator('input[aria-label="Editable text"]').first();
+      if (await titleInput.isVisible().catch(() => false)) {
+        const liveTitle = (await titleInput.inputValue().catch(() => "")).trim();
+        if (liveTitle) {
+          this.store.selectProject(targetProjectId, liveTitle);
+        }
+      }
+
+      // Scroll slightly to trigger lazy loading of tiles
+      for (let s = 0; s < 3; s++) {
+        await page.mouse.wheel(0, 700).catch(() => {});
+        await page.waitForTimeout(500);
+      }
+      await page.evaluate(() => window.scrollTo(0, 0)).catch(() => {});
+      await page.waitForTimeout(500);
+
+      // Collect video URLs via hover on flow-video-tile
+      const mediaItems = [];
+      const seenUrls = new Set();
+
+      const videoTiles = page.locator("flow-video-tile");
+      const vCount = await videoTiles.count().catch(() => 0);
+      for (let i = 0; i < Math.min(vCount, maxItems); i++) {
+        const tile = videoTiles.nth(i);
+        if (await tile.isVisible().catch(() => false)) {
+          await tile.hover({ timeout: 2000 }).catch(() => {});
+          await page.waitForTimeout(700);
+          const vidSrc = await tile
+            .locator("video, video source")
+            .first()
+            .evaluate((el) => {
+              const raw = el.currentSrc || el.src || el.getAttribute("src") || "";
+              if (!raw) return "";
+              try {
+                return new URL(raw, location.href).href;
+              } catch {
+                return raw;
+              }
+            })
+            .catch(() => "");
+          if (vidSrc && !seenUrls.has(vidSrc)) {
+            seenUrls.add(vidSrc);
+            mediaItems.push({ mode: "video", url: vidSrc, aspectRatio: "16:9", prompt: "" });
+          }
+        }
+      }
+
+      // Collect image URLs (excluding video tile thumbnails & icons)
+      const imgList = await page
+        .evaluate(() => {
+          const out = [];
+          const imgs = Array.from(document.querySelectorAll("img"));
+          for (const img of imgs) {
+            if (img.closest("flow-video-tile")) continue;
+            const raw = img.currentSrc || img.src || img.getAttribute("src") || "";
+            if (!raw) continue;
+            if (
+              raw.includes("zero_states") ||
+              raw.includes("googleusercontent.com/ogw") ||
+              raw.includes("googleusercontent.com/a/") ||
+              raw.includes("gstatic.com")
+            ) {
+              continue;
+            }
+            const w = img.naturalWidth || 0;
+            const h = img.naturalHeight || 0;
+            if (w < 128 || h < 128) continue;
+            let absUrl = raw;
+            try {
+              absUrl = new URL(raw, location.href).href;
+            } catch {
+              // keep raw
+            }
+            const ratio = w === h ? "1:1" : w > h ? "16:9" : "9:16";
+            const alt = (img.alt || "").trim();
+            out.push({
+              url: absUrl,
+              aspectRatio: ratio,
+              prompt: alt && !/^generated image/i.test(alt) ? alt : "",
+            });
+          }
+          return out;
+        })
+        .catch(() => []);
+
+      for (const item of imgList) {
+        if (mediaItems.length >= maxItems) break;
+        if (!seenUrls.has(item.url)) {
+          seenUrls.add(item.url);
+          mediaItems.push({ mode: "image", ...item });
+        }
+      }
+
+      const outputDir = this.store.getState().outputDir || this.store.defaultOutputDir;
+      fs.mkdirSync(outputDir, { recursive: true });
+
+      let syncedCount = 0;
+      let skippedCount = 0;
+      let failedCount = 0;
+
+      for (const item of mediaItems) {
+        const hash = crypto.createHash("sha256").update(item.url).digest("hex").slice(0, 12);
+        const existing = this.store.getSyncedJobByKey(hash);
+        if (existing) {
+          skippedCount += 1;
+          continue;
+        }
+        try {
+          const resp = await context.request.get(item.url, { timeout: 45000 });
+          if (!resp.ok()) {
+            failedCount += 1;
+            continue;
+          }
+          const ct = (resp.headers()["content-type"] || "").toLowerCase();
+          const body = await resp.body();
+          if (!body || body.length === 0) {
+            failedCount += 1;
+            continue;
+          }
+          let ext = item.mode === "video" ? ".mp4" : ".png";
+          if (ct.includes("image/webp")) ext = ".webp";
+          else if (ct.includes("image/jpeg") || ct.includes("image/jpg")) ext = ".jpg";
+          else if (ct.includes("image/png")) ext = ".png";
+          else if (ct.includes("video/webm")) ext = ".webm";
+          else if (ct.includes("video/mp4")) ext = ".mp4";
+
+          const shortProj = targetProjectId.slice(0, 8);
+          const destPath = path.join(outputDir, `sync_${shortProj}_${hash}${ext}`);
+          fs.writeFileSync(destPath, body);
+
+          this.store.upsertSyncedMediaJob({
+            syncKey: hash,
+            projectId: targetProjectId,
+            mode: item.mode,
+            outputPath: destPath,
+            prompt: item.prompt,
+            aspectRatio: item.aspectRatio,
+          });
+          syncedCount += 1;
+        } catch {
+          failedCount += 1;
+        }
+      }
+
+      return {
+        projectId: targetProjectId,
+        totalFound: mediaItems.length,
+        syncedCount,
+        skippedCount,
+        failedCount,
+        state: this.store.getState(),
+      };
     });
   }
 }

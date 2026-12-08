@@ -178,6 +178,10 @@ let busyAuth = false;
 let busyCredits = false;
 let busySettings = false;
 let busyUpload = false;
+let busyProject = false;
+let busySyncMedia = false;
+let createProjectModalOpen = false;
+let newProjectTitleDraft = "";
 
 let bannerMessage = null; // { text: string, level: "info" | "warn" | "err" }
 let toastTimer = null;
@@ -1472,6 +1476,7 @@ function ensureAppShell() {
       <div id="settings-drawer-slot"></div>
       <div id="dir-browser-slot"></div>
       <div id="prompt-modal-slot"></div>
+      <div id="project-modal-slot"></div>
       <div id="lightbox-slot"></div>
     </div>
   `;
@@ -1588,6 +1593,11 @@ function renderSidebar() {
   const outDirSummary = state.outputDir || state.settings?.outputDir || "默认目录";
   const projectId = state.account?.activeProjectId || "";
   const projectTitle = state.account?.activeProjectTitle || "";
+  const projectList = Array.isArray(state.account?.projects) ? state.account.projects : [];
+  const projectOptions = [...projectList];
+  if (projectId && !projectOptions.some((p) => p.id === projectId)) {
+    projectOptions.unshift({ id: projectId, title: projectTitle });
+  }
   const projectTooltip = projectTitle && projectId ? `${projectTitle} (${projectId})` : projectTitle || projectId;
 
   slot.innerHTML = `
@@ -1625,25 +1635,37 @@ function renderSidebar() {
       </div>
 
       <div class="sidebar-footer">
-        ${
-          projectId || projectTitle
-            ? `
-              <div class="sidebar-meta-box">
-                <span class="sidebar-meta-title">当前项目</span>
-                ${
-                  projectTitle
-                    ? `<span class="sidebar-meta-name" title="${escapeHtml(projectTooltip)}">${escapeHtml(projectTitle)}</span>`
-                    : ""
-                }
-                ${
-                  projectId
-                    ? `<span class="sidebar-meta-val" title="${escapeHtml(projectTooltip)}">${escapeHtml(projectId)}</span>`
-                    : ""
-                }
-              </div>
-            `
-            : ""
-        }
+        <div class="sidebar-meta-box">
+          <div class="row-between">
+            <span class="sidebar-meta-title">当前项目</span>
+            <div class="row" style="gap:4px;">
+              <button class="btn btn-xs" id="btn-sidebar-refresh-projects" type="button" ${busyProject ? "disabled" : ""} title="从 Flow 同步项目列表">${busyProject ? "…" : "刷新"}</button>
+              <button class="btn btn-xs btn-tinted" id="btn-sidebar-new-project" type="button" ${busyProject ? "disabled" : ""}>+ 新建</button>
+            </div>
+          </div>
+          ${
+            projectOptions.length > 0
+              ? `
+                <select id="project-select" class="sidebar-project-select" aria-label="切换 Flow 项目" title="${escapeHtml(projectTooltip)}" ${busyProject ? "disabled" : ""}>
+                  ${projectOptions
+                    .map((p) => {
+                      const label = p.title ? p.title : `Project ${p.id.slice(0, 8)}`;
+                      return `<option value="${escapeHtml(p.id)}" ${p.id === projectId ? "selected" : ""}>${escapeHtml(label)}</option>`;
+                    })
+                    .join("")}
+                </select>
+              `
+              : `<span class="sidebar-meta-val">暂无项目，点「刷新」或「+ 新建」</span>`
+          }
+          ${
+            projectId
+              ? `<span class="sidebar-meta-val" title="${escapeHtml(projectTooltip)}">${escapeHtml(projectId)}</span>`
+              : ""
+          }
+          <button class="btn btn-xs btn-tinted sidebar-full-btn" id="btn-sidebar-sync-media" type="button" ${busySyncMedia || !projectId ? "disabled" : ""}>
+            ${busySyncMedia ? "正在同步媒体…" : "同步项目媒体"}
+          </button>
+        </div>
         <div class="sidebar-meta-box">
           <div class="row-between">
             <span class="sidebar-meta-title">输出目录</span>
@@ -1676,6 +1698,18 @@ function renderSidebar() {
       setActiveFilter(next);
     });
   });
+
+  document.getElementById("btn-sidebar-refresh-projects")?.addEventListener("click", handleRefreshProjects);
+  document.getElementById("btn-sidebar-new-project")?.addEventListener("click", () => {
+    newProjectTitleDraft = "";
+    createProjectModalOpen = true;
+    renderCreateProjectModal();
+  });
+  document.getElementById("project-select")?.addEventListener("change", (e) => {
+    const nextId = e.target.value;
+    if (nextId) handleSelectProject(nextId);
+  });
+  document.getElementById("btn-sidebar-sync-media")?.addEventListener("click", handleSyncProjectMedia);
 
   document.getElementById("btn-sidebar-browse-outdir")?.addEventListener("click", () => {
     if (isNarrowViewport()) {
@@ -2117,6 +2151,9 @@ function renderMainStage({ force = false } = {}) {
     <section class="stage-section" id="gallery-section">
       <div class="stage-section-header">
         <h2 class="stage-section-title">${galleryTitle} (${galleryCount})</h2>
+        <button class="btn btn-xs btn-tinted" id="btn-stage-sync-media" type="button" ${busySyncMedia ? "disabled" : ""}>
+          ${busySyncMedia ? "同步中…" : "同步 Flow 媒体"}
+        </button>
       </div>
       ${galleryBodyHtml}
     </section>
@@ -2125,6 +2162,7 @@ function renderMainStage({ force = false } = {}) {
   slot.scrollTop = prevScrollTop;
 
   // Bind narrow filter chips
+  document.getElementById("btn-stage-sync-media")?.addEventListener("click", handleSyncProjectMedia);
   slot.querySelectorAll("[data-narrow-filter]").forEach((el) => {
     el.addEventListener("click", () => {
       setActiveFilter(el.getAttribute("data-narrow-filter") || "all");
@@ -3294,6 +3332,195 @@ function renderPromptModal() {
   });
 }
 
+async function handleRefreshProjects() {
+  if (busyProject) return;
+  busyProject = true;
+  renderSidebar();
+  try {
+    const res = await app.callServerTool({
+      name: "flow_list_projects",
+      arguments: { refresh: true },
+    });
+    busyProject = false;
+    if (res?.isError || res?.structuredContent?.ok === false) {
+      renderSidebar();
+      setBanner(`获取项目列表失败：${extractToolError(res, "请检查登录状态与代理")}`, "err");
+      return;
+    }
+    if (res?.structuredContent?.state) {
+      applyIncomingState(res.structuredContent.state);
+    } else {
+      renderSidebar();
+    }
+    const count = res?.structuredContent?.projects?.length || 0;
+    setBanner(`已同步 ${count} 个 Google Flow 项目。`, "ok");
+  } catch (err) {
+    busyProject = false;
+    renderSidebar();
+    setBanner(`获取项目列表失败：${err?.message || err}`, "err");
+  }
+}
+
+async function handleSelectProject(projectId) {
+  if (busyProject) return;
+  busyProject = true;
+  renderSidebar();
+  try {
+    const res = await app.callServerTool({
+      name: "flow_select_project",
+      arguments: { projectId },
+    });
+    busyProject = false;
+    if (res?.isError || res?.structuredContent?.ok === false) {
+      renderSidebar();
+      setBanner(`切换项目失败：${extractToolError(res, "未知错误")}`, "err");
+      return;
+    }
+    if (res?.structuredContent?.state) {
+      applyIncomingState(res.structuredContent.state);
+    } else {
+      renderSidebar();
+    }
+    const label = res?.structuredContent?.activeProjectTitle || projectId.slice(0, 8);
+    setBanner(`已切换至项目：${label}`, "ok");
+  } catch (err) {
+    busyProject = false;
+    renderSidebar();
+    setBanner(`切换项目失败：${err?.message || err}`, "err");
+  }
+}
+
+async function handleCreateProject() {
+  if (busyProject) return;
+  const title = (newProjectTitleDraft || "").trim();
+  busyProject = true;
+  renderCreateProjectModal();
+  renderSidebar();
+  try {
+    const res = await app.callServerTool({
+      name: "flow_create_project",
+      arguments: title ? { title } : {},
+    });
+    busyProject = false;
+    if (res?.isError || res?.structuredContent?.ok === false) {
+      renderCreateProjectModal();
+      renderSidebar();
+      setBanner(`新建项目失败：${extractToolError(res, "请检查登录状态与代理")}`, "err");
+      return;
+    }
+    createProjectModalOpen = false;
+    newProjectTitleDraft = "";
+    renderCreateProjectModal();
+    if (res?.structuredContent?.state) {
+      applyIncomingState(res.structuredContent.state);
+    } else {
+      renderSidebar();
+    }
+    setBanner(`已创建并切换至新项目：${res?.structuredContent?.activeProjectTitle || "新项目"}`, "ok");
+  } catch (err) {
+    busyProject = false;
+    renderCreateProjectModal();
+    renderSidebar();
+    setBanner(`新建项目失败：${err?.message || err}`, "err");
+  }
+}
+
+async function handleSyncProjectMedia() {
+  if (busySyncMedia) return;
+  busySyncMedia = true;
+  renderSidebar();
+  renderMainStage();
+  setBanner("正在从当前 Google Flow 项目同步媒体到本地画廊…", "info");
+  try {
+    const res = await app.callServerTool({
+      name: "flow_sync_project_media",
+      arguments: {
+        projectId: state.account?.activeProjectId || undefined,
+        limit: 30,
+      },
+    });
+    busySyncMedia = false;
+    if (res?.isError || res?.structuredContent?.ok === false) {
+      renderSidebar();
+      renderMainStage();
+      setBanner(`同步项目媒体失败：${extractToolError(res, "请检查登录状态与代理")}`, "err");
+      return;
+    }
+    const sc = res?.structuredContent || {};
+    if (sc.state) {
+      applyIncomingState(sc.state);
+    } else {
+      renderSidebar();
+      renderMainStage();
+    }
+    setBanner(
+      `媒体同步完成：新增 ${sc.syncedCount || 0} 项，已存在 ${sc.skippedCount || 0} 项${sc.failedCount ? `，失败 ${sc.failedCount} 项` : ""}。`,
+      "ok"
+    );
+  } catch (err) {
+    busySyncMedia = false;
+    renderSidebar();
+    renderMainStage();
+    setBanner(`同步项目媒体失败：${err?.message || err}`, "err");
+  }
+}
+
+function renderCreateProjectModal() {
+  const slot = document.getElementById("project-modal-slot");
+  if (!slot) return;
+  if (!createProjectModalOpen) {
+    slot.innerHTML = "";
+    return;
+  }
+
+  slot.innerHTML = `
+    <div class="modal-backdrop modal-layer-top" id="project-modal-backdrop">
+      <section class="modal-dialog" id="create-project-modal" role="dialog" aria-modal="true" aria-label="新建 Flow 项目">
+        <div class="modal-header">
+          <h2 class="modal-title">新建 Flow 项目</h2>
+          <button class="btn btn-xs" id="btn-close-project-modal" type="button" ${busyProject ? "disabled" : ""}>取消</button>
+        </div>
+        <div class="modal-body">
+          <div class="field">
+            <label for="new-project-title-input">项目名称（可选，留空由 Flow 自动命名）</label>
+            <input id="new-project-title-input" type="text" placeholder="例如：角色设定集 / 短片分镜…" value="${escapeHtml(newProjectTitleDraft)}" ${busyProject ? "disabled" : ""} />
+          </div>
+        </div>
+        <div class="modal-footer">
+          <span class="muted-text">创建后将自动切换为当前活跃项目</span>
+          <button class="btn btn-primary btn-sm" id="btn-confirm-create-project" type="button" ${busyProject ? "disabled" : ""}>
+            ${busyProject ? "创建中…" : "创建并切换"}
+          </button>
+        </div>
+      </section>
+    </div>
+  `;
+
+  document.getElementById("project-modal-backdrop")?.addEventListener("click", (e) => {
+    if (e.target?.id === "project-modal-backdrop" && !busyProject) {
+      createProjectModalOpen = false;
+      renderCreateProjectModal();
+    }
+  });
+  document.getElementById("btn-close-project-modal")?.addEventListener("click", () => {
+    if (busyProject) return;
+    createProjectModalOpen = false;
+    renderCreateProjectModal();
+  });
+  const inputEl = document.getElementById("new-project-title-input");
+  inputEl?.addEventListener("input", (e) => {
+    newProjectTitleDraft = e.target.value;
+  });
+  inputEl?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      handleCreateProject();
+    }
+  });
+  document.getElementById("btn-confirm-create-project")?.addEventListener("click", handleCreateProject);
+  if (!busyProject) inputEl?.focus();
+}
+
 function getLightboxStageHtml() {
   if (!lightboxMedia) return "";
   const cached = previewCache.get(lightboxMedia.path);
@@ -3584,6 +3811,13 @@ document.addEventListener("keydown", (e) => {
   if (e.key !== "Escape") return;
   if (lightboxMedia) {
     closeLightbox();
+    return;
+  }
+  if (createProjectModalOpen) {
+    if (!busyProject) {
+      createProjectModalOpen = false;
+      renderCreateProjectModal();
+    }
     return;
   }
   if (dirBrowser.open) {

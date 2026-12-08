@@ -34,6 +34,10 @@ const EXPECTED_TOOLS = [
   "delete_media",
   "upload_reference_media",
   "browse_directories",
+  "flow_list_projects",
+  "flow_select_project",
+  "flow_create_project",
+  "flow_sync_project_media",
 ];
 
 function makeTempDir(prefix = "flow-mcp-test-") {

@@ -450,6 +450,7 @@ export class FlowStore {
         recaptchaReady: null,
         activeProjectId: "",
         activeProjectTitle: "",
+        projects: [],
         lastSyncedAt: null,
         lastError: "",
       },
@@ -590,6 +591,20 @@ export class FlowStore {
     }
     if (patch.activeProjectTitle !== undefined) {
       next.activeProjectTitle = String(patch.activeProjectTitle || "").trim();
+    }
+    if (Array.isArray(patch.projects)) {
+      const seen = new Set();
+      next.projects = patch.projects
+        .filter((p) => p && typeof p.id === "string" && p.id.trim())
+        .map((p) => ({
+          id: p.id.trim(),
+          title: typeof p.title === "string" ? p.title.trim() : "",
+        }))
+        .filter((p) => {
+          if (seen.has(p.id)) return false;
+          seen.add(p.id);
+          return true;
+        });
     }
     if (patch.lastError !== undefined) {
       next.lastError = String(patch.lastError || "");
@@ -1364,5 +1379,74 @@ export class FlowStore {
         bytes: stat.size,
       };
     }
+  }
+
+  selectProject(projectId, title = "") {
+    const id = String(projectId || "").trim();
+    if (!id) {
+      throw new FlowStoreError("INVALID_ARGUMENT", "projectId 不能为空");
+    }
+    const state = this._readState();
+    const list = Array.isArray(state.account.projects) ? [...state.account.projects] : [];
+    const existing = list.find((p) => p.id === id);
+    const resolvedTitle = String(title || existing?.title || "").trim();
+    if (!existing) {
+      list.unshift({ id, title: resolvedTitle });
+    } else if (resolvedTitle && !existing.title) {
+      existing.title = resolvedTitle;
+    }
+    return this.updateAccount({
+      activeProjectId: id,
+      activeProjectTitle: resolvedTitle,
+      projects: list,
+    });
+  }
+
+  getSyncedJobByKey(syncKey) {
+    const state = this._readState();
+    const jobId = `sync_${syncKey}`;
+    const job = state.jobs.find((j) => j.id === jobId);
+    if (!job) return null;
+    const hasExistingFile = Array.isArray(job.outputs) && job.outputs.some((o) => o && o.exists !== false && fs.existsSync(o.path));
+    return hasExistingFile ? job : null;
+  }
+
+  upsertSyncedMediaJob({ syncKey, projectId, mode, outputPath, prompt, aspectRatio }) {
+    const state = this._readState();
+    const jobId = `sync_${syncKey}`;
+    const now = new Date().toISOString();
+    const output = normalizeOutputEntry(outputPath);
+    if (!output) {
+      throw new FlowStoreError("INVALID_ARGUMENT", "Invalid synced output path");
+    }
+    const existingIdx = state.jobs.findIndex((j) => j.id === jobId);
+    const record = normalizeJob({
+      id: jobId,
+      mode: mode === "video" ? "video" : "image",
+      prompt: String(prompt || (mode === "video" ? "同步自 Google Flow 的视频" : "同步自 Google Flow 的图片")).trim(),
+      optimizedPrompt: "",
+      model: mode === "video" ? "Flow Video (Synced)" : "Flow Image (Synced)",
+      aspectRatio: aspectRatio || "16:9",
+      duration: 8,
+      resolution: "720p",
+      count: 1,
+      projectId: projectId || state.account.activeProjectId || "",
+      status: "completed",
+      progress: { stage: "completed", percent: 100, message: "已从 Google Flow 同步" },
+      outputs: [output],
+      createdAt: existingIdx >= 0 ? state.jobs[existingIdx].createdAt : now,
+      updatedAt: now,
+    });
+
+    if (existingIdx >= 0) {
+      state.jobs[existingIdx] = record;
+    } else {
+      state.jobs.unshift(record);
+    }
+    if (state.jobs.length > 200) {
+      state.jobs = state.jobs.slice(0, 200);
+    }
+    this._writeState(state);
+    return { job: record, state: this.getState() };
   }
 }

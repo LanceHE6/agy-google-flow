@@ -977,6 +977,110 @@ server.registerTool(
   })
 );
 
+// 21. List Google Flow projects
+server.registerTool(
+  "flow_list_projects",
+  {
+    title: "List Google Flow projects",
+    description: "Fetch or return the user's Google Flow projects list and active project.",
+    inputSchema: {
+      refresh: z.boolean().optional().describe("When true, fetch latest project list from Flow"),
+    },
+  },
+  wrapTool(async ({ refresh }) => {
+    const res = await browserMgr.listProjects({ refresh: refresh !== false });
+    return {
+      content: [
+        {
+          type: "text",
+          text: `共找到 ${res.projects.length} 个项目，当前项目：${res.activeProjectTitle || res.activeProjectId || "未选择"}`,
+        },
+      ],
+      structuredContent: { ok: true, ...res },
+    };
+  })
+);
+
+// 22. Select active Google Flow project
+server.registerTool(
+  "flow_select_project",
+  {
+    title: "Select active Google Flow project",
+    description: "Switch the active Google Flow project used for subsequent generations and media sync.",
+    inputSchema: {
+      projectId: z.string().min(1),
+      title: z.string().optional(),
+    },
+  },
+  wrapTool(async ({ projectId, title }) => {
+    const state = store.selectProject(projectId, title || "");
+    return {
+      content: [
+        {
+          type: "text",
+          text: `已切换当前项目为：${state.account.activeProjectTitle || state.account.activeProjectId}`,
+        },
+      ],
+      structuredContent: {
+        ok: true,
+        activeProjectId: state.account.activeProjectId,
+        activeProjectTitle: state.account.activeProjectTitle,
+        projects: state.account.projects || [],
+        state,
+      },
+    };
+  })
+);
+
+// 23. Create a new Google Flow project
+server.registerTool(
+  "flow_create_project",
+  {
+    title: "Create Google Flow project",
+    description: "Create a new project in Google Flow and switch to it.",
+    inputSchema: {
+      title: z.string().max(120).optional().describe("Optional project title"),
+    },
+  },
+  wrapTool(async ({ title }) => {
+    const res = await browserMgr.createProject({ title: title || "" });
+    return {
+      content: [
+        {
+          type: "text",
+          text: `已创建并切换至新项目：${res.activeProjectTitle} (${res.activeProjectId})`,
+        },
+      ],
+      structuredContent: { ok: true, ...res },
+    };
+  })
+);
+
+// 24. Sync all media (images & videos) from the active Flow project into local gallery
+server.registerTool(
+  "flow_sync_project_media",
+  {
+    title: "Sync media from Google Flow project",
+    description: "Download and sync images and videos from the active (or specified) Google Flow project into the local gallery.",
+    inputSchema: {
+      projectId: z.string().optional(),
+      limit: z.number().int().min(1).max(100).optional(),
+    },
+  },
+  wrapTool(async ({ projectId, limit }) => {
+    const res = await browserMgr.syncProjectMedia({ projectId, limit });
+    return {
+      content: [
+        {
+          type: "text",
+          text: `项目媒体同步完成：发现 ${res.totalFound} 项，新增 ${res.syncedCount} 项，跳过已存在 ${res.skippedCount} 项${res.failedCount ? `，失败 ${res.failedCount} 项` : ""}。`,
+        },
+      ],
+      structuredContent: { ok: true, ...res },
+    };
+  })
+);
+
 const transport = new StdioServerTransport(process.stdin, process.stdout, {
   maxBufferSize: 20 * 1024 * 1024,
 });
