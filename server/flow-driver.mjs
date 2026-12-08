@@ -454,16 +454,49 @@ async function uploadReferenceFiles(page, { mode, referenceImagePaths, endFrameP
 }
 
 async function resolveMediaUrlsFromDom(page, mode, previousUrlsSet) {
-  const selector =
-    mode === "video"
-      ? "flow-video-tile video, flow-video-tile source, video[src*='/asb/'], video[src*='flow-content']"
-      : "flow-image-tile img, img[src*='/asb/'], img[src*='flow-content']";
   const found = await page
-    .evaluate((sel) => {
-      return Array.from(document.querySelectorAll(sel))
-        .map((el) => el.getAttribute("src") || el.currentSrc || "")
-        .filter(Boolean);
-    }, selector)
+    .evaluate((m) => {
+      const urls = [];
+      if (m === "video") {
+        const els = document.querySelectorAll(
+          "flow-video-tile video, flow-video-tile source, video[src*='/asb/'], video[src*='flow-content']"
+        );
+        for (const el of els) {
+          const raw = el.currentSrc || el.src || el.getAttribute("src") || "";
+          if (!raw) continue;
+          try {
+            urls.push(new URL(raw, location.href).href);
+          } catch {
+            // ignore
+          }
+        }
+      } else {
+        const els = document.querySelectorAll(
+          "flow-image-tile img, img[src*='/asb/'], img[src*='flow-content'], img[src*='googleusercontent.com']"
+        );
+        for (const el of els) {
+          const raw = el.currentSrc || el.src || el.getAttribute("src") || "";
+          if (!raw) continue;
+          if (
+            raw.includes("zero_states") ||
+            raw.includes("googleusercontent.com/ogw") ||
+            raw.includes("googleusercontent.com/a/") ||
+            raw.includes("gstatic.com")
+          ) {
+            continue;
+          }
+          if ((el.naturalWidth || 0) < 128 || (el.naturalHeight || 0) < 128) {
+            continue;
+          }
+          try {
+            urls.push(new URL(raw, location.href).href);
+          } catch {
+            // ignore
+          }
+        }
+      }
+      return [...new Set(urls)];
+    }, mode)
     .catch(() => []);
 
   return found.filter((u) => !previousUrlsSet.has(u));
@@ -923,22 +956,69 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
       }
     }
 
-    // Image fallback URL resolution (as29s -> DOM tiles -> redirect endpoint)
+    // Image async polling & fallback URL resolution (as29s / jwpduf / DOM tiles / redirect endpoint)
     if (job.mode === "image" && mediaUrls.length === 0) {
-      for (const id of mediaIds) {
-        const mediaRes = await browserMgr
-          .callBatchExecute(page, "as29s", [id], { sourcePath: `/project/${projectId}` })
-          .catch(() => null);
-        if (mediaRes?.rpcResult?.data) {
-          const ex = extractGenerationMedia(mediaRes.rpcResult.data);
-          mediaUrls.push(...ex.urls);
+      const targetCount = Math.max(1, Number(job.count || 1));
+      const imgDeadline = Date.now() + 120000;
+      let imgPoll = 0;
+
+      while (Date.now() < imgDeadline) {
+        assertNotAborted(signal);
+        imgPoll += 1;
+        const pct = Math.min(86, 55 + imgPoll * 3);
+        updateProgress("generating", pct, `正在等待图片渲染完成 (第 ${imgPoll} 次检查)…`);
+
+        for (const id of mediaIds) {
+          const mediaRes = await browserMgr
+            .callBatchExecute(page, "as29s", [id], { sourcePath: `/project/${projectId}` })
+            .catch(() => null);
+          if (mediaRes?.rpcResult?.data) {
+            const ex = extractGenerationMedia(mediaRes.rpcResult.data);
+            mediaUrls.push(...ex.urls);
+          }
         }
-      }
-      if (mediaUrls.length === 0) {
-        await page.waitForTimeout(1500);
+
+        if (mediaUrls.length === 0 && mediaIds.length > 0) {
+          const pollRes = await browserMgr
+            .callBatchExecute(page, "jwpduf", [null, null, mediaIds.map((id) => [id])], {
+              sourcePath: `/project/${projectId}`,
+            })
+            .catch(() => null);
+          if (pollRes?.rpcResult?.data) {
+            const st = extractVideoStatusFromJwpduf(pollRes.rpcResult.data);
+            const stErr = classifyPublicError(st.publicErrors);
+            if (stErr) {
+              throw new FlowBrowserError(stErr.code, stErr.message);
+            }
+            if (st.failed) {
+              throw new FlowBrowserError("POLICY_BLOCKED", "图片生成失败或被策略拒绝。");
+            }
+            if (st.urls.length > 0) {
+              mediaUrls.push(...st.urls);
+            }
+          }
+        }
+
         const domUrls = await resolveMediaUrlsFromDom(page, "image", existingDomUrls);
-        mediaUrls.push(...domUrls);
+        if (domUrls.length > 0) {
+          mediaUrls.push(...domUrls);
+        }
+
+        mediaUrls = [...new Set(mediaUrls)];
+        if (mediaUrls.length >= targetCount) {
+          break;
+        }
+        if (mediaUrls.length > 0 && imgPoll >= 2) {
+          // Give a brief moment for any remaining batch images, then proceed
+          await sleepAbortable(2000, signal);
+          const extraDom = await resolveMediaUrlsFromDom(page, "image", existingDomUrls);
+          mediaUrls = [...new Set([...mediaUrls, ...extraDom])];
+          break;
+        }
+
+        await sleepAbortable(2500, signal);
       }
+
       if (mediaUrls.length === 0 && mediaIds.length > 0) {
         for (const id of mediaIds) {
           mediaUrls.push(
