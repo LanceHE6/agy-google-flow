@@ -1,0 +1,2995 @@
+import {
+  App,
+  applyDocumentTheme,
+  applyHostStyleVariables,
+  applyHostFonts,
+} from "@modelcontextprotocol/ext-apps";
+import { z } from "zod";
+
+const app = new App({ name: "Google Flow Studio", version: "2.0.0" }, {});
+
+const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
+const PREVIEW_CONCURRENCY = 4;
+
+const DEFAULT_IMAGE_MODELS = [
+  { id: "Nano Banana 2.1", label: "Nano Banana 2.1" },
+  { id: "Nano Banana 2 Lite", label: "Nano Banana 2 Lite" },
+  { id: "Nano Banana Pro", label: "Nano Banana Pro" },
+];
+
+const DEFAULT_VIDEO_MODELS = [
+  { id: "Veo 3.1 - Lite", label: "Veo 3.1 - Lite" },
+  { id: "Veo 3.1 - Fast", label: "Veo 3.1 - Fast" },
+  { id: "Veo 3.1 - Quality", label: "Veo 3.1 - Quality" },
+  { id: "Omni 1.2 Flash", label: "Omni 1.2 Flash" },
+  { id: "Omni 1.1 Flash", label: "Omni 1.1 Flash" },
+];
+
+const IMAGE_RATIOS = [
+  { value: "16:9", label: "16:9 横屏" },
+  { value: "9:16", label: "9:16 竖屏" },
+  { value: "1:1", label: "1:1 方形" },
+  { value: "4:3", label: "4:3 标准" },
+  { value: "3:4", label: "3:4 竖版" },
+];
+
+const VIDEO_RATIOS = [
+  { value: "16:9", label: "16:9 横屏" },
+  { value: "9:16", label: "9:16 竖屏" },
+];
+
+const LOGO_SVG = `
+<svg viewBox="0 0 128 128" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+  <defs>
+    <linearGradient id="gf-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#4285F4"/>
+      <stop offset="50%" stop-color="#9B72CB"/>
+      <stop offset="100%" stop-color="#D96570"/>
+    </linearGradient>
+  </defs>
+  <rect x="14" y="14" width="100" height="100" rx="24" fill="url(#gf-grad)"/>
+  <path d="M40 46h48v10H52v12h28v10H52v18H40V46z" fill="#ffffff"/>
+  <circle cx="86" cy="84" r="8" fill="#ffffff"/>
+</svg>
+`;
+
+const ICON_SIDEBAR = `
+<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <rect x="3" y="3" width="18" height="18" rx="2"></rect>
+  <line x1="9" y1="3" x2="9" y2="21"></line>
+</svg>
+`;
+
+let state = {
+  auth: {
+    status: "unknown",
+    accountHint: "",
+    lastVerifiedAt: null,
+    notes: "",
+  },
+  account: {
+    email: "",
+    displayName: "",
+    credits: null,
+    creditsResetAt: null,
+    recaptchaReady: null,
+    activeProjectId: "",
+    lastSyncedAt: null,
+    lastError: "",
+  },
+  settings: {
+    flowUrl: "https://flow.google.com",
+    proxyServer: "",
+    defaultMode: "image",
+    defaultImageModel: "Nano Banana 2.1",
+    defaultVideoModel: "Veo 3.1 - Lite",
+    defaultAspectRatio: "16:9",
+    defaultDuration: 8,
+    defaultResolution: "720p",
+    defaultCount: 1,
+    maxCreditsPerJob: 100,
+    autoTranslatePrompt: true,
+    outputDir: "",
+  },
+  jobs: [],
+  models: null,
+  outputDir: "",
+  focusJobId: null,
+  notice: null,
+};
+
+let canMessage = false;
+let canOpenLink = false;
+
+let activeFilter = "all"; // "all" | "image" | "video" | "queue"
+let sidebarCollapsedWide = false;
+let sidebarOpenNarrow = false;
+let lastNarrowViewport = typeof window !== "undefined" ? window.innerWidth < 768 : false;
+
+let showAuthDrawer = false;
+let authDrawerToggledByUser = false;
+let showSettingsDrawer = false;
+
+let activePopover = null; // null | "model" | "ratio" | "count" | "resolution" | "duration" | "refs"
+
+let busyGenerate = false;
+let busyAuth = false;
+let busyCredits = false;
+let busySettings = false;
+let busyUpload = false;
+
+let bannerMessage = null; // { text: string, level: "info" | "warn" | "err" }
+let dismissedStateSignature = "";
+let dismissedNoticeText = "";
+
+let lightboxMedia = null; // { path, filename, mimeType, jobId, exists }
+let lightboxSaveCopyDraft = "";
+let activeSaveCopyPath = "";
+let saveCopyTargetDraft = "";
+
+let pollTimer = null;
+let formInitialized = false;
+let shellMounted = false;
+let isPromptComposing = false;
+let pendingMainStageRender = false;
+let composerRenderSeq = 0;
+
+const previewCache = new Map(); // path -> { loading?, previewable, dataUrl, mimeType, size, reason, error }
+const pendingPreviewPaths = new Set();
+const previewQueue = [];
+let activePreviewWorkers = 0;
+
+const draft = {
+  mode: "image",
+  prompt: "",
+  model: "Nano Banana 2.1",
+  aspectRatio: "16:9",
+  count: "1",
+  duration: "8",
+  resolution: "720p",
+  refPathInput: "",
+  referenceImagePaths: [],
+  endFramePath: "",
+  autoTranslatePrompt: true,
+};
+
+const draftSettings = {
+  proxyServer: "",
+  flowUrl: "https://flow.google.com",
+  outputDir: "",
+  maxCreditsPerJob: "100",
+  defaultImageModel: "Nano Banana 2.1",
+  defaultVideoModel: "Veo 3.1 - Lite",
+};
+
+const rootEl = document.getElementById("root");
+
+function isNarrowViewport() {
+  return window.innerWidth < 768;
+}
+
+function escapeHtml(str) {
+  return String(str ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+function fileBaseName(filePath) {
+  const parts = String(filePath || "").split(/[\\/]/);
+  return parts[parts.length - 1] || filePath;
+}
+
+function formatTime(iso) {
+  if (!iso) return "";
+  try {
+    return new Date(iso).toLocaleString("zh-CN", {
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  } catch {
+    return String(iso);
+  }
+}
+
+function formatCredits(credits) {
+  if (typeof credits === "number" && Number.isFinite(credits)) {
+    return `${credits.toLocaleString("en-US")} 积分`;
+  }
+  return "-- 积分";
+}
+
+function authBadgeInfo(status) {
+  switch (status) {
+    case "logged_in":
+      return { label: "已就绪", cls: "badge-ok" };
+    case "logged_out":
+      return { label: "需登录", cls: "badge-err" };
+    case "needs_attention":
+      return { label: "验证受阻", cls: "badge-warn" };
+    default:
+      return { label: "未连接", cls: "badge-muted" };
+  }
+}
+
+function jobBadgeInfo(status) {
+  switch (status) {
+    case "completed":
+      return { label: "已完成", cls: "badge-ok" };
+    case "running":
+      return { label: "生成中", cls: "badge-accent" };
+    case "queued":
+      return { label: "排队中", cls: "badge-muted" };
+    case "failed":
+      return { label: "失败", cls: "badge-err" };
+    case "cancelled":
+      return { label: "已取消", cls: "badge-warn" };
+    default:
+      return { label: status || "未知", cls: "badge-muted" };
+  }
+}
+
+function isSafeDataUrl(url) {
+  return (
+    typeof url === "string" &&
+    /^data:(?:image|video)\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+$/i.test(url)
+  );
+}
+
+function extractToolError(res, fallback) {
+  const sc = res?.structuredContent;
+  if (sc && typeof sc === "object") {
+    if (sc.error) return String(sc.error);
+    if (sc.message) return String(sc.message);
+  }
+  const textPart = Array.isArray(res?.content)
+    ? res.content.find((c) => c?.type === "text" && c.text)?.text
+    : "";
+  return textPart || fallback;
+}
+
+function getModelsForMode(mode) {
+  const defaults = mode === "video" ? DEFAULT_VIDEO_MODELS : DEFAULT_IMAGE_MODELS;
+  const fromState =
+    mode === "video" ? state.models?.video : state.models?.image;
+  const list = [];
+  const seen = new Set();
+
+  const pushModel = (item) => {
+    if (!item) return;
+    const id = typeof item === "string" ? item : item.id || item.name || item.label;
+    if (!id || seen.has(id)) return;
+    seen.add(id);
+    const label =
+      typeof item === "string"
+        ? item
+        : item.label || item.displayName || item.name || id;
+    list.push({ id, label });
+  };
+
+  if (Array.isArray(fromState)) {
+    fromState.forEach(pushModel);
+  }
+  defaults.forEach(pushModel);
+  return list;
+}
+
+function syncDraftSettingsFromState() {
+  draftSettings.proxyServer = state.settings.proxyServer || "";
+  draftSettings.flowUrl = state.settings.flowUrl || "https://flow.google.com";
+  draftSettings.outputDir = state.outputDir || state.settings.outputDir || "";
+  draftSettings.maxCreditsPerJob = String(
+    state.settings.maxCreditsPerJob ?? 100
+  );
+  draftSettings.defaultImageModel =
+    state.settings.defaultImageModel || "Nano Banana 2.1";
+  draftSettings.defaultVideoModel =
+    state.settings.defaultVideoModel || "Veo 3.1 - Lite";
+}
+
+function syncFormDefaultsOnce() {
+  if (formInitialized) return false;
+  formInitialized = true;
+  draft.mode = state.settings.defaultMode === "video" ? "video" : "image";
+  draft.model =
+    draft.mode === "video"
+      ? state.settings.defaultVideoModel || "Veo 3.1 - Lite"
+      : state.settings.defaultImageModel || "Nano Banana 2.1";
+  draft.aspectRatio = state.settings.defaultAspectRatio || "16:9";
+  if (draft.mode === "video" && !["16:9", "9:16"].includes(draft.aspectRatio)) {
+    draft.aspectRatio = "16:9";
+  }
+  draft.count = String(state.settings.defaultCount || 1);
+  draft.duration = String(state.settings.defaultDuration || 8);
+  draft.resolution = state.settings.defaultResolution || "720p";
+  draft.autoTranslatePrompt = state.settings.autoTranslatePrompt !== false;
+  return true;
+}
+
+function switchMode(nextMode) {
+  const mode = nextMode === "video" ? "video" : "image";
+  if (draft.mode === mode) return;
+  draft.mode = mode;
+  if (mode === "video") {
+    if (!["16:9", "9:16"].includes(draft.aspectRatio)) {
+      draft.aspectRatio = "16:9";
+    }
+    const videoModels = getModelsForMode("video");
+    if (!videoModels.some((m) => m.id === draft.model)) {
+      draft.model = state.settings.defaultVideoModel || videoModels[0]?.id || "Veo 3.1 - Lite";
+    }
+    if (draft.endFramePath.trim() && draft.referenceImagePaths.length > 1) {
+      draft.referenceImagePaths = [draft.referenceImagePaths[0]];
+    }
+  } else {
+    if (activePopover === "resolution" || activePopover === "duration") {
+      activePopover = null;
+    }
+    const imageModels = getModelsForMode("image");
+    if (!imageModels.some((m) => m.id === draft.model)) {
+      draft.model = state.settings.defaultImageModel || imageModels[0]?.id || "Nano Banana 2.1";
+    }
+  }
+  renderComposer();
+}
+
+function setBanner(text, level = "info") {
+  if (!text) {
+    bannerMessage = null;
+    renderAlert();
+    return;
+  }
+  bannerMessage = { text: String(text), level };
+  renderAlert();
+}
+
+function getStateAlertInfo() {
+  const sig = JSON.stringify({
+    authStatus: state.auth?.status || "",
+    authNotes: state.auth?.notes || "",
+    recaptchaReady: state.account?.recaptchaReady ?? null,
+    lastError: state.account?.lastError || "",
+  });
+
+  if (state.account?.recaptchaReady === false) {
+    const text =
+      state.account?.lastError ||
+      "reCAPTCHA Enterprise 未加载，请在设置中配置 Proxy Server 后重试。";
+    return { text, level: "err", sig };
+  }
+  if (state.auth?.status === "needs_attention") {
+    const text =
+      state.auth.notes ||
+      "检测到人机验证或异常活动拦截，请在浏览器完成验证或重新导入最新 Cookie。";
+    return { text, level: "warn", sig };
+  }
+  if (state.auth?.status === "logged_out") {
+    const text =
+      state.auth.notes || "当前会话未登录或已过期，请导入有效 Cookie 后继续。";
+    return { text, level: "warn", sig };
+  }
+  if (state.account?.lastError) {
+    return { text: state.account.lastError, level: "warn", sig };
+  }
+  return null;
+}
+
+function resolveActiveAlert() {
+  if (bannerMessage) {
+    return { ...bannerMessage, kind: "manual" };
+  }
+  if (state.notice) {
+    const noticeObj =
+      typeof state.notice === "string"
+        ? { text: state.notice, level: "info" }
+        : {
+            text: state.notice.text || "",
+            level: state.notice.isWarn ? "warn" : "info",
+          };
+    if (noticeObj.text && dismissedNoticeText !== noticeObj.text) {
+      return { ...noticeObj, kind: "notice" };
+    }
+  }
+  const stateAlert = getStateAlertInfo();
+  if (stateAlert && dismissedStateSignature !== stateAlert.sig) {
+    return { text: stateAlert.text, level: stateAlert.level, kind: "state", sig: stateAlert.sig };
+  }
+  return null;
+}
+
+function hasActiveJobs(jobs) {
+  return (jobs || []).some((j) => j.status === "queued" || j.status === "running");
+}
+
+function syncPolling() {
+  const active = hasActiveJobs(state.jobs);
+  if (active && !pollTimer) {
+    pollTimer = setInterval(() => {
+      refreshState({ silent: true });
+    }, 2000);
+  } else if (!active && pollTimer) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+}
+
+function stopPolling() {
+  if (pollTimer) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+}
+
+function isComposerBusyInteracting() {
+  const activeEl = document.activeElement;
+  const composerSlot = document.getElementById("composer-slot");
+  if (isPromptComposing) return true;
+  if (activePopover !== null) return true;
+  if (activeEl && composerSlot && composerSlot.contains(activeEl)) return true;
+  return false;
+}
+
+function jobMatchesMode(job, mode) {
+  if (job.mode === mode) return true;
+  if (Array.isArray(job.outputs)) {
+    return job.outputs.some((o) =>
+      mode === "image"
+        ? o?.mimeType?.startsWith("image/")
+        : o?.mimeType?.startsWith("video/")
+    );
+  }
+  return false;
+}
+
+function maybeResetFilterForFocusJob(focusJobId) {
+  if (!focusJobId) return;
+  const job = (state.jobs || []).find((j) => j.id === focusJobId);
+  if (!job) return;
+  if (activeFilter === "image" && !jobMatchesMode(job, "image")) {
+    activeFilter = "all";
+  } else if (activeFilter === "video" && !jobMatchesMode(job, "video")) {
+    activeFilter = "all";
+  } else if (activeFilter === "queue" && job.status !== "queued" && job.status !== "running") {
+    activeFilter = "all";
+  }
+}
+
+function applyIncomingState(data) {
+  if (!data || typeof data !== "object") return;
+  if (data.state && typeof data.state === "object") {
+    data = data.state;
+  }
+  const prevAuthDrawer = showAuthDrawer;
+  state = {
+    ...state,
+    ...data,
+    auth: { ...state.auth, ...(data.auth || {}) },
+    account: { ...state.account, ...(data.account || {}) },
+    settings: { ...state.settings, ...(data.settings || {}) },
+    jobs: Array.isArray(data.jobs) ? data.jobs : state.jobs,
+    models: data.models || state.models,
+  };
+
+  if (data.focusJobId) {
+    maybeResetFilterForFocusJob(data.focusJobId);
+  }
+
+  if (!authDrawerToggledByUser) {
+    showAuthDrawer = state.auth?.status !== "logged_in";
+  } else if (state.auth?.status === "logged_in" && showAuthDrawer === true && busyAuth) {
+    showAuthDrawer = false;
+  }
+
+  const defaultsJustInitialized = syncFormDefaultsOnce();
+  if (!showSettingsDrawer) {
+    syncDraftSettingsFromState();
+  }
+  syncPolling();
+
+  ensureAppShell();
+  renderTopbar();
+  renderSidebar();
+  renderAlert();
+  renderMainStage();
+
+  if (prevAuthDrawer !== showAuthDrawer) {
+    renderAuthDrawer();
+  }
+  if (defaultsJustInitialized && !isComposerBusyInteracting()) {
+    renderComposer();
+  }
+
+  loadMissingImagePreviews();
+}
+
+async function refreshState({ silent = false } = {}) {
+  try {
+    const res = await app.callServerTool({ name: "get_state", arguments: {} });
+    if (res?.isError) {
+      if (!silent) setBanner(`刷新失败：${extractToolError(res, "未知错误")}`, "err");
+      return;
+    }
+    if (res?.structuredContent) {
+      applyIncomingState(res.structuredContent);
+    }
+  } catch (err) {
+    if (!silent) setBanner(`刷新失败：${err?.message || err}`, "err");
+  }
+}
+
+async function loadModelsList() {
+  try {
+    const res = await app.callServerTool({ name: "flow_list_models", arguments: {} });
+    if (!res?.isError && res?.structuredContent) {
+      const sc = res.structuredContent;
+      if (sc.image || sc.video || sc.models) {
+        state.models = sc.models || { image: sc.image, video: sc.video };
+        if (!isComposerBusyInteracting()) {
+          renderComposer();
+        }
+      }
+    }
+  } catch {
+    // Optional if older server does not expose flow_list_models
+  }
+}
+
+async function handleRefreshCredits() {
+  if (busyCredits) return;
+  busyCredits = true;
+  renderTopbar();
+  try {
+    const res = await app.callServerTool({
+      name: "flow_get_account_status",
+      arguments: { refresh: true },
+    });
+    busyCredits = false;
+    if (res?.isError || res?.structuredContent?.ok === false) {
+      renderTopbar();
+      setBanner(`同步账号与积分失败：${extractToolError(res, "请检查网络或代理设置")}`, "err");
+      return;
+    }
+    if (res?.structuredContent?.state) {
+      applyIncomingState(res.structuredContent.state);
+    } else if (res?.structuredContent) {
+      applyIncomingState(res.structuredContent);
+    } else {
+      renderTopbar();
+    }
+    setBanner(
+      `已同步账号状态与积分（${formatCredits(state.account?.credits)}）。`,
+      "info"
+    );
+  } catch (err) {
+    busyCredits = false;
+    renderTopbar();
+    setBanner(`同步账号与积分失败：${err?.message || err}`, "err");
+  }
+}
+
+function enqueuePreviewPath(filePath) {
+  if (!filePath || previewCache.has(filePath) || pendingPreviewPaths.has(filePath)) {
+    return;
+  }
+  pendingPreviewPaths.add(filePath);
+  previewQueue.push(filePath);
+}
+
+async function runPreviewWorker() {
+  while (previewQueue.length > 0) {
+    const filePath = previewQueue.shift();
+    if (!filePath) continue;
+    previewCache.set(filePath, { loading: true, previewable: false, dataUrl: null });
+    try {
+      const res = await app.callServerTool({
+        name: "get_media_preview",
+        arguments: { path: filePath },
+      });
+      if (res?.isError) {
+        previewCache.set(filePath, { previewable: false, dataUrl: null });
+      } else {
+        previewCache.set(
+          filePath,
+          res?.structuredContent || { previewable: false, dataUrl: null }
+        );
+      }
+    } catch {
+      previewCache.set(filePath, { previewable: false, dataUrl: null });
+    } finally {
+      pendingPreviewPaths.delete(filePath);
+    }
+    renderMainStage();
+    if (lightboxMedia?.path === filePath) {
+      updateLightboxStage();
+    }
+  }
+}
+
+function loadMissingImagePreviews() {
+  const jobs = state.jobs || [];
+  for (const job of jobs) {
+    for (const out of job.outputs || []) {
+      if (
+        out?.exists !== false &&
+        out?.mimeType?.startsWith("image/") &&
+        out.path &&
+        !previewCache.has(out.path)
+      ) {
+        enqueuePreviewPath(out.path);
+      }
+    }
+  }
+  while (activePreviewWorkers < PREVIEW_CONCURRENCY && previewQueue.length > 0) {
+    activePreviewWorkers += 1;
+    runPreviewWorker().finally(() => {
+      activePreviewWorkers = Math.max(0, activePreviewWorkers - 1);
+      if (previewQueue.length > 0 && activePreviewWorkers < PREVIEW_CONCURRENCY) {
+        loadMissingImagePreviews();
+      }
+    });
+  }
+}
+
+async function handleLoadVideoPreview(filePath) {
+  previewCache.set(filePath, { loading: true, previewable: false, dataUrl: null });
+  renderMainStage();
+  if (lightboxMedia?.path === filePath) updateLightboxStage();
+  try {
+    const res = await app.callServerTool({
+      name: "get_media_preview",
+      arguments: { path: filePath, includeVideoDataUrl: true },
+    });
+    if (res?.isError || res?.structuredContent?.ok === false) {
+      previewCache.set(filePath, {
+        previewable: false,
+        dataUrl: null,
+        error: extractToolError(res, "无法内联播放，请使用侧边栏打开"),
+      });
+      renderMainStage();
+      if (lightboxMedia?.path === filePath) updateLightboxStage();
+      setBanner(extractToolError(res, "无法加载视频内联预览，请点击在侧边栏播放"), "warn");
+      return;
+    }
+    const payload = res?.structuredContent || { previewable: false, dataUrl: null };
+    previewCache.set(filePath, payload);
+    if (!payload.previewable || !isSafeDataUrl(payload.dataUrl)) {
+      setBanner(payload.reason || "视频体积超出内联上限，请点击「在侧边栏播放」。", "warn");
+    }
+    renderMainStage();
+    if (lightboxMedia?.path === filePath) updateLightboxStage();
+  } catch (err) {
+    previewCache.set(filePath, { previewable: false, dataUrl: null });
+    renderMainStage();
+    if (lightboxMedia?.path === filePath) updateLightboxStage();
+    setBanner(`视频内联预览失败：${err?.message || err}`, "err");
+  }
+}
+
+async function openInSidePane(filePath) {
+  try {
+    const uri = filePath.startsWith("file://") ? filePath : `file://${filePath}`;
+    await app.request(
+      {
+        method: "com.google.antigravity/toggle-aux-pane",
+        params: { tabType: "fileView", uri },
+      },
+      z.object({ isError: z.boolean().optional() }).passthrough()
+    );
+  } catch (err) {
+    setBanner(`无法在侧边栏打开文件：${filePath}（${err?.message || err}）`, "err");
+  }
+}
+
+async function handleSaveMediaCopy(sourcePath, targetPath) {
+  try {
+    const args = { sourcePath };
+    if (targetPath && targetPath.trim()) {
+      args.targetPath = targetPath.trim();
+    }
+    const res = await app.callServerTool({
+      name: "save_media_copy",
+      arguments: args,
+    });
+    if (res?.isError || res?.structuredContent?.ok === false) {
+      setBanner(`另存副本失败：${extractToolError(res, "未知错误")}`, "err");
+      return;
+    }
+    const savedPath = res?.structuredContent?.savedPath || "";
+    activeSaveCopyPath = "";
+    saveCopyTargetDraft = "";
+    lightboxSaveCopyDraft = "";
+    renderMainStage({ force: true });
+    if (lightboxMedia) renderLightbox({ force: true });
+    setBanner(`已保存副本至：${savedPath || "下载目录"}`, "info");
+  } catch (err) {
+    setBanner(`另存副本失败：${err?.message || err}`, "err");
+  }
+}
+
+async function handleDeleteMedia(filePath, jobId) {
+  try {
+    const args = { path: filePath, deleteFile: true };
+    if (jobId) args.jobId = jobId;
+    const res = await app.callServerTool({
+      name: "delete_media",
+      arguments: args,
+    });
+    if (res?.isError || res?.structuredContent?.ok === false) {
+      setBanner(`删除媒体失败：${extractToolError(res, "未知错误")}`, "err");
+      return;
+    }
+    previewCache.delete(filePath);
+    if (lightboxMedia?.path === filePath) {
+      lightboxMedia = null;
+      renderLightbox();
+    }
+    if (res?.structuredContent?.state) {
+      applyIncomingState(res.structuredContent.state);
+    } else {
+      await refreshState({ silent: true });
+    }
+    setBanner("已删除媒体文件及记录。", "info");
+  } catch (err) {
+    setBanner(`删除媒体失败：${err?.message || err}`, "err");
+  }
+}
+
+async function handleOpenExternalFlow() {
+  const url = state.settings.flowUrl || "https://flow.google.com";
+  try {
+    if (canOpenLink) {
+      await app.openLink({ url });
+    } else {
+      window.open(url, "_blank", "noopener,noreferrer");
+    }
+    showAuthDrawer = true;
+    renderTopbar();
+    renderAuthDrawer();
+    setBanner("已打开 Google Flow。在浏览器登录并导出 Cookie 后粘贴到下方导入。", "info");
+  } catch (err) {
+    setBanner(`打开外部链接失败，请手动访问：${url}（${err?.message || err}）`, "err");
+  }
+}
+
+async function handleImportCookies() {
+  if (busyAuth) return;
+  const el = document.getElementById("cookie-input");
+  const cookiesText = (el?.value || "").trim();
+  if (!cookiesText) {
+    setBanner("请先粘贴导出的 Cookie JSON、Cookie 请求头或 cookies.txt 内容。", "warn");
+    el?.focus();
+    return;
+  }
+  if (el) el.value = "";
+
+  busyAuth = true;
+  renderAuthDrawer();
+  setBanner("正在导入 Cookie 并校验会话与积分…", "info");
+  try {
+    const res = await app.callServerTool({
+      name: "browser_import_cookies",
+      arguments: {
+        cookiesText,
+        url: state.settings.flowUrl || undefined,
+      },
+    });
+    busyAuth = false;
+    if (res?.isError || res?.structuredContent?.ok === false) {
+      renderAuthDrawer();
+      setBanner(`导入失败：${extractToolError(res, "Cookie 格式无效或网络受限")}`, "err");
+      return;
+    }
+    const payload = res?.structuredContent;
+    if (payload?.state) {
+      applyIncomingState(payload.state);
+    }
+    if (payload?.auth?.status === "logged_in") {
+      authDrawerToggledByUser = false;
+      showAuthDrawer = false;
+      renderTopbar();
+      renderAuthDrawer();
+      setBanner(
+        `会话验证通过，已导入 ${payload.importedCount || 0} 条 Cookie${payload.auth.accountHint ? `（${payload.auth.accountHint}）` : ""}。`,
+        "info"
+      );
+    } else {
+      showAuthDrawer = true;
+      renderTopbar();
+      renderAuthDrawer();
+      setBanner(
+        `已导入 ${payload?.importedCount || 0} 条 Cookie，但尚未通过验证：${payload?.auth?.notes || "请确认 Cookie 包含完整 .google.com 会话后重试。"}`,
+        "warn"
+      );
+    }
+  } catch (err) {
+    busyAuth = false;
+    renderAuthDrawer();
+    setBanner(`导入失败：${err?.message || err}`, "err");
+  }
+}
+
+async function handleCheckAuth() {
+  if (busyAuth) return;
+  busyAuth = true;
+  renderAuthDrawer();
+  setBanner("正在检测本地浏览器会话与账号状态…", "info");
+  try {
+    const res = await app.callServerTool({
+      name: "browser_check_auth",
+      arguments: { url: state.settings.flowUrl || undefined },
+    });
+    busyAuth = false;
+    if (res?.isError || res?.structuredContent?.ok === false) {
+      renderAuthDrawer();
+      setBanner(`检测失败：${extractToolError(res, "未知错误")}`, "err");
+      return;
+    }
+    const payload = res?.structuredContent;
+    if (payload?.state) {
+      applyIncomingState(payload.state);
+    }
+    if (payload?.auth?.status === "logged_in") {
+      renderAuthDrawer();
+      setBanner(
+        `会话有效${payload.auth.accountHint ? `（${payload.auth.accountHint}）` : ""}，当前余额 ${formatCredits(state.account?.credits)}。`,
+        "info"
+      );
+    } else {
+      showAuthDrawer = true;
+      renderTopbar();
+      renderAuthDrawer();
+      setBanner("当前未登录或会话已失效，请重新导入本地浏览器 Cookie。", "warn");
+    }
+  } catch (err) {
+    busyAuth = false;
+    renderAuthDrawer();
+    setBanner(`检测失败：${err?.message || err}`, "err");
+  }
+}
+
+async function handleClearAuth() {
+  if (busyAuth) return;
+  busyAuth = true;
+  renderAuthDrawer();
+  try {
+    const res = await app.callServerTool({ name: "browser_clear_auth", arguments: {} });
+    busyAuth = false;
+    authDrawerToggledByUser = false;
+    showAuthDrawer = true;
+    if (res?.structuredContent?.state) {
+      applyIncomingState(res.structuredContent.state);
+    }
+    renderTopbar();
+    renderAuthDrawer();
+    setBanner("已清除本地会话配置。", "info");
+  } catch (err) {
+    busyAuth = false;
+    renderAuthDrawer();
+    setBanner(`清除失败：${err?.message || err}`, "err");
+  }
+}
+
+async function handleSaveSettings() {
+  if (busySettings) return;
+  busySettings = true;
+  renderSettingsDrawer();
+  try {
+    const maxCreditsNum = Number(draftSettings.maxCreditsPerJob);
+    const patch = {
+      proxyServer: draftSettings.proxyServer.trim(),
+      flowUrl: draftSettings.flowUrl.trim() || "https://flow.google.com",
+      outputDir: draftSettings.outputDir.trim(),
+      maxCreditsPerJob:
+        Number.isFinite(maxCreditsNum) && maxCreditsNum >= 0
+          ? Math.round(maxCreditsNum)
+          : 100,
+      defaultImageModel: draftSettings.defaultImageModel.trim() || undefined,
+      defaultVideoModel: draftSettings.defaultVideoModel.trim() || undefined,
+    };
+    const res = await app.callServerTool({
+      name: "update_settings",
+      arguments: patch,
+    });
+    busySettings = false;
+    if (res?.isError || res?.structuredContent?.ok === false) {
+      renderSettingsDrawer();
+      setBanner(`保存设置失败：${extractToolError(res, "未知错误")}`, "err");
+      return;
+    }
+    if (res?.structuredContent) {
+      applyIncomingState(res.structuredContent);
+      syncDraftSettingsFromState();
+      showSettingsDrawer = false;
+      renderTopbar();
+      renderSettingsDrawer();
+      setBanner("设置已保存。", "info");
+    }
+  } catch (err) {
+    busySettings = false;
+    renderSettingsDrawer();
+    setBanner(`保存设置失败：${err?.message || err}`, "err");
+  }
+}
+
+function addReferencePath() {
+  const val = draft.refPathInput.trim();
+  if (!val) return;
+  if (draft.mode === "video" && draft.endFramePath.trim() && draft.referenceImagePaths.length >= 1) {
+    setBanner("已设置尾帧时处于首尾帧 (Frames) 模式，仅允许 1 张首帧图片。", "warn");
+    return;
+  }
+  if (!draft.referenceImagePaths.includes(val)) {
+    draft.referenceImagePaths = [...draft.referenceImagePaths, val];
+  }
+  draft.refPathInput = "";
+  renderComposer();
+}
+
+function removeReferencePath(index) {
+  draft.referenceImagePaths = draft.referenceImagePaths.filter((_, i) => i !== index);
+  renderComposer();
+}
+
+function readFileAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ""));
+    reader.onerror = () => reject(reader.error || new Error("读取文件失败"));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function handleReferenceFileUpload(file, target) {
+  if (!file || busyUpload) return;
+  if (file.size > MAX_UPLOAD_BYTES) {
+    setBanner(`文件「${file.name}」超过 10 MiB 大小限制，请选择更小的图片。`, "err");
+    return;
+  }
+  if (
+    target === "ref" &&
+    draft.mode === "video" &&
+    draft.endFramePath.trim() &&
+    draft.referenceImagePaths.length >= 1
+  ) {
+    setBanner("已设置尾帧时处于首尾帧 (Frames) 模式，仅允许 1 张首帧图片。", "warn");
+    return;
+  }
+
+  busyUpload = true;
+  renderComposer();
+  try {
+    const dataUrl = await readFileAsDataUrl(file);
+    const res = await app.callServerTool({
+      name: "upload_reference_media",
+      arguments: {
+        filename: file.name || "upload.png",
+        mimeType: file.type || undefined,
+        dataBase64: dataUrl,
+      },
+    });
+    busyUpload = false;
+    if (res?.isError || res?.structuredContent?.ok === false) {
+      renderComposer();
+      setBanner(`上传参考图失败：${extractToolError(res, "未知错误")}`, "err");
+      return;
+    }
+    const uploadedPath = res?.structuredContent?.path;
+    if (!uploadedPath) {
+      renderComposer();
+      setBanner("上传参考图失败：服务端未返回文件路径。", "err");
+      return;
+    }
+    previewCache.set(uploadedPath, {
+      previewable: true,
+      dataUrl,
+      mimeType: res?.structuredContent?.mimeType || file.type || "image/png",
+    });
+    if (target === "endFrame") {
+      draft.endFramePath = uploadedPath;
+      if (draft.mode === "video" && draft.referenceImagePaths.length > 1) {
+        draft.referenceImagePaths = [draft.referenceImagePaths[0]];
+        setBanner("已设为尾帧（首尾帧模式），已保留第 1 张图片作为首帧。", "info");
+      }
+    } else {
+      if (!draft.referenceImagePaths.includes(uploadedPath)) {
+        draft.referenceImagePaths = [...draft.referenceImagePaths, uploadedPath];
+      }
+    }
+    renderComposer();
+  } catch (err) {
+    busyUpload = false;
+    renderComposer();
+    setBanner(`上传参考图失败：${err?.message || err}`, "err");
+  }
+}
+
+function buildGeneratePayload() {
+  const prompt = draft.prompt.trim();
+  const payload = {
+    mode: draft.mode,
+    prompt,
+    model: draft.model,
+    aspectRatio: draft.aspectRatio,
+    count: Number(draft.count || 1),
+    autoTranslatePrompt: Boolean(draft.autoTranslatePrompt),
+  };
+  if (draft.referenceImagePaths.length > 0) {
+    payload.referenceImagePaths = [...draft.referenceImagePaths];
+    payload.referenceImagePath = draft.referenceImagePaths[0];
+  }
+  if (draft.mode === "video") {
+    payload.duration = Number(draft.duration || 8);
+    payload.resolution = draft.resolution || "720p";
+    if (draft.endFramePath.trim()) {
+      payload.endFramePath = draft.endFramePath.trim();
+    }
+  }
+  return payload;
+}
+
+async function handleDirectGenerate() {
+  if (busyGenerate) return;
+  const prompt = draft.prompt.trim();
+  if (!prompt) {
+    setBanner("请先输入创作提示词。", "warn");
+    document.getElementById("prompt-input")?.focus();
+    return;
+  }
+
+  busyGenerate = true;
+  activePopover = null;
+  renderComposer();
+  try {
+    const args = {
+      ...buildGeneratePayload(),
+      wait: false,
+    };
+    const res = await app.callServerTool({
+      name: "flow_generate",
+      arguments: args,
+    });
+    busyGenerate = false;
+    if (res?.isError || res?.structuredContent?.ok === false) {
+      renderComposer();
+      setBanner(`提交生成失败：${extractToolError(res, "请检查参数或登录状态")}`, "err");
+      return;
+    }
+    draft.prompt = "";
+    const payload = res?.structuredContent;
+    if (payload?.state) {
+      applyIncomingState(payload.state);
+    } else {
+      await refreshState({ silent: true });
+    }
+    renderComposer();
+    setBanner(
+      `已加入执行队列${payload?.job?.id ? ` (${payload.job.id})` : ""}，正在后台渲染…`,
+      "info"
+    );
+  } catch (err) {
+    busyGenerate = false;
+    renderComposer();
+    setBanner(`提交生成失败：${err?.message || err}`, "err");
+  }
+}
+
+async function handleAiPolishAndGenerate() {
+  if (busyGenerate || !canMessage) return;
+  const prompt = draft.prompt.trim();
+  if (!prompt) {
+    setBanner("请先输入创作提示词。", "warn");
+    document.getElementById("prompt-input")?.focus();
+    return;
+  }
+
+  busyGenerate = true;
+  activePopover = null;
+  renderComposer();
+  try {
+    const payloadArgs = buildGeneratePayload();
+    const created = await app.callServerTool({
+      name: "create_job",
+      arguments: payloadArgs,
+    });
+    if (created?.isError || created?.structuredContent?.ok === false) {
+      busyGenerate = false;
+      renderComposer();
+      setBanner(`创建任务失败：${extractToolError(created, "未知错误")}`, "err");
+      return;
+    }
+    const sc = created?.structuredContent;
+    if (sc?.state) {
+      applyIncomingState(sc.state);
+    }
+    const job = sc?.job;
+    const modeLabel = draft.mode === "video" ? "Veo 视频" : "图片";
+    const lines = [
+      `[google-flow-action:generate] jobId=${job?.id || ""}`,
+      `请按 google-flow skill 为该${modeLabel}任务润色/中译英提示词，并调用 flow_generate 执行：`,
+      `- 模式：${payloadArgs.mode}`,
+      `- 模型：${payloadArgs.model}`,
+      `- 画幅：${payloadArgs.aspectRatio}`,
+      `- 数量：${payloadArgs.count}`,
+      payloadArgs.mode === "video" ? `- 时长/分辨率：${payloadArgs.duration}s · ${payloadArgs.resolution}` : null,
+      payloadArgs.referenceImagePaths?.length
+        ? `- 参考图：${payloadArgs.referenceImagePaths.join(", ")}`
+        : null,
+      payloadArgs.endFramePath ? `- 尾帧：${payloadArgs.endFramePath}` : null,
+      `- 原始提示词：${prompt}`,
+    ].filter(Boolean);
+
+    await app.sendMessage({
+      role: "user",
+      content: [{ type: "text", text: lines.join("\n") }],
+    });
+    busyGenerate = false;
+    draft.prompt = "";
+    renderComposer();
+    setBanner(`已发送至 AI 助手润色并生成 (${job?.id || ""})。`, "info");
+  } catch (err) {
+    busyGenerate = false;
+    renderComposer();
+    setBanner(`AI 润色提交失败：${err?.message || err}`, "err");
+  }
+}
+
+async function handleCancelJob(jobId) {
+  try {
+    const res = await app.callServerTool({
+      name: "flow_cancel_job",
+      arguments: { jobId },
+    });
+    if (res?.isError || res?.structuredContent?.ok === false) {
+      setBanner(`取消任务失败：${extractToolError(res, "未知错误")}`, "err");
+      return;
+    }
+    if (res?.structuredContent?.state) {
+      applyIncomingState(res.structuredContent.state);
+    } else {
+      await refreshState({ silent: true });
+    }
+    setBanner(`已请求取消任务 ${jobId}。`, "info");
+  } catch (err) {
+    setBanner(`取消任务失败：${err?.message || err}`, "err");
+  }
+}
+
+async function handleDeleteJob(jobId) {
+  try {
+    const res = await app.callServerTool({
+      name: "delete_job",
+      arguments: { jobId, deleteFiles: true },
+    });
+    if (res?.isError || res?.structuredContent?.ok === false) {
+      setBanner(`删除失败：${extractToolError(res, "未知错误")}`, "err");
+      return;
+    }
+    if (res?.structuredContent?.state) {
+      applyIncomingState(res.structuredContent.state);
+    } else {
+      await refreshState({ silent: true });
+    }
+  } catch (err) {
+    setBanner(`删除失败：${err?.message || err}`, "err");
+  }
+}
+
+function handleReuseJob(jobId) {
+  const job = state.jobs.find((j) => j.id === jobId);
+  if (!job) return;
+  draft.mode = job.mode === "video" ? "video" : "image";
+  draft.prompt = job.prompt || "";
+  draft.aspectRatio = job.aspectRatio || "16:9";
+  if (draft.mode === "video" && !["16:9", "9:16"].includes(draft.aspectRatio)) {
+    draft.aspectRatio = "16:9";
+  }
+  draft.count = String(job.count || 1);
+  draft.duration = String(job.duration || 8);
+  draft.resolution = job.resolution || "720p";
+  draft.model =
+    job.model ||
+    (draft.mode === "video"
+      ? state.settings.defaultVideoModel || "Veo 3.1 - Lite"
+      : state.settings.defaultImageModel || "Nano Banana 2.1");
+  const refs = Array.isArray(job.referenceImagePaths) && job.referenceImagePaths.length > 0
+    ? [...job.referenceImagePaths]
+    : job.referenceImagePath
+      ? [job.referenceImagePath]
+      : [];
+  draft.referenceImagePaths = refs;
+  draft.endFramePath = job.endFramePath || "";
+  if (draft.mode === "video" && draft.endFramePath.trim() && draft.referenceImagePaths.length > 1) {
+    draft.referenceImagePaths = [draft.referenceImagePaths[0]];
+  }
+  draft.autoTranslatePrompt = job.autoTranslatePrompt !== false;
+  renderComposer();
+  document.getElementById("prompt-input")?.focus();
+  setBanner("已将历史任务参数填入创作栏。", "info");
+}
+
+function setActiveFilter(nextFilter) {
+  activeFilter = nextFilter;
+  if (isNarrowViewport()) {
+    sidebarOpenNarrow = false;
+  }
+  renderSidebar();
+  renderMainStage();
+}
+
+function openLightboxForMedia(filePath, jobId) {
+  const job = (state.jobs || []).find((j) => j.id === jobId) ||
+    (state.jobs || []).find((j) => (j.outputs || []).some((o) => o.path === filePath));
+  const out = (job?.outputs || []).find((o) => o.path === filePath);
+  const mimeType =
+    out?.mimeType ||
+    (/\.(mp4|webm|mov)$/i.test(filePath) ? "video/mp4" : "image/png");
+  lightboxSaveCopyDraft = "";
+  lightboxMedia = {
+    path: filePath,
+    filename: out?.filename || fileBaseName(filePath),
+    mimeType,
+    jobId: job?.id || jobId || "",
+    exists: out?.exists !== false,
+  };
+  renderLightbox();
+
+  if (out?.exists !== false) {
+    const cached = previewCache.get(filePath);
+    if (mimeType.startsWith("video/")) {
+      if (!cached?.previewable || !isSafeDataUrl(cached?.dataUrl)) {
+        handleLoadVideoPreview(filePath);
+      }
+    } else if (mimeType.startsWith("image/")) {
+      if (!cached) {
+        enqueuePreviewPath(filePath);
+        loadMissingImagePreviews();
+      }
+    }
+  }
+}
+
+function computeFilterCounts() {
+  const jobs = state.jobs || [];
+  let allCount = 0;
+  let imageCount = 0;
+  let videoCount = 0;
+
+  for (const job of jobs) {
+    const outputs = Array.isArray(job.outputs) ? job.outputs : [];
+    const isActive = job.status === "queued" || job.status === "running";
+    if (outputs.length > 0) {
+      for (const out of outputs) {
+        allCount += 1;
+        if (out?.mimeType?.startsWith("image/") || (!out?.mimeType && job.mode === "image")) {
+          imageCount += 1;
+        } else if (out?.mimeType?.startsWith("video/") || (!out?.mimeType && job.mode === "video")) {
+          videoCount += 1;
+        }
+      }
+    } else if (!isActive) {
+      // Completed with empty outputs, failed, or cancelled
+      allCount += 1;
+      if (job.mode === "video") {
+        videoCount += 1;
+      } else {
+        imageCount += 1;
+      }
+    }
+  }
+
+  return {
+    all: allCount,
+    image: imageCount,
+    video: videoCount,
+    queue: jobs.length,
+  };
+}
+
+function ensureAppShell() {
+  if (shellMounted) return;
+  shellMounted = true;
+  rootEl.innerHTML = `
+    <div class="studio-app">
+      <div id="topbar-slot"></div>
+      <div class="studio-body">
+        <div id="sidebar-slot"></div>
+        <div class="studio-main-col">
+          <div id="alert-slot"></div>
+          <main id="main-stage-slot"></main>
+          <div id="composer-slot"></div>
+        </div>
+      </div>
+      <div id="auth-drawer-slot"></div>
+      <div id="settings-drawer-slot"></div>
+      <div id="lightbox-slot"></div>
+    </div>
+  `;
+}
+
+function renderTopbar() {
+  const slot = document.getElementById("topbar-slot");
+  if (!slot) return;
+
+  const authInfo = authBadgeInfo(state.auth?.status);
+  const accountLabel = state.account?.email || state.auth?.accountHint || "未连接";
+  const creditsLabel = formatCredits(state.account?.credits);
+  const sidebarActive = isNarrowViewport() ? sidebarOpenNarrow : !sidebarCollapsedWide;
+
+  slot.innerHTML = `
+    <header class="studio-topbar">
+      <div class="topbar-left">
+        <button
+          class="icon-btn ${sidebarActive ? "active-toggle" : ""}"
+          id="btn-toggle-sidebar"
+          type="button"
+          title="展开或收起侧边栏"
+          aria-label="切换侧边栏"
+        >${ICON_SIDEBAR}</button>
+        <div class="brand">
+          <div class="brand-logo">${LOGO_SVG}</div>
+          <h1 class="brand-title">Google Flow Studio</h1>
+        </div>
+      </div>
+      <div class="topbar-right">
+        <div class="account-strip">
+          <span class="account-email" title="${escapeHtml(accountLabel)}">${escapeHtml(accountLabel)}</span>
+          <span class="badge ${authInfo.cls}">${authInfo.label}</span>
+        </div>
+        <div class="credits-pill" id="credits-pill">
+          <span>⚡ ${escapeHtml(creditsLabel)}</span>
+          <button
+            class="credits-refresh-btn"
+            id="btn-refresh-credits"
+            type="button"
+            title="刷新实时账号与积分"
+            ${busyCredits ? "disabled" : ""}
+          >${busyCredits ? "…" : "↻"}</button>
+        </div>
+        <div class="topbar-actions">
+          <button class="btn btn-xs ${showAuthDrawer ? "active-toggle" : ""}" id="btn-toggle-auth-drawer" type="button">账号/Cookie</button>
+          <button class="btn btn-xs ${showSettingsDrawer ? "active-toggle" : ""}" id="btn-toggle-settings-drawer" type="button">设置</button>
+          <button class="btn btn-xs" id="btn-refresh-state" type="button">刷新</button>
+        </div>
+      </div>
+    </header>
+  `;
+
+  document.getElementById("btn-toggle-sidebar")?.addEventListener("click", () => {
+    if (isNarrowViewport()) {
+      sidebarOpenNarrow = !sidebarOpenNarrow;
+    } else {
+      sidebarCollapsedWide = !sidebarCollapsedWide;
+    }
+    renderTopbar();
+    renderSidebar();
+  });
+
+  document.getElementById("btn-toggle-auth-drawer")?.addEventListener("click", () => {
+    authDrawerToggledByUser = true;
+    showAuthDrawer = !showAuthDrawer;
+    if (showAuthDrawer) showSettingsDrawer = false;
+    renderTopbar();
+    renderAuthDrawer();
+    renderSettingsDrawer();
+  });
+
+  document.getElementById("btn-toggle-settings-drawer")?.addEventListener("click", () => {
+    showSettingsDrawer = !showSettingsDrawer;
+    if (showSettingsDrawer) {
+      showAuthDrawer = false;
+      syncDraftSettingsFromState();
+    }
+    renderTopbar();
+    renderSettingsDrawer();
+    renderAuthDrawer();
+  });
+
+  document.getElementById("btn-refresh-state")?.addEventListener("click", () => {
+    refreshState({ silent: false });
+  });
+
+  document.getElementById("btn-refresh-credits")?.addEventListener("click", handleRefreshCredits);
+  if (activePopover) clampComposerPopoverHeight();
+}
+
+function renderSidebar() {
+  const slot = document.getElementById("sidebar-slot");
+  if (!slot) return;
+
+  const counts = computeFilterCounts();
+  const narrow = isNarrowViewport();
+  const sidebarClasses = ["studio-sidebar"];
+  if (!narrow && sidebarCollapsedWide) sidebarClasses.push("collapsed-wide");
+  if (narrow && sidebarOpenNarrow) sidebarClasses.push("open-narrow");
+
+  const outDirSummary = state.outputDir || state.settings?.outputDir || "默认目录";
+  const projectSummary = state.account?.activeProjectId || "";
+
+  slot.innerHTML = `
+    ${narrow && sidebarOpenNarrow ? `<div class="sidebar-backdrop" id="sidebar-backdrop"></div>` : ""}
+    <aside id="studio-sidebar" class="${sidebarClasses.join(" ")}" aria-label="视图筛选">
+      <div class="sidebar-section">
+        <div class="sidebar-section-header">
+          <span class="sidebar-label">工作区视图</span>
+          <button class="btn btn-xs sidebar-close-btn" id="btn-close-sidebar" type="button">关闭</button>
+        </div>
+        <nav class="sidebar-nav">
+          <button class="sidebar-nav-item ${activeFilter === "all" ? "active" : ""}" id="sidebar-filter-all" data-filter="all" type="button">
+            <span class="sidebar-nav-left">全部媒体</span>
+            <span class="sidebar-count">${counts.all}</span>
+          </button>
+          <button class="sidebar-nav-item ${activeFilter === "image" ? "active" : ""}" id="sidebar-filter-image" data-filter="image" type="button">
+            <span class="sidebar-nav-left">图片</span>
+            <span class="sidebar-count">${counts.image}</span>
+          </button>
+          <button class="sidebar-nav-item ${activeFilter === "video" ? "active" : ""}" id="sidebar-filter-video" data-filter="video" type="button">
+            <span class="sidebar-nav-left">Veo 视频</span>
+            <span class="sidebar-count">${counts.video}</span>
+          </button>
+          <button class="sidebar-nav-item ${activeFilter === "queue" ? "active" : ""}" id="sidebar-filter-queue" data-filter="queue" type="button">
+            <span class="sidebar-nav-left">队列与历史</span>
+            <span class="sidebar-count">${counts.queue}</span>
+          </button>
+        </nav>
+      </div>
+
+      <div class="sidebar-footer">
+        ${
+          projectSummary
+            ? `
+              <div class="sidebar-meta-box">
+                <span class="sidebar-meta-title">当前项目</span>
+                <span class="sidebar-meta-val" title="${escapeHtml(projectSummary)}">${escapeHtml(projectSummary)}</span>
+              </div>
+            `
+            : ""
+        }
+        <div class="sidebar-meta-box">
+          <span class="sidebar-meta-title">输出目录</span>
+          <span class="sidebar-meta-val" title="${escapeHtml(outDirSummary)}">${escapeHtml(outDirSummary)}</span>
+        </div>
+        <div class="sidebar-quick-actions">
+          <button class="btn btn-xs" id="btn-sidebar-auth" type="button">账号/Cookie</button>
+          <button class="btn btn-xs" id="btn-sidebar-settings" type="button">设置</button>
+        </div>
+      </div>
+    </aside>
+  `;
+
+  document.getElementById("sidebar-backdrop")?.addEventListener("click", () => {
+    sidebarOpenNarrow = false;
+    renderTopbar();
+    renderSidebar();
+  });
+
+  document.getElementById("btn-close-sidebar")?.addEventListener("click", () => {
+    sidebarOpenNarrow = false;
+    renderTopbar();
+    renderSidebar();
+  });
+
+  slot.querySelectorAll("[data-filter]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const next = el.getAttribute("data-filter") || "all";
+      setActiveFilter(next);
+    });
+  });
+
+  document.getElementById("btn-sidebar-auth")?.addEventListener("click", () => {
+    authDrawerToggledByUser = true;
+    showAuthDrawer = true;
+    showSettingsDrawer = false;
+    if (isNarrowViewport()) sidebarOpenNarrow = false;
+    renderTopbar();
+    renderSidebar();
+    renderAuthDrawer();
+    renderSettingsDrawer();
+  });
+
+  document.getElementById("btn-sidebar-settings")?.addEventListener("click", () => {
+    showSettingsDrawer = true;
+    showAuthDrawer = false;
+    syncDraftSettingsFromState();
+    if (isNarrowViewport()) sidebarOpenNarrow = false;
+    renderTopbar();
+    renderSidebar();
+    renderSettingsDrawer();
+    renderAuthDrawer();
+  });
+}
+
+function renderAlert() {
+  const slot = document.getElementById("alert-slot");
+  if (!slot) return;
+  const activeAlert = resolveActiveAlert();
+  if (!activeAlert) {
+    slot.innerHTML = "";
+    if (activePopover) clampComposerPopoverHeight();
+    return;
+  }
+  slot.innerHTML = `
+    <div class="alert-banner ${activeAlert.level}" role="status">
+      <div class="alert-banner-text">${escapeHtml(activeAlert.text)}</div>
+      <button class="alert-dismiss" id="btn-dismiss-alert" type="button" aria-label="关闭提示">×</button>
+    </div>
+  `;
+  document.getElementById("btn-dismiss-alert")?.addEventListener("click", () => {
+    if (activeAlert.kind === "notice") {
+      dismissedNoticeText = activeAlert.text;
+    } else if (activeAlert.kind === "state") {
+      dismissedStateSignature = activeAlert.sig || "";
+    }
+    bannerMessage = null;
+    renderAlert();
+  });
+  if (activePopover) clampComposerPopoverHeight();
+}
+
+function renderMediaThumbMarkup(out, job) {
+  const isImg = out.mimeType?.startsWith("image/");
+  const isVideo = out.mimeType?.startsWith("video/");
+  const cached = previewCache.get(out.path);
+
+  if (out.exists === false) {
+    return `
+      <div class="media-placeholder missing-file">
+        <span>文件不存在/已移除</span>
+        <span class="muted-text">${escapeHtml(out.filename || fileBaseName(out.path))}</span>
+      </div>
+    `;
+  }
+
+  if (isImg) {
+    if (cached?.previewable && isSafeDataUrl(cached.dataUrl)) {
+      return `
+        <button class="media-thumb-btn" data-lightbox-path="${escapeHtml(out.path)}" data-lightbox-job="${escapeHtml(job.id)}" type="button" title="点击查看详情">
+          <img src="${escapeHtml(cached.dataUrl)}" alt="${escapeHtml(out.filename || fileBaseName(out.path))}" />
+        </button>
+      `;
+    }
+    return `
+      <button class="media-thumb-btn" data-lightbox-path="${escapeHtml(out.path)}" data-lightbox-job="${escapeHtml(job.id)}" type="button">
+        <div class="media-placeholder">
+          <span>${cached?.loading ? "正在加载缩略图…" : "点击查看详情"}</span>
+        </div>
+      </button>
+    `;
+  }
+
+  if (isVideo) {
+    if (cached?.previewable && isSafeDataUrl(cached.dataUrl)) {
+      return `<video class="media-video-player" controls playsinline preload="metadata" src="${escapeHtml(cached.dataUrl)}"></video>`;
+    }
+    return `
+      <button class="media-thumb-btn" data-lightbox-path="${escapeHtml(out.path)}" data-lightbox-job="${escapeHtml(job.id)}" type="button" title="点击查看详情">
+        <div class="media-placeholder">
+          <span style="display:inline-flex;align-items:center;gap:5px;font-weight:600;">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="2" y="4" width="20" height="16" rx="2.5"></rect>
+              <polygon points="10 9 16 12 10 15 10 9" fill="currentColor" stroke="none"></polygon>
+            </svg>
+            <span>${escapeHtml(out.filename || "Veo 视频")}</span>
+          </span>
+          <span>${cached?.loading ? "正在读取视频…" : "支持内联或侧边栏播放"}</span>
+        </div>
+      </button>
+    `;
+  }
+
+  return `<div class="media-placeholder">文件已保存</div>`;
+}
+
+function renderGalleryMediaCard(out, job) {
+  const isVideo = out.mimeType?.startsWith("video/");
+  const cached = previewCache.get(out.path);
+  const isMissing = out.exists === false;
+  const isFocus = state.focusJobId && state.focusJobId === job.id;
+  const isSaveOpen = activeSaveCopyPath === out.path;
+  const modeLabel = isVideo || job.mode === "video" ? "Veo" : "图片";
+  const badgeRight = job.aspectRatio || "16:9";
+
+  return `
+    <article class="gallery-card ${isFocus ? "highlight" : ""}" data-media-path="${escapeHtml(out.path)}" data-job-id="${escapeHtml(job.id)}">
+      <div class="gallery-media-wrap">
+        ${renderMediaThumbMarkup(out, job)}
+        <div class="gallery-overlay-badges">
+          <span class="overlay-pill">${escapeHtml(modeLabel)}${job.model ? ` · ${escapeHtml(job.model)}` : ""}</span>
+          <span class="overlay-pill">${escapeHtml(badgeRight)}</span>
+        </div>
+      </div>
+      <div class="gallery-card-body">
+        <div class="gallery-prompt-excerpt" title="${escapeHtml(job.prompt || "")}">${escapeHtml(job.prompt || out.filename || fileBaseName(out.path))}</div>
+        <div class="gallery-meta-line">${escapeHtml(out.filename || fileBaseName(out.path))} · ${escapeHtml(formatTime(job.createdAt))}</div>
+        <div class="media-actions">
+          ${
+            !isMissing
+              ? `
+                <button class="btn btn-xs" data-lightbox-path="${escapeHtml(out.path)}" data-lightbox-job="${escapeHtml(job.id)}" type="button">详情</button>
+                ${
+                  isVideo && !(cached?.previewable && isSafeDataUrl(cached?.dataUrl))
+                    ? `<button class="btn btn-xs" data-preview-video="${escapeHtml(out.path)}" type="button" ${cached?.loading ? "disabled" : ""}>内联预览</button>`
+                    : ""
+                }
+                <button class="btn btn-xs" data-open-path="${escapeHtml(out.path)}" type="button">
+                  ${isVideo ? "在侧边栏播放" : "侧边栏打开"}
+                </button>
+                <button class="btn btn-xs" data-toggle-save-copy="${escapeHtml(out.path)}" type="button">另存副本</button>
+              `
+              : ""
+          }
+          <button class="btn btn-xs" data-reuse-job="${escapeHtml(job.id)}" type="button">复用参数</button>
+          <button class="btn btn-xs btn-danger" data-delete-media="${escapeHtml(out.path)}" data-media-job-id="${escapeHtml(job.id)}" type="button">删除</button>
+        </div>
+        ${
+          isSaveOpen && !isMissing
+            ? `
+              <div class="save-copy-box">
+                <input type="text" id="save-copy-input" placeholder="目标路径（留空存到下载目录）" value="${escapeHtml(saveCopyTargetDraft)}" />
+                <button class="btn btn-xs btn-primary" data-confirm-save-copy="${escapeHtml(out.path)}" type="button">保存</button>
+              </div>
+            `
+            : ""
+        }
+      </div>
+    </article>
+  `;
+}
+
+function renderGalleryStatusCard(job) {
+  const badge = jobBadgeInfo(job.status);
+  const isFocus = state.focusJobId && state.focusJobId === job.id;
+  const modeLabel = job.mode === "video" ? "Veo 视频" : "图片";
+  return `
+    <article class="gallery-card gallery-status-card ${isFocus ? "highlight" : ""}" data-job-card="${escapeHtml(job.id)}">
+      <div class="row-between">
+        <div class="row">
+          <span class="badge badge-muted">${modeLabel}</span>
+          <span class="badge ${badge.cls}">${badge.label}</span>
+        </div>
+        <span class="muted-text">${escapeHtml(formatTime(job.createdAt))}</span>
+      </div>
+      <div class="gallery-prompt-excerpt">${escapeHtml(job.prompt || "(无提示词)")}</div>
+      ${
+        job.error
+          ? `<div class="job-error">${escapeHtml(job.error)}</div>`
+          : `<div class="muted-text">${
+              job.status === "completed" ? "任务已完成（暂无本地输出文件）" : "任务未生成输出"
+            }</div>`
+      }
+      <div class="media-actions">
+        <button class="btn btn-xs" data-reuse-job="${escapeHtml(job.id)}" type="button">复用参数</button>
+        <button class="btn btn-xs btn-danger" data-delete-job="${escapeHtml(job.id)}" type="button">删除</button>
+      </div>
+    </article>
+  `;
+}
+
+function renderJobCard(job) {
+  const badge = jobBadgeInfo(job.status);
+  const isActive = job.status === "queued" || job.status === "running";
+  const isFocus = state.focusJobId && state.focusJobId === job.id;
+  const modeLabel = job.mode === "video" ? "Veo 视频" : "图片";
+  const modelText = job.model ? ` · ${job.model}` : "";
+  const extraVideo =
+    job.mode === "video" && (job.duration || job.resolution)
+      ? ` · ${escapeHtml(String(job.duration || 8))}s ${escapeHtml(job.resolution || "720p")}`
+      : "";
+  const creditsHtml =
+    typeof job.creditsCost === "number" && job.creditsCost > 0
+      ? `<span class="badge badge-muted">⚡ ${escapeHtml(String(job.creditsCost))} 积分</span>`
+      : "";
+
+  const progressPct = Math.max(0, Math.min(100, Number(job.progress?.percent ?? (job.status === "running" ? 25 : 0))));
+  const progressHtml = isActive
+    ? `
+      <div class="progress-wrap">
+        <div class="progress-meta">
+          <span>${escapeHtml(job.progress?.message || (job.status === "running" ? "正在执行生成…" : "排队等待执行…"))}</span>
+          <span>${progressPct}%</span>
+        </div>
+        <div class="progress-track">
+          <div class="progress-fill" style="width: ${progressPct}%"></div>
+        </div>
+      </div>
+    `
+    : "";
+
+  return `
+    <article class="job-card ${isFocus ? "highlight" : ""} ${isActive ? "active-job" : ""}" data-job-id="${escapeHtml(job.id)}">
+      <div class="row-between">
+        <div class="row">
+          <span class="badge badge-muted">${modeLabel}</span>
+          <span class="badge ${badge.cls}">${badge.label}</span>
+          ${creditsHtml}
+        </div>
+        <div class="row">
+          ${
+            isActive
+              ? `<button class="btn btn-xs btn-danger" data-cancel-job="${escapeHtml(job.id)}" type="button">取消</button>`
+              : `<button class="btn btn-xs" data-reuse-job="${escapeHtml(job.id)}" type="button">复用参数</button>`
+          }
+          <button class="btn btn-xs" data-delete-job="${escapeHtml(job.id)}" type="button">删除</button>
+        </div>
+      </div>
+      <div class="muted-text">
+        ${escapeHtml(job.aspectRatio || "16:9")} · x${escapeHtml(String(job.count || 1))}${escapeHtml(modelText)}${escapeHtml(extraVideo)} · ${escapeHtml(formatTime(job.createdAt))}
+      </div>
+      <div class="job-prompt">${escapeHtml(job.prompt)}</div>
+      ${
+        job.optimizedPrompt
+          ? `<div class="job-subprompt">执行提示词：${escapeHtml(job.optimizedPrompt)}</div>`
+          : ""
+      }
+      ${progressHtml}
+      ${job.error ? `<div class="job-error">${escapeHtml(job.error)}</div>` : ""}
+    </article>
+  `;
+}
+
+function renderMainStage({ force = false } = {}) {
+  const slot = document.getElementById("main-stage-slot");
+  if (!slot) return;
+
+  const jobs = state.jobs || [];
+  const allActiveJobs = jobs.filter((j) => j.status === "queued" || j.status === "running");
+  const visibleActiveJobs =
+    activeFilter === "image" || activeFilter === "video"
+      ? allActiveJobs.filter((j) => j.mode === activeFilter)
+      : allActiveJobs;
+
+  if (!force && document.activeElement?.id === "save-copy-input") {
+    pendingMainStageRender = true;
+    const queueSection = document.getElementById("active-queue-section");
+    if (queueSection) {
+      if (visibleActiveJobs.length > 0) {
+        const listEl = queueSection.querySelector(".jobs-list");
+        if (listEl) {
+          listEl.innerHTML = visibleActiveJobs.map(renderJobCard).join("");
+          queueSection.querySelectorAll("[data-cancel-job]").forEach((el) => {
+            el.addEventListener("click", () => handleCancelJob(el.getAttribute("data-cancel-job")));
+          });
+        }
+      } else {
+        queueSection.remove();
+      }
+    }
+    return;
+  }
+
+  pendingMainStageRender = false;
+  const prevScrollTop = slot.scrollTop;
+  const counts = computeFilterCounts();
+
+  const queueHtml =
+    visibleActiveJobs.length > 0
+      ? `
+        <section class="queue-section-card" id="active-queue-section">
+          <div class="stage-section-header">
+            <h2 class="stage-section-title">实时任务队列 (${visibleActiveJobs.length})</h2>
+            <span class="badge badge-accent">自动同步中</span>
+          </div>
+          <div class="jobs-list">
+            ${visibleActiveJobs.map(renderJobCard).join("")}
+          </div>
+        </section>
+      `
+      : "";
+
+  let galleryBodyHtml = "";
+  let galleryTitle = "生成画廊";
+  let galleryCount = 0;
+
+  if (activeFilter === "queue") {
+    const historyJobs = jobs.filter((j) => j.status !== "queued" && j.status !== "running");
+    galleryTitle = "任务队列与历史";
+    galleryCount = historyJobs.length;
+    galleryBodyHtml =
+      historyJobs.length === 0
+        ? `<div class="empty-state">${
+            visibleActiveJobs.length > 0
+              ? "当前任务正在队列中执行，完成后将记录在此处。"
+              : "暂无任务记录，在下方输入提示词即可开始创作。"
+          }</div>`
+        : `<div class="jobs-list">${historyJobs.map(renderJobCard).join("")}</div>`;
+  } else {
+    const cards = [];
+    for (const job of jobs) {
+      const isActive = job.status === "queued" || job.status === "running";
+      const outputs = Array.isArray(job.outputs) ? job.outputs : [];
+      if (outputs.length > 0) {
+        for (const out of outputs) {
+          const isImg = out?.mimeType?.startsWith("image/") || (!out?.mimeType && job.mode === "image");
+          const isVid = out?.mimeType?.startsWith("video/") || (!out?.mimeType && job.mode === "video");
+          if (
+            activeFilter === "all" ||
+            (activeFilter === "image" && isImg) ||
+            (activeFilter === "video" && isVid)
+          ) {
+            cards.push(renderGalleryMediaCard(out, job));
+          }
+        }
+      } else if (!isActive) {
+        if (activeFilter === "all" || job.mode === activeFilter) {
+          cards.push(renderGalleryStatusCard(job));
+        }
+      }
+    }
+
+    galleryCount = cards.length;
+    galleryTitle =
+      activeFilter === "image"
+        ? "图片画廊"
+        : activeFilter === "video"
+          ? "Veo 视频画廊"
+          : "媒体画廊";
+
+    galleryBodyHtml =
+      cards.length === 0
+        ? `<div class="empty-state">${
+            visibleActiveJobs.length > 0
+              ? "任务正在队列中执行，完成后结果将显示在此处。"
+              : "暂无媒体作品，在下方输入提示词开始创作。"
+          }</div>`
+        : `<div class="gallery-grid">${cards.join("")}</div>`;
+  }
+
+  slot.innerHTML = `
+    <div class="narrow-filter-bar" id="narrow-filter-bar" aria-label="快捷筛选">
+      <button class="narrow-filter-chip ${activeFilter === "all" ? "active" : ""}" id="chip-filter-all" data-narrow-filter="all" type="button">全部 ${counts.all}</button>
+      <button class="narrow-filter-chip ${activeFilter === "image" ? "active" : ""}" id="chip-filter-image" data-narrow-filter="image" type="button">图片 ${counts.image}</button>
+      <button class="narrow-filter-chip ${activeFilter === "video" ? "active" : ""}" id="chip-filter-video" data-narrow-filter="video" type="button">视频 ${counts.video}</button>
+      <button class="narrow-filter-chip ${activeFilter === "queue" ? "active" : ""}" id="chip-filter-queue" data-narrow-filter="queue" type="button">队列 ${counts.queue}</button>
+    </div>
+
+    ${queueHtml}
+
+    <section class="stage-section" id="gallery-section">
+      <div class="stage-section-header">
+        <h2 class="stage-section-title">${galleryTitle} (${galleryCount})</h2>
+      </div>
+      ${galleryBodyHtml}
+    </section>
+  `;
+
+  slot.scrollTop = prevScrollTop;
+
+  // Bind narrow filter chips
+  slot.querySelectorAll("[data-narrow-filter]").forEach((el) => {
+    el.addEventListener("click", () => {
+      setActiveFilter(el.getAttribute("data-narrow-filter") || "all");
+    });
+  });
+
+  // Bind queue & gallery actions
+  slot.querySelectorAll("[data-cancel-job]").forEach((el) => {
+    el.addEventListener("click", () => handleCancelJob(el.getAttribute("data-cancel-job")));
+  });
+  slot.querySelectorAll("[data-reuse-job]").forEach((el) => {
+    el.addEventListener("click", () => handleReuseJob(el.getAttribute("data-reuse-job")));
+  });
+  slot.querySelectorAll("[data-delete-job]").forEach((el) => {
+    el.addEventListener("click", () => handleDeleteJob(el.getAttribute("data-delete-job")));
+  });
+  slot.querySelectorAll("[data-delete-media]").forEach((el) => {
+    el.addEventListener("click", () =>
+      handleDeleteMedia(
+        el.getAttribute("data-delete-media"),
+        el.getAttribute("data-media-job-id")
+      )
+    );
+  });
+  slot.querySelectorAll("[data-open-path]").forEach((el) => {
+    el.addEventListener("click", () => openInSidePane(el.getAttribute("data-open-path")));
+  });
+  slot.querySelectorAll("[data-preview-video]").forEach((el) => {
+    el.addEventListener("click", () => handleLoadVideoPreview(el.getAttribute("data-preview-video")));
+  });
+  slot.querySelectorAll("[data-lightbox-path]").forEach((el) => {
+    el.addEventListener("click", () => {
+      openLightboxForMedia(
+        el.getAttribute("data-lightbox-path"),
+        el.getAttribute("data-lightbox-job")
+      );
+    });
+  });
+  slot.querySelectorAll("[data-toggle-save-copy]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const filePath = el.getAttribute("data-toggle-save-copy");
+      if (activeSaveCopyPath === filePath) {
+        activeSaveCopyPath = "";
+        saveCopyTargetDraft = "";
+      } else {
+        activeSaveCopyPath = filePath;
+        saveCopyTargetDraft = "";
+      }
+      renderMainStage();
+    });
+  });
+  document.getElementById("save-copy-input")?.addEventListener("input", (e) => {
+    saveCopyTargetDraft = e.target.value;
+  });
+  document.getElementById("save-copy-input")?.addEventListener("blur", () => {
+    if (!pendingMainStageRender) return;
+    setTimeout(() => {
+      if (pendingMainStageRender && document.activeElement?.id !== "save-copy-input") {
+        pendingMainStageRender = false;
+        renderMainStage();
+      }
+    }, 120);
+  });
+  slot.querySelectorAll("[data-confirm-save-copy]").forEach((el) => {
+    el.addEventListener("click", () => {
+      handleSaveMediaCopy(el.getAttribute("data-confirm-save-copy"), saveCopyTargetDraft);
+    });
+  });
+}
+
+function renderPopoverContent(models, ratios) {
+  if (!activePopover) return "";
+
+  if (activePopover === "model") {
+    return `
+      <div class="composer-popover" id="composer-popover" role="dialog" aria-label="选择生成模型">
+        <div class="popover-header">
+          <h3 class="popover-title">选择生成模型</h3>
+          <button class="btn btn-xs" id="btn-close-popover" type="button">完成</button>
+        </div>
+        <div class="field">
+          <label for="model-select">模型列表</label>
+          <select id="model-select">
+            ${models
+              .map(
+                (m) =>
+                  `<option value="${escapeHtml(m.id)}" ${draft.model === m.id ? "selected" : ""}>${escapeHtml(m.label)}</option>`
+              )
+              .join("")}
+          </select>
+        </div>
+        <div class="popover-option-grid">
+          ${models
+            .map(
+              (m) =>
+                `<button class="popover-option-btn ${draft.model === m.id ? "selected" : ""}" data-select-model="${escapeHtml(m.id)}" type="button">${escapeHtml(m.label)}</button>`
+            )
+            .join("")}
+        </div>
+      </div>
+    `;
+  }
+
+  if (activePopover === "ratio") {
+    return `
+      <div class="composer-popover" id="composer-popover" role="dialog" aria-label="选择画幅比例">
+        <div class="popover-header">
+          <h3 class="popover-title">画幅比例</h3>
+          <button class="btn btn-xs" id="btn-close-popover" type="button">完成</button>
+        </div>
+        <div class="field">
+          <label for="ratio-select">比例</label>
+          <select id="ratio-select">
+            ${ratios
+              .map(
+                (r) =>
+                  `<option value="${escapeHtml(r.value)}" ${draft.aspectRatio === r.value ? "selected" : ""}>${escapeHtml(r.label)}</option>`
+              )
+              .join("")}
+          </select>
+        </div>
+        <div class="popover-option-grid">
+          ${ratios
+            .map(
+              (r) =>
+                `<button class="popover-option-btn ${draft.aspectRatio === r.value ? "selected" : ""}" data-select-ratio="${escapeHtml(r.value)}" type="button">${escapeHtml(r.label)}</button>`
+            )
+            .join("")}
+        </div>
+      </div>
+    `;
+  }
+
+  if (activePopover === "count") {
+    return `
+      <div class="composer-popover" id="composer-popover" role="dialog" aria-label="选择生成数量">
+        <div class="popover-header">
+          <h3 class="popover-title">生成数量</h3>
+          <button class="btn btn-xs" id="btn-close-popover" type="button">完成</button>
+        </div>
+        <div class="field">
+          <label for="count-select">每次输出数量</label>
+          <select id="count-select">
+            <option value="1" ${draft.count === "1" ? "selected" : ""}>1</option>
+            <option value="2" ${draft.count === "2" ? "selected" : ""}>2</option>
+            <option value="3" ${draft.count === "3" ? "selected" : ""}>3</option>
+            <option value="4" ${draft.count === "4" ? "selected" : ""}>4</option>
+          </select>
+        </div>
+        <div class="popover-option-grid">
+          ${["1", "2", "3", "4"]
+            .map(
+              (n) =>
+                `<button class="popover-option-btn ${draft.count === n ? "selected" : ""}" data-select-count="${n}" type="button">x${n}</button>`
+            )
+            .join("")}
+        </div>
+      </div>
+    `;
+  }
+
+  if (activePopover === "resolution" && draft.mode === "video") {
+    return `
+      <div class="composer-popover" id="composer-popover" role="dialog" aria-label="选择输出分辨率">
+        <div class="popover-header">
+          <h3 class="popover-title">输出分辨率</h3>
+          <button class="btn btn-xs" id="btn-close-popover" type="button">完成</button>
+        </div>
+        <div class="field">
+          <label for="resolution-select">分辨率</label>
+          <select id="resolution-select">
+            <option value="720p" ${draft.resolution === "720p" ? "selected" : ""}>720p</option>
+            <option value="360p" ${draft.resolution === "360p" ? "selected" : ""}>360p</option>
+          </select>
+        </div>
+        <div class="popover-option-grid">
+          ${["720p", "360p"]
+            .map(
+              (res) =>
+                `<button class="popover-option-btn ${draft.resolution === res ? "selected" : ""}" data-select-resolution="${res}" type="button">${res}</button>`
+            )
+            .join("")}
+        </div>
+      </div>
+    `;
+  }
+
+  if (activePopover === "duration" && draft.mode === "video") {
+    return `
+      <div class="composer-popover" id="composer-popover" role="dialog" aria-label="选择视频时长">
+        <div class="popover-header">
+          <h3 class="popover-title">视频时长</h3>
+          <button class="btn btn-xs" id="btn-close-popover" type="button">完成</button>
+        </div>
+        <div class="field">
+          <label for="duration-select">时长</label>
+          <select id="duration-select">
+            <option value="8" ${draft.duration === "8" ? "selected" : ""}>8s</option>
+          </select>
+        </div>
+        <div class="popover-option-grid">
+          <button class="popover-option-btn ${draft.duration === "8" ? "selected" : ""}" data-select-duration="8" type="button">8s</button>
+        </div>
+      </div>
+    `;
+  }
+
+  if (activePopover === "refs") {
+    const hasEndFrame = draft.mode === "video" && Boolean(draft.endFramePath.trim());
+    const lockExtraRefs = hasEndFrame && draft.referenceImagePaths.length >= 1;
+    const refLabel =
+      draft.mode === "video"
+        ? hasEndFrame
+          ? "首帧 (Start)"
+          : "首帧 / 参考素材 (Frames / Ingredients)"
+        : "参考图（支持本地上传或路径）";
+
+    return `
+      <div class="composer-popover" id="composer-popover" role="dialog" aria-label="参考图与首尾帧">
+        <div class="popover-header">
+          <h3 class="popover-title">${draft.mode === "video" ? "首尾帧 / 参考素材" : "参考图管理"}</h3>
+          <button class="btn btn-xs" id="btn-close-popover" type="button">完成</button>
+        </div>
+        <div class="ref-manager">
+          ${
+            hasEndFrame
+              ? `<div class="frames-hint">已设置尾帧：当前处于首尾帧 (Frames) 模式，第 1 张参考图将作为「首帧 (Start)」，暂不支持额外叠加多张参考素材。</div>`
+              : ""
+          }
+          <div class="field">
+            <label for="ref-path-input">${refLabel}</label>
+            <div class="file-upload-row">
+              <label class="btn btn-xs ${lockExtraRefs || busyUpload ? "disabled" : ""}" for="ref-file-input" style="${lockExtraRefs || busyUpload ? "pointer-events:none;opacity:0.5;" : ""}">
+                ${busyUpload ? "上传中…" : "选择本地图片"}
+              </label>
+              <input
+                id="ref-file-input"
+                class="hidden-file-input"
+                type="file"
+                accept="image/*"
+                ${lockExtraRefs || busyUpload ? "disabled" : ""}
+              />
+              <span class="muted-text">支持 PNG / JPG / WEBP（<= 10 MiB）</span>
+            </div>
+            <div class="ref-input-row">
+              <input
+                id="ref-path-input"
+                type="text"
+                placeholder="/path/to/reference.png"
+                value="${escapeHtml(draft.refPathInput)}"
+                ${lockExtraRefs ? "disabled" : ""}
+              />
+              <button class="btn btn-sm" id="btn-add-ref" type="button" ${lockExtraRefs ? "disabled" : ""}>添加</button>
+            </div>
+          </div>
+
+          ${
+            draft.referenceImagePaths.length > 0
+              ? `
+                <div class="chip-list">
+                  ${draft.referenceImagePaths
+                    .map((p, idx) => {
+                      const cached = previewCache.get(p);
+                      const prefix = hasEndFrame && idx === 0 ? "首帧: " : "";
+                      return `
+                        <span class="chip" title="${escapeHtml(p)}">
+                          ${
+                            cached?.previewable && isSafeDataUrl(cached.dataUrl)
+                              ? `<img class="chip-thumb" src="${escapeHtml(cached.dataUrl)}" alt="${escapeHtml(fileBaseName(p))}" />`
+                              : ""
+                          }
+                          <span class="chip-text">${escapeHtml(prefix + fileBaseName(p))}</span>
+                          <button class="chip-remove" data-remove-ref="${idx}" type="button" aria-label="移除参考图">×</button>
+                        </span>
+                      `;
+                    })
+                    .join("")}
+                </div>
+              `
+              : ""
+          }
+
+          ${
+            draft.mode === "video"
+              ? `
+                <div class="field">
+                  <label for="end-frame-input">尾帧 (End Frame，可选)</label>
+                  <div class="file-upload-row">
+                    <label class="btn btn-xs ${busyUpload ? "disabled" : ""}" for="end-frame-file-input" style="${busyUpload ? "pointer-events:none;opacity:0.5;" : ""}">
+                      上传尾帧图片
+                    </label>
+                    <input
+                      id="end-frame-file-input"
+                      class="hidden-file-input"
+                      type="file"
+                      accept="image/*"
+                      ${busyUpload ? "disabled" : ""}
+                    />
+                  </div>
+                  <div class="ref-input-row">
+                    <input
+                      id="end-frame-input"
+                      type="text"
+                      placeholder="/path/to/end-frame.png"
+                      value="${escapeHtml(draft.endFramePath)}"
+                    />
+                    ${
+                      draft.endFramePath
+                        ? `<button class="btn btn-xs" id="btn-clear-end-frame" type="button">清除</button>`
+                        : ""
+                    }
+                  </div>
+                </div>
+              `
+              : ""
+          }
+        </div>
+      </div>
+    `;
+  }
+
+  return "";
+}
+
+function clampComposerPopoverHeight() {
+  const popoverEl = document.getElementById("composer-popover");
+  if (!popoverEl) return;
+  const dockEl = document.getElementById("creation-workbench");
+  const topbarEl = document.querySelector(".studio-topbar");
+  const dockTop = dockEl ? dockEl.getBoundingClientRect().top : window.innerHeight - 160;
+  const topbarBottom = topbarEl ? topbarEl.getBoundingClientRect().bottom : 0;
+  const available = Math.floor(dockTop - topbarBottom - 16);
+  const maxH = available >= 80
+    ? Math.min(available, Math.floor(window.innerHeight * 0.6))
+    : Math.max(48, available);
+  popoverEl.style.maxHeight = `${maxH}px`;
+}
+
+function renderComposer() {
+  const slot = document.getElementById("composer-slot");
+  if (!slot) return;
+  composerRenderSeq += 1;
+
+  const models = getModelsForMode(draft.mode);
+  if (!models.some((m) => m.id === draft.model) && models[0]) {
+    draft.model = models[0].id;
+  }
+  const ratios = draft.mode === "video" ? VIDEO_RATIOS : IMAGE_RATIOS;
+  if (!ratios.some((r) => r.value === draft.aspectRatio)) {
+    draft.aspectRatio = ratios[0].value;
+  }
+
+  const refCount =
+    draft.referenceImagePaths.length +
+    (draft.mode === "video" && draft.endFramePath.trim() ? 1 : 0);
+  const hasEndFrame = draft.mode === "video" && Boolean(draft.endFramePath.trim());
+
+  const attachmentChipsHtml =
+    refCount > 0
+      ? `
+        <div class="composer-attachments">
+          ${draft.referenceImagePaths
+            .map((p, idx) => {
+              const cached = previewCache.get(p);
+              const prefix = hasEndFrame && idx === 0 ? "首帧: " : "";
+              return `
+                <span class="chip" title="${escapeHtml(p)}">
+                  ${
+                    cached?.previewable && isSafeDataUrl(cached.dataUrl)
+                      ? `<img class="chip-thumb" src="${escapeHtml(cached.dataUrl)}" alt="${escapeHtml(fileBaseName(p))}" />`
+                      : ""
+                  }
+                  <span class="chip-text">${escapeHtml(prefix + fileBaseName(p))}</span>
+                  <button class="chip-remove" data-remove-ref="${idx}" type="button" aria-label="移除参考图">×</button>
+                </span>
+              `;
+            })
+            .join("")}
+          ${
+            hasEndFrame
+              ? `
+                <span class="chip" title="${escapeHtml(draft.endFramePath)}">
+                  <span class="chip-text">尾帧: ${escapeHtml(fileBaseName(draft.endFramePath))}</span>
+                  <button class="chip-remove" id="btn-chip-clear-end-frame" type="button" aria-label="清除尾帧">×</button>
+                </span>
+              `
+              : ""
+          }
+        </div>
+      `
+      : "";
+
+  slot.innerHTML = `
+    <section class="composer-dock" id="creation-workbench" aria-label="创作提示词区">
+      ${renderPopoverContent(models, ratios)}
+
+      <div class="composer-top-row">
+        <div class="segmented" role="tablist" aria-label="生成模式">
+          <button
+            class="segmented-btn ${draft.mode === "image" ? "active" : ""}"
+            id="mode-image"
+            role="tab"
+            type="button"
+            aria-selected="${draft.mode === "image"}"
+          >图片</button>
+          <button
+            class="segmented-btn ${draft.mode === "video" ? "active" : ""}"
+            id="mode-video"
+            role="tab"
+            type="button"
+            aria-selected="${draft.mode === "video"}"
+          >Veo 视频</button>
+        </div>
+
+        <div class="composer-pills">
+          <button class="param-pill-btn ${activePopover === "model" ? "active" : ""}" id="btn-popover-model" type="button" title="选择模型">
+            <span class="param-pill-text">${escapeHtml(draft.model)}</span>
+          </button>
+          <button class="param-pill-btn ${activePopover === "ratio" ? "active" : ""}" id="btn-popover-ratio" type="button" title="选择画幅比例">
+            <span>${escapeHtml(draft.aspectRatio)}</span>
+          </button>
+          <button class="param-pill-btn ${activePopover === "count" ? "active" : ""}" id="btn-popover-count" type="button" title="选择生成数量">
+            <span>x${escapeHtml(draft.count)}</span>
+          </button>
+          ${
+            draft.mode === "video"
+              ? `
+                <button class="param-pill-btn ${activePopover === "resolution" ? "active" : ""}" id="btn-popover-resolution" type="button" title="选择分辨率">
+                  <span>${escapeHtml(draft.resolution)}</span>
+                </button>
+                <button class="param-pill-btn ${activePopover === "duration" ? "active" : ""}" id="btn-popover-duration" type="button" title="选择时长">
+                  <span>${escapeHtml(draft.duration)}s</span>
+                </button>
+              `
+              : ""
+          }
+          <button class="param-pill-btn ${activePopover === "refs" ? "active" : ""}" id="btn-popover-refs" type="button" title="参考图与首尾帧">
+            <span>${draft.mode === "video" ? "首尾帧/参考" : "参考图"}${refCount > 0 ? ` (${refCount})` : ""}</span>
+          </button>
+        </div>
+      </div>
+
+      ${attachmentChipsHtml}
+
+      <div class="composer-input-row">
+        <textarea
+          id="prompt-input"
+          placeholder="${
+            draft.mode === "video"
+              ? "描述动态画面、运镜与光影（Ctrl/Cmd + Enter 提交）…"
+              : "描述画面主体、构图、材质与光线（Ctrl/Cmd + Enter 提交）…"
+          }"
+        >${escapeHtml(draft.prompt)}</textarea>
+      </div>
+
+      <div class="composer-footer">
+        <div class="row">
+          <label class="checkbox-row">
+            <input type="checkbox" id="translate-check" ${draft.autoTranslatePrompt ? "checked" : ""} />
+            自动中译英与润色
+          </label>
+          <button class="btn btn-xs" id="btn-clear-prompt" type="button">清空</button>
+        </div>
+        <div class="composer-footer-actions">
+          ${
+            canMessage
+              ? `<button class="btn btn-secondary btn-sm" id="btn-ai-generate" type="button" ${busyGenerate ? "disabled" : ""}>AI 润色并生成</button>`
+              : ""
+          }
+          <button class="btn btn-primary btn-sm" id="btn-generate" type="button" ${busyGenerate ? "disabled" : ""}>
+            ${busyGenerate ? "提交中…" : draft.mode === "video" ? "生成视频 (Veo)" : "生成图片"}
+          </button>
+        </div>
+      </div>
+    </section>
+  `;
+
+  // Mode buttons
+  document.getElementById("mode-image")?.addEventListener("click", () => switchMode("image"));
+  document.getElementById("mode-video")?.addEventListener("click", () => switchMode("video"));
+
+  // Popover toggles
+  const togglePopover = (name) => {
+    activePopover = activePopover === name ? null : name;
+    renderComposer();
+  };
+  document.getElementById("btn-popover-model")?.addEventListener("click", () => togglePopover("model"));
+  document.getElementById("btn-popover-ratio")?.addEventListener("click", () => togglePopover("ratio"));
+  document.getElementById("btn-popover-count")?.addEventListener("click", () => togglePopover("count"));
+  document.getElementById("btn-popover-resolution")?.addEventListener("click", () => togglePopover("resolution"));
+  document.getElementById("btn-popover-duration")?.addEventListener("click", () => togglePopover("duration"));
+  document.getElementById("btn-popover-refs")?.addEventListener("click", () => togglePopover("refs"));
+  document.getElementById("btn-close-popover")?.addEventListener("click", () => {
+    activePopover = null;
+    renderComposer();
+  });
+
+  // Popover inner controls
+  document.getElementById("model-select")?.addEventListener("change", (e) => {
+    draft.model = e.target.value;
+    renderComposer();
+  });
+  slot.querySelectorAll("[data-select-model]").forEach((el) => {
+    el.addEventListener("click", () => {
+      draft.model = el.getAttribute("data-select-model") || draft.model;
+      activePopover = null;
+      renderComposer();
+    });
+  });
+
+  document.getElementById("ratio-select")?.addEventListener("change", (e) => {
+    draft.aspectRatio = e.target.value;
+    renderComposer();
+  });
+  slot.querySelectorAll("[data-select-ratio]").forEach((el) => {
+    el.addEventListener("click", () => {
+      draft.aspectRatio = el.getAttribute("data-select-ratio") || draft.aspectRatio;
+      activePopover = null;
+      renderComposer();
+    });
+  });
+
+  document.getElementById("count-select")?.addEventListener("change", (e) => {
+    draft.count = e.target.value;
+    renderComposer();
+  });
+  slot.querySelectorAll("[data-select-count]").forEach((el) => {
+    el.addEventListener("click", () => {
+      draft.count = el.getAttribute("data-select-count") || draft.count;
+      activePopover = null;
+      renderComposer();
+    });
+  });
+
+  document.getElementById("resolution-select")?.addEventListener("change", (e) => {
+    draft.resolution = e.target.value;
+    renderComposer();
+  });
+  slot.querySelectorAll("[data-select-resolution]").forEach((el) => {
+    el.addEventListener("click", () => {
+      draft.resolution = el.getAttribute("data-select-resolution") || draft.resolution;
+      activePopover = null;
+      renderComposer();
+    });
+  });
+
+  document.getElementById("duration-select")?.addEventListener("change", (e) => {
+    draft.duration = e.target.value;
+    renderComposer();
+  });
+  slot.querySelectorAll("[data-select-duration]").forEach((el) => {
+    el.addEventListener("click", () => {
+      draft.duration = el.getAttribute("data-select-duration") || draft.duration;
+      activePopover = null;
+      renderComposer();
+    });
+  });
+
+  // Reference upload & path bindings
+  document.getElementById("ref-file-input")?.addEventListener("change", (e) => {
+    const file = e.target?.files?.[0];
+    if (file) handleReferenceFileUpload(file, "ref");
+    e.target.value = "";
+  });
+
+  document.getElementById("end-frame-file-input")?.addEventListener("change", (e) => {
+    const file = e.target?.files?.[0];
+    if (file) handleReferenceFileUpload(file, "endFrame");
+    e.target.value = "";
+  });
+
+  const refInputEl = document.getElementById("ref-path-input");
+  refInputEl?.addEventListener("input", (e) => {
+    draft.refPathInput = e.target.value;
+  });
+  refInputEl?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      addReferencePath();
+    }
+  });
+  document.getElementById("btn-add-ref")?.addEventListener("click", addReferencePath);
+
+  document.getElementById("end-frame-input")?.addEventListener("input", (e) => {
+    draft.endFramePath = e.target.value;
+  });
+  document.getElementById("end-frame-input")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      if (draft.mode === "video" && draft.endFramePath.trim() && draft.referenceImagePaths.length > 1) {
+        draft.referenceImagePaths = [draft.referenceImagePaths[0]];
+      }
+      renderComposer();
+    }
+  });
+  document.getElementById("end-frame-input")?.addEventListener("change", () => {
+    if (draft.mode === "video" && draft.endFramePath.trim() && draft.referenceImagePaths.length > 1) {
+      draft.referenceImagePaths = [draft.referenceImagePaths[0]];
+    }
+    const seqAtChange = composerRenderSeq;
+    setTimeout(() => {
+      if (composerRenderSeq === seqAtChange) {
+        renderComposer();
+      }
+    }, 120);
+  });
+
+  document.getElementById("btn-clear-end-frame")?.addEventListener("click", () => {
+    draft.endFramePath = "";
+    renderComposer();
+  });
+  document.getElementById("btn-chip-clear-end-frame")?.addEventListener("click", () => {
+    draft.endFramePath = "";
+    renderComposer();
+  });
+
+  slot.querySelectorAll("[data-remove-ref]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const idx = Number(el.getAttribute("data-remove-ref"));
+      if (Number.isInteger(idx)) removeReferencePath(idx);
+    });
+  });
+
+  // Prompt & submit bindings
+  const promptEl = document.getElementById("prompt-input");
+  promptEl?.addEventListener("compositionstart", () => {
+    isPromptComposing = true;
+  });
+  promptEl?.addEventListener("compositionend", (e) => {
+    isPromptComposing = false;
+    draft.prompt = e.target.value;
+  });
+  promptEl?.addEventListener("input", (e) => {
+    draft.prompt = e.target.value;
+  });
+  promptEl?.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+      e.preventDefault();
+      handleDirectGenerate();
+    }
+  });
+
+  document.getElementById("btn-clear-prompt")?.addEventListener("click", () => {
+    draft.prompt = "";
+    renderComposer();
+    document.getElementById("prompt-input")?.focus();
+  });
+
+  document.getElementById("translate-check")?.addEventListener("change", (e) => {
+    draft.autoTranslatePrompt = Boolean(e.target.checked);
+  });
+
+  document.getElementById("btn-generate")?.addEventListener("click", handleDirectGenerate);
+  document.getElementById("btn-ai-generate")?.addEventListener("click", handleAiPolishAndGenerate);
+
+  if (activePopover) {
+    clampComposerPopoverHeight();
+    requestAnimationFrame(() => {
+      if (activePopover) clampComposerPopoverHeight();
+    });
+  }
+}
+
+function renderAuthDrawer() {
+  const slot = document.getElementById("auth-drawer-slot");
+  if (!slot) return;
+  if (!showAuthDrawer) {
+    slot.innerHTML = "";
+    return;
+  }
+
+  const prevCookieText = document.getElementById("cookie-input")?.value ?? "";
+
+  slot.innerHTML = `
+    <div class="modal-backdrop" id="auth-modal-backdrop">
+      <section class="modal-dialog" id="auth-drawer" role="dialog" aria-modal="true" aria-label="账号与 Cookie 会话管理">
+        <div class="modal-header">
+          <h2 class="modal-title">账号与 Cookie 会话管理</h2>
+          <button class="btn btn-xs" id="btn-close-auth-drawer" type="button">关闭</button>
+        </div>
+        <div class="modal-body">
+          <div class="muted-text">${
+            state.auth?.lastVerifiedAt
+              ? `上次验证：${escapeHtml(formatTime(state.auth.lastVerifiedAt))}`
+              : "支持 Cookie-Editor JSON / Cookie 请求头 / cookies.txt"
+          }</div>
+          <div class="field">
+            <label for="cookie-input">粘贴本地浏览器 Cookie（仅直连本地 MCP 服务，提交后立即清空）</label>
+            <textarea
+              id="cookie-input"
+              class="mono-textarea"
+              placeholder='[{"name":"SID","value":"...","domain":".google.com"}] 或 Cookie: SID=...; HSID=...'
+            >${escapeHtml(prevCookieText)}</textarea>
+          </div>
+          <div class="row">
+            <button class="btn btn-primary btn-sm" id="btn-import-cookies" type="button" ${busyAuth ? "disabled" : ""}>
+              ${busyAuth ? "验证中…" : "导入并验证"}
+            </button>
+            <button class="btn btn-sm" id="btn-check-auth" type="button" ${busyAuth ? "disabled" : ""}>检测会话</button>
+            <button class="btn btn-sm" id="btn-open-flow" type="button" ${busyAuth ? "disabled" : ""}>在浏览器打开 Flow</button>
+            <button class="btn btn-sm btn-danger" id="btn-clear-auth" type="button" ${busyAuth ? "disabled" : ""}>清除会话</button>
+          </div>
+        </div>
+      </section>
+    </div>
+  `;
+
+  document.getElementById("auth-modal-backdrop")?.addEventListener("click", (e) => {
+    if (e.target?.id === "auth-modal-backdrop") {
+      authDrawerToggledByUser = true;
+      showAuthDrawer = false;
+      renderTopbar();
+      renderAuthDrawer();
+    }
+  });
+  document.getElementById("btn-close-auth-drawer")?.addEventListener("click", () => {
+    authDrawerToggledByUser = true;
+    showAuthDrawer = false;
+    renderTopbar();
+    renderAuthDrawer();
+  });
+  document.getElementById("btn-import-cookies")?.addEventListener("click", handleImportCookies);
+  document.getElementById("btn-check-auth")?.addEventListener("click", handleCheckAuth);
+  document.getElementById("btn-open-flow")?.addEventListener("click", handleOpenExternalFlow);
+  document.getElementById("btn-clear-auth")?.addEventListener("click", handleClearAuth);
+}
+
+function renderSettingsDrawer() {
+  const slot = document.getElementById("settings-drawer-slot");
+  if (!slot) return;
+  if (!showSettingsDrawer) {
+    slot.innerHTML = "";
+    return;
+  }
+
+  const allImageModels = getModelsForMode("image");
+  const allVideoModels = getModelsForMode("video");
+
+  slot.innerHTML = `
+    <div class="modal-backdrop" id="settings-modal-backdrop">
+      <section class="modal-dialog" id="settings-drawer" role="dialog" aria-modal="true" aria-label="工作台与运行设置">
+        <div class="modal-header">
+          <h2 class="modal-title">工作台与运行设置</h2>
+          <button class="btn btn-xs" id="btn-close-settings-drawer" type="button">关闭</button>
+        </div>
+        <div class="modal-body">
+          <div class="param-grid">
+            <div class="field param-span-2">
+              <label for="cfg-proxy">Proxy Server（可选，用于访问 Flow 与 reCAPTCHA）</label>
+              <input id="cfg-proxy" type="text" placeholder="http://127.0.0.1:7890" value="${escapeHtml(draftSettings.proxyServer)}" />
+            </div>
+            <div class="field param-span-2">
+              <label for="cfg-url">Flow URL</label>
+              <input id="cfg-url" type="text" placeholder="https://flow.google.com" value="${escapeHtml(draftSettings.flowUrl)}" />
+            </div>
+            <div class="field param-span-2">
+              <label for="cfg-outdir">输出目录</label>
+              <input id="cfg-outdir" type="text" value="${escapeHtml(draftSettings.outputDir)}" />
+            </div>
+            <div class="field">
+              <label for="cfg-max-credits">单次积分上限 (Max Credits)</label>
+              <input id="cfg-max-credits" type="number" min="0" value="${escapeHtml(draftSettings.maxCreditsPerJob)}" />
+            </div>
+            <div class="field">
+              <label for="cfg-default-image-model">默认图片模型</label>
+              <select id="cfg-default-image-model">
+                ${allImageModels
+                  .map(
+                    (m) =>
+                      `<option value="${escapeHtml(m.id)}" ${draftSettings.defaultImageModel === m.id ? "selected" : ""}>${escapeHtml(m.label)}</option>`
+                  )
+                  .join("")}
+              </select>
+            </div>
+            <div class="field param-span-2">
+              <label for="cfg-default-video-model">默认视频模型</label>
+              <select id="cfg-default-video-model">
+                ${allVideoModels
+                  .map(
+                    (m) =>
+                      `<option value="${escapeHtml(m.id)}" ${draftSettings.defaultVideoModel === m.id ? "selected" : ""}>${escapeHtml(m.label)}</option>`
+                  )
+                  .join("")}
+              </select>
+            </div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <span class="muted-text">更改代理后将在下次任务自动重启浏览器实例</span>
+          <button class="btn btn-primary btn-sm" id="btn-save-settings" type="button" ${busySettings ? "disabled" : ""}>
+            ${busySettings ? "保存中…" : "保存设置"}
+          </button>
+        </div>
+      </section>
+    </div>
+  `;
+
+  document.getElementById("settings-modal-backdrop")?.addEventListener("click", (e) => {
+    if (e.target?.id === "settings-modal-backdrop") {
+      showSettingsDrawer = false;
+      renderTopbar();
+      renderSettingsDrawer();
+    }
+  });
+  document.getElementById("btn-close-settings-drawer")?.addEventListener("click", () => {
+    showSettingsDrawer = false;
+    renderTopbar();
+    renderSettingsDrawer();
+  });
+  document.getElementById("cfg-proxy")?.addEventListener("input", (e) => {
+    draftSettings.proxyServer = e.target.value;
+  });
+  document.getElementById("cfg-url")?.addEventListener("input", (e) => {
+    draftSettings.flowUrl = e.target.value;
+  });
+  document.getElementById("cfg-outdir")?.addEventListener("input", (e) => {
+    draftSettings.outputDir = e.target.value;
+  });
+  document.getElementById("cfg-max-credits")?.addEventListener("input", (e) => {
+    draftSettings.maxCreditsPerJob = e.target.value;
+  });
+  document.getElementById("cfg-default-image-model")?.addEventListener("change", (e) => {
+    draftSettings.defaultImageModel = e.target.value;
+  });
+  document.getElementById("cfg-default-video-model")?.addEventListener("change", (e) => {
+    draftSettings.defaultVideoModel = e.target.value;
+  });
+  document.getElementById("btn-save-settings")?.addEventListener("click", handleSaveSettings);
+}
+
+function getLightboxStageHtml() {
+  if (!lightboxMedia) return "";
+  const cached = previewCache.get(lightboxMedia.path);
+  const isImage = Boolean(lightboxMedia.mimeType?.startsWith("image/"));
+  const isVideo = Boolean(lightboxMedia.mimeType?.startsWith("video/"));
+
+  if (lightboxMedia.exists === false) {
+    return `<div class="muted-text">文件不存在/已移除</div>`;
+  }
+  if (isImage) {
+    if (cached?.previewable && isSafeDataUrl(cached.dataUrl)) {
+      return `<img src="${escapeHtml(cached.dataUrl)}" alt="${escapeHtml(lightboxMedia.filename)}" />`;
+    }
+    return `<div class="muted-text">${cached?.loading ? "正在加载高清预览…" : "正在准备图片预览…"}</div>`;
+  }
+  if (isVideo) {
+    if (cached?.previewable && isSafeDataUrl(cached.dataUrl)) {
+      return `<video controls playsinline src="${escapeHtml(cached.dataUrl)}"></video>`;
+    }
+    return `<div class="muted-text">${cached?.loading ? "正在加载视频预览…" : escapeHtml(cached?.reason || cached?.error || "视频体积过大或暂无法内联播放，请点击「侧边栏打开」")}</div>`;
+  }
+  return `<div class="muted-text">无法加载预览</div>`;
+}
+
+function updateLightboxStage() {
+  const stageEl = document.getElementById("lightbox-stage");
+  const modalEl = document.getElementById("lightbox-modal");
+  if (!stageEl || !modalEl || !lightboxMedia) {
+    renderLightbox();
+    return;
+  }
+  if (modalEl.getAttribute("data-lightbox-modal-path") !== lightboxMedia.path) {
+    renderLightbox();
+    return;
+  }
+  stageEl.innerHTML = getLightboxStageHtml();
+}
+
+function renderLightbox({ force = false } = {}) {
+  const slot = document.getElementById("lightbox-slot");
+  if (!slot) return;
+  if (!lightboxMedia) {
+    slot.innerHTML = "";
+    return;
+  }
+
+  const existingModal = document.getElementById("lightbox-modal");
+  if (
+    !force &&
+    document.activeElement?.id === "lightbox-save-copy-input" &&
+    existingModal?.getAttribute("data-lightbox-modal-path") === lightboxMedia.path
+  ) {
+    updateLightboxStage();
+    return;
+  }
+
+  const job = (state.jobs || []).find((j) => j.id === lightboxMedia.jobId) ||
+    (state.jobs || []).find((j) => (j.outputs || []).some((o) => o.path === lightboxMedia.path));
+  const isImage = Boolean(lightboxMedia.mimeType?.startsWith("image/"));
+  const stageHtml = getLightboxStageHtml();
+
+  const paramTags = [];
+  if (job?.mode) paramTags.push(job.mode === "video" ? "Veo 视频" : "图片");
+  if (job?.model) paramTags.push(job.model);
+  if (job?.aspectRatio) paramTags.push(job.aspectRatio);
+  if (job?.mode === "video" && job?.resolution) paramTags.push(job.resolution);
+  if (job?.mode === "video" && job?.duration) paramTags.push(`${job.duration}s`);
+  if (typeof job?.creditsCost === "number" && job.creditsCost > 0) {
+    paramTags.push(`⚡ ${job.creditsCost} 积分`);
+  }
+  if (job?.createdAt) paramTags.push(formatTime(job.createdAt));
+
+  slot.innerHTML = `
+    <div class="lightbox-backdrop" id="lightbox-modal" data-lightbox-modal-path="${escapeHtml(lightboxMedia.path)}" role="dialog" aria-modal="true" aria-label="作品详情预览">
+      <div class="lightbox-dialog">
+        <div class="lightbox-header">
+          <span class="lightbox-title">${escapeHtml(lightboxMedia.filename)}</span>
+          <button class="btn btn-xs" id="btn-close-lightbox" type="button">关闭</button>
+        </div>
+        <div class="lightbox-body">
+          <div class="lightbox-stage" id="lightbox-stage">
+            ${stageHtml}
+          </div>
+          <div class="lightbox-meta-card">
+            ${job?.prompt ? `<div class="lightbox-prompt-text">${escapeHtml(job.prompt)}</div>` : ""}
+            ${job?.optimizedPrompt ? `<div class="job-subprompt">执行提示词：${escapeHtml(job.optimizedPrompt)}</div>` : ""}
+            ${
+              paramTags.length > 0
+                ? `<div class="lightbox-param-tags">${paramTags.map((t) => `<span class="badge badge-muted">${escapeHtml(t)}</span>`).join("")}</div>`
+                : ""
+            }
+            <div class="muted-text" style="font-family:var(--mono);">${escapeHtml(lightboxMedia.path)}</div>
+            <div class="save-copy-box">
+              <input type="text" id="lightbox-save-copy-input" placeholder="另存副本路径（留空存到 ~/Downloads）" value="${escapeHtml(lightboxSaveCopyDraft)}" />
+            </div>
+          </div>
+        </div>
+        <div class="lightbox-footer">
+          ${
+            job
+              ? `<button class="btn btn-sm" id="btn-lightbox-reuse" type="button">复用参数</button>`
+              : ""
+          }
+          ${
+            isImage && lightboxMedia.exists !== false
+              ? `
+                <button class="btn btn-sm" id="btn-lightbox-set-ref" type="button">设为参考图</button>
+                <button class="btn btn-sm" id="btn-lightbox-set-end-frame" type="button">设为尾帧</button>
+              `
+              : ""
+          }
+          <button class="btn btn-sm" data-open-path="${escapeHtml(lightboxMedia.path)}" type="button">侧边栏打开</button>
+          <button class="btn btn-sm btn-primary" id="btn-lightbox-save-copy" type="button">另存副本</button>
+          <button class="btn btn-sm btn-danger" id="btn-lightbox-delete" type="button">删除</button>
+        </div>
+      </div>
+    </div>
+  `;
+
+  document.getElementById("btn-close-lightbox")?.addEventListener("click", () => {
+    lightboxMedia = null;
+    renderLightbox();
+  });
+
+  document.getElementById("lightbox-modal")?.addEventListener("click", (e) => {
+    if (e.target?.id === "lightbox-modal") {
+      lightboxMedia = null;
+      renderLightbox();
+    }
+  });
+
+  document.getElementById("lightbox-save-copy-input")?.addEventListener("input", (e) => {
+    lightboxSaveCopyDraft = e.target.value;
+  });
+
+  document.getElementById("btn-lightbox-reuse")?.addEventListener("click", () => {
+    if (lightboxMedia?.jobId) {
+      const targetJobId = lightboxMedia.jobId;
+      lightboxMedia = null;
+      renderLightbox();
+      handleReuseJob(targetJobId);
+    }
+  });
+
+  document.getElementById("btn-lightbox-set-ref")?.addEventListener("click", () => {
+    if (!lightboxMedia?.path || !lightboxMedia.mimeType?.startsWith("image/")) return;
+    const p = lightboxMedia.path;
+    if (draft.mode === "video" && draft.endFramePath.trim()) {
+      draft.referenceImagePaths = [p];
+    } else if (!draft.referenceImagePaths.includes(p)) {
+      draft.referenceImagePaths = [...draft.referenceImagePaths, p];
+    }
+    lightboxMedia = null;
+    renderLightbox();
+    renderComposer();
+    setBanner("已设为创作参考图。", "info");
+  });
+
+  document.getElementById("btn-lightbox-set-end-frame")?.addEventListener("click", () => {
+    if (!lightboxMedia?.path || !lightboxMedia.mimeType?.startsWith("image/")) return;
+    const p = lightboxMedia.path;
+    if (draft.mode !== "video") {
+      switchMode("video");
+    }
+    draft.endFramePath = p;
+    if (draft.referenceImagePaths.length > 1) {
+      draft.referenceImagePaths = [draft.referenceImagePaths[0]];
+    }
+    lightboxMedia = null;
+    renderLightbox();
+    renderComposer();
+    setBanner("已切换为 Veo 视频并将该图设为尾帧。", "info");
+  });
+
+  slot.querySelector("[data-open-path]")?.addEventListener("click", () => {
+    if (lightboxMedia?.path) openInSidePane(lightboxMedia.path);
+  });
+
+  document.getElementById("btn-lightbox-save-copy")?.addEventListener("click", () => {
+    if (lightboxMedia?.path) {
+      handleSaveMediaCopy(lightboxMedia.path, lightboxSaveCopyDraft);
+    }
+  });
+
+  document.getElementById("btn-lightbox-delete")?.addEventListener("click", () => {
+    if (lightboxMedia?.path) {
+      handleDeleteMedia(lightboxMedia.path, lightboxMedia.jobId);
+    }
+  });
+}
+
+function applyHostContext(ctx) {
+  if (!ctx || typeof ctx !== "object") return;
+  if (ctx.theme) applyDocumentTheme(ctx.theme);
+  if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+  if (ctx.styles?.css?.fonts) applyHostFonts(ctx.styles.css.fonts);
+  if (ctx.safeAreaInsets) {
+    const s = document.documentElement.style;
+    if (Number.isFinite(ctx.safeAreaInsets.top)) s.setProperty("--safe-top", `${ctx.safeAreaInsets.top}px`);
+    if (Number.isFinite(ctx.safeAreaInsets.right)) s.setProperty("--safe-right", `${ctx.safeAreaInsets.right}px`);
+    if (Number.isFinite(ctx.safeAreaInsets.bottom)) s.setProperty("--safe-bottom", `${ctx.safeAreaInsets.bottom}px`);
+    if (Number.isFinite(ctx.safeAreaInsets.left)) s.setProperty("--safe-left", `${ctx.safeAreaInsets.left}px`);
+  }
+}
+
+// Global Escape & click-outside handlers for popovers / drawers / modals
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape") return;
+  if (lightboxMedia) {
+    lightboxMedia = null;
+    renderLightbox();
+    return;
+  }
+  if (activePopover) {
+    activePopover = null;
+    renderComposer();
+    return;
+  }
+  if (showSettingsDrawer) {
+    showSettingsDrawer = false;
+    renderTopbar();
+    renderSettingsDrawer();
+    return;
+  }
+  if (showAuthDrawer) {
+    authDrawerToggledByUser = true;
+    showAuthDrawer = false;
+    renderTopbar();
+    renderAuthDrawer();
+    return;
+  }
+  if (sidebarOpenNarrow) {
+    sidebarOpenNarrow = false;
+    renderTopbar();
+    renderSidebar();
+  }
+});
+
+document.addEventListener("click", (e) => {
+  if (!activePopover) return;
+  if (!document.contains(e.target)) return;
+  const popoverEl = document.getElementById("composer-popover");
+  const pillsEl = document.querySelector(".composer-pills");
+  if (popoverEl && popoverEl.contains(e.target)) return;
+  if (pillsEl && pillsEl.contains(e.target)) return;
+  activePopover = null;
+  renderComposer();
+});
+
+window.addEventListener("resize", () => {
+  const nowNarrow = isNarrowViewport();
+  if (nowNarrow !== lastNarrowViewport) {
+    lastNarrowViewport = nowNarrow;
+    renderTopbar();
+    renderSidebar();
+  }
+  if (activePopover) {
+    clampComposerPopoverHeight();
+  }
+});
+
+// Register MCP App lifecycle handlers BEFORE connect()
+app.ontoolinput = () => {};
+app.ontoolresult = (result) => {
+  if (result?.structuredContent) {
+    applyIncomingState(result.structuredContent);
+  }
+};
+app.onhostcontextchanged = (ctx) => {
+  applyHostContext(ctx);
+};
+app.onteardown = async () => {
+  stopPolling();
+  return {};
+};
+
+window.addEventListener("beforeunload", stopPolling);
+
+async function init() {
+  ensureAppShell();
+  renderTopbar();
+  renderSidebar();
+  renderAlert();
+  renderMainStage();
+  renderComposer();
+  renderAuthDrawer();
+  renderSettingsDrawer();
+  renderLightbox();
+
+  try {
+    await app.connect();
+    const caps = app.getHostCapabilities();
+    canMessage = Boolean(caps?.message);
+    canOpenLink = Boolean(caps?.openLinks);
+    const ctx = app.getHostContext();
+    applyHostContext(ctx);
+    renderComposer();
+    await refreshState({ silent: true });
+    await loadModelsList();
+  } catch (err) {
+    setBanner(`连接宿主失败：${err?.message || err}`, "err");
+  }
+}
+
+init();

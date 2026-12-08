@@ -1,0 +1,1698 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import os from "node:os";
+import http from "node:http";
+import { fileURLToPath } from "node:url";
+import { chromium } from "playwright-core";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PLUGIN_ROOT = path.resolve(__dirname, "..");
+const STUDIO_HTML_PATH = path.join(PLUGIN_ROOT, "ui", "dist", "studio.html");
+
+// Tiny valid 1x1 PNG & minimal dummy MP4 base64 for CSP-safe preview testing
+const TINY_PNG_BASE64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+const TINY_PNG_DATA_URL = `data:image/png;base64,${TINY_PNG_BASE64}`;
+const TINY_VIDEO_DATA_URL =
+  "data:video/mp4;base64,AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjMW1wNDE=";
+
+function findChromiumExecutable() {
+  const envPath =
+    process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH ||
+    process.env.CHROMIUM_EXECUTABLE_PATH ||
+    process.env.CHROME_PATH;
+  if (envPath && fs.existsSync(envPath)) return envPath;
+
+  const cacheRoot = path.join(os.homedir(), ".cache", "ms-playwright");
+  if (fs.existsSync(cacheRoot)) {
+    const dirs = fs
+      .readdirSync(cacheRoot)
+      .filter((d) => d.startsWith("chromium-"))
+      .sort()
+      .reverse();
+    for (const dir of dirs) {
+      const candidate = path.join(cacheRoot, dir, "chrome-linux64", "chrome");
+      if (fs.existsSync(candidate)) return candidate;
+      const alt = path.join(cacheRoot, dir, "chrome-linux", "chrome");
+      if (fs.existsSync(alt)) return alt;
+    }
+  }
+  throw new Error("Chromium executable not found in ~/.cache/ms-playwright or env");
+}
+
+function buildHostHarnessHtml(studioHtml) {
+  const encodedHtml = JSON.stringify(studioHtml).replaceAll("<", "\\u003c");
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Mock MCP Host</title>
+  <style>
+    html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; }
+    iframe { border: 0; width: 100%; height: 100%; display: block; }
+  </style>
+</head>
+<body>
+  <iframe id="studio-frame" sandbox="allow-scripts allow-same-origin"></iframe>
+  <script>
+    window.__mcpCalls = [];
+    window.__hostConfig = {
+      capabilities: {
+        message: {},
+        openLinks: {},
+        serverTools: {},
+      },
+      context: {
+        theme: "light",
+        styles: { variables: {} },
+      },
+    };
+
+    window.__setMockConfig = function(cfg) {
+      if (cfg.capabilities !== undefined) window.__hostConfig.capabilities = cfg.capabilities;
+      if (cfg.context !== undefined) window.__hostConfig.context = cfg.context;
+    };
+
+    window.__pushToolResult = function(structuredContent) {
+      const frame = document.getElementById("studio-frame");
+      frame.contentWindow.postMessage({
+        jsonrpc: "2.0",
+        method: "ui/notifications/tool-result",
+        params: {
+          content: [{ type: "text", text: "ok" }],
+          structuredContent,
+        },
+      }, "*");
+    };
+
+    window.__pushHostContext = function(ctx) {
+      const frame = document.getElementById("studio-frame");
+      frame.contentWindow.postMessage({
+        jsonrpc: "2.0",
+        method: "ui/notifications/host-context-changed",
+        params: ctx,
+      }, "*");
+    };
+
+    window.__mountStudio = function() {
+      const frame = document.getElementById("studio-frame");
+      frame.srcdoc = ${encodedHtml};
+    };
+
+    window.addEventListener("message", async (event) => {
+      const msg = event.data;
+      if (!msg || msg.jsonrpc !== "2.0") return;
+      const frame = document.getElementById("studio-frame");
+      if (!frame || event.source !== frame.contentWindow) return;
+
+      if (msg.id === undefined) {
+        window.__mcpCalls.push({ method: msg.method, params: msg.params });
+        return;
+      }
+
+      if (msg.method === "ui/initialize") {
+        frame.contentWindow.postMessage({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            protocolVersion: "2026-01-26",
+            hostInfo: { name: "mock-antigravity-host", version: "1.0.0" },
+            hostCapabilities: window.__hostConfig.capabilities,
+            hostContext: window.__hostConfig.context,
+          },
+        }, "*");
+        return;
+      }
+
+      window.__mcpCalls.push({ method: msg.method, params: msg.params });
+
+      try {
+        let result = {};
+        if (msg.method === "tools/call") {
+          const toolName = msg.params?.name;
+          const args = msg.params?.arguments || {};
+          if (typeof window.__handleToolCall === "function") {
+            result = await window.__handleToolCall(toolName, args);
+          } else {
+            result = { content: [{ type: "text", text: "ok" }], structuredContent: {} };
+          }
+        } else if (msg.method === "ui/message") {
+          result = { isError: false };
+        } else if (msg.method === "ui/open-link") {
+          result = { isError: false };
+        } else if (msg.method === "com.google.antigravity/toggle-aux-pane") {
+          result = { isError: false };
+        }
+        frame.contentWindow.postMessage({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result,
+        }, "*");
+      } catch (err) {
+        frame.contentWindow.postMessage({
+          jsonrpc: "2.0",
+          id: msg.id,
+          error: { code: -32000, message: String(err?.message || err) },
+        }, "*");
+      }
+    });
+  </script>
+</body>
+</html>`;
+}
+
+async function startHarnessServer(studioHtml) {
+  const harnessHtml = buildHostHarnessHtml(studioHtml);
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    res.end(harnessHtml);
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address();
+  return {
+    url: `http://127.0.0.1:${addr.port}/`,
+    close: () => new Promise((resolve) => server.close(resolve)),
+  };
+}
+
+async function inspectFrameInvariants(frame) {
+  return frame.evaluate(() => {
+    const docEl = document.documentElement;
+    const overflowX = docEl.scrollWidth > docEl.clientWidth;
+    const bodyText = document.body?.innerText || "";
+    const fullHtml = document.documentElement?.outerHTML || "";
+
+    const badStepMatches = [
+      "第一步",
+      "第二步",
+      "第三步",
+      "Step 1",
+      "Step 2",
+      "Step 3",
+    ].filter((needle) => bodyText.includes(needle) || fullHtml.includes(needle));
+
+    const fileBindings = [];
+    document.querySelectorAll("[src], [href]").forEach((el) => {
+      const src = el.getAttribute("src");
+      const href = el.getAttribute("href");
+      if (src && src.startsWith("file://")) fileBindings.push(`src=${src}`);
+      if (href && href.startsWith("file://")) fileBindings.push(`href=${href}`);
+    });
+
+    const isVisible = (el) => {
+      if (!el) return false;
+      const st = getComputedStyle(el);
+      if (st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    };
+
+    const rectsOverlap = (a, b) => {
+      const eps = 1.5;
+      return !(
+        a.right <= b.left + eps ||
+        b.right <= a.left + eps ||
+        a.bottom <= b.top + eps ||
+        b.bottom <= a.top + eps
+      );
+    };
+
+    // Check interactive button groups for unintended overlaps
+    const overlapGroups = [
+      ".studio-topbar button",
+      ".narrow-filter-bar button",
+      ".composer-top-row button",
+      ".composer-footer button",
+      ".lightbox-footer button",
+    ];
+    const overlaps = [];
+    for (const selector of overlapGroups) {
+      const els = [...document.querySelectorAll(selector)].filter(isVisible);
+      for (let i = 0; i < els.length; i++) {
+        const ra = els[i].getBoundingClientRect();
+        for (let j = i + 1; j < els.length; j++) {
+          const rb = els[j].getBoundingClientRect();
+          if (rectsOverlap(ra, rb)) {
+            overlaps.push(`${selector}: "${els[i].innerText.trim()}" overlaps "${els[j].innerText.trim()}"`);
+          }
+        }
+      }
+    }
+
+    // Check open popover bounds (no horizontal/vertical clipping outside viewport)
+    let popoverOutOfBounds = null;
+    const popoverEl = document.getElementById("composer-popover");
+    if (popoverEl && isVisible(popoverEl)) {
+      const r = popoverEl.getBoundingClientRect();
+      if (r.left < -1 || r.right > window.innerWidth + 1 || r.top < -1 || r.bottom > window.innerHeight + 1) {
+        popoverOutOfBounds = {
+          left: r.left,
+          right: r.right,
+          top: r.top,
+          bottom: r.bottom,
+          vw: window.innerWidth,
+          vh: window.innerHeight,
+        };
+      }
+    }
+
+    return {
+      overflowX,
+      scrollWidth: docEl.scrollWidth,
+      clientWidth: docEl.clientWidth,
+      badStepMatches,
+      fileBindings,
+      overlaps,
+      popoverOutOfBounds,
+      bodyText,
+    };
+  });
+}
+
+function defaultModelsResponse() {
+  return {
+    content: [{ type: "text", text: "ok" }],
+    structuredContent: {
+      image: ["Nano Banana 2.1", "Nano Banana 2 Lite", "Nano Banana Pro"],
+      video: ["Veo 3.1 - Lite", "Veo 3.1 - Fast", "Veo 3.1 - Quality", "Omni 1.2 Flash"],
+    },
+  };
+}
+
+test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes, and core flows)", async (t) => {
+  assert.ok(fs.existsSync(STUDIO_HTML_PATH), "ui/dist/studio.html must exist");
+  const studioHtml = fs.readFileSync(STUDIO_HTML_PATH, "utf8");
+
+  // 1. Static bundle & CSP invariants
+  await t.test("Static bundle & CSP invariants on ui/dist/studio.html", () => {
+    assert.match(studioHtml, /^<!doctype html>/i, "must start with <!doctype html>");
+    assert.ok(studioHtml.includes("<style>") && studioHtml.includes("</style>"), "must contain inline <style>");
+    assert.ok(studioHtml.includes("<script>") && studioHtml.includes("</script>"), "must contain inline <script>");
+
+    // No external script/link/media/file:// attribute references
+    assert.ok(!/<script[^>]+src=/i.test(studioHtml), "must not contain external <script src=...>");
+    assert.ok(!/<link[^>]+rel=["']?stylesheet/i.test(studioHtml), "must not contain external stylesheet <link>");
+    assert.ok(!/<link[^>]+href=["']?https?:/i.test(studioHtml), "must not contain external <link href=...>");
+    assert.ok(!/(?:src|href)\s*=\s*["']?file:\/\//i.test(studioHtml), "built HTML must not contain file:// src/href attributes");
+    assert.ok(!studioHtml.includes("192.168."), "studio.html must not contain hardcoded LAN IP");
+
+    for (const forbidden of ["第一步", "第二步", "第三步", "Step 1", "Step 2", "Step 3"]) {
+      assert.ok(!studioHtml.includes(forbidden), `studio.html must not contain '${forbidden}'`);
+    }
+  });
+
+  const executablePath = findChromiumExecutable();
+  const server = await startHarnessServer(studioHtml);
+  const browser = await chromium.launch({
+    executablePath,
+    headless: true,
+    args: ["--no-sandbox", "--disable-dev-shm-usage"],
+  });
+
+  t.after(async () => {
+    await browser.close().catch(() => {});
+    await server.close().catch(() => {});
+  });
+
+  // 2. Wide global viewports (1280x800 & 1440x900)
+  await t.test("1280x800 & 1440x900 wide global: persistent sidebar, filtering, >12 thumbnails, focusJobId", async () => {
+    const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const page = await context.newPage();
+    const errors = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") errors.push(`console.error: ${msg.text()}`);
+    });
+    page.on("pageerror", (err) => errors.push(`pageerror: ${err.message}`));
+
+    await page.goto(server.url);
+
+    // 14 image outputs across 2 jobs + 1 video job to verify >12 thumbnail loading & filtering
+    const batchOutputs = Array.from({ length: 14 }, (_, idx) => ({
+      path: `/tmp/flow-outputs/img_${idx + 1}.png`,
+      filename: `img_${idx + 1}.png`,
+      mimeType: "image/png",
+      exists: true,
+    }));
+
+    const previewRequestedPaths = new Set();
+
+    await page.exposeFunction("__handleToolCall", (name, args) => {
+      if (name === "get_state") {
+        return {
+          content: [{ type: "text", text: "ok" }],
+          structuredContent: {
+            auth: { status: "logged_in", accountHint: "hycerlance@gmail.com" },
+            account: { email: "hycerlance@gmail.com", credits: 1050, recaptchaReady: true },
+            settings: {
+              flowUrl: "https://flow.google.com",
+              proxyServer: "http://127.0.0.1:7890",
+              defaultMode: "image",
+              defaultImageModel: "Nano Banana 2.1",
+              defaultVideoModel: "Veo 3.1 - Lite",
+              defaultAspectRatio: "16:9",
+              defaultCount: 1,
+              maxCreditsPerJob: 100,
+              outputDir: "/tmp/flow-outputs",
+            },
+            jobs: [
+              {
+                id: "job_img_batch",
+                mode: "image",
+                prompt: "极简玻璃建筑摄影，清晨日光",
+                model: "Nano Banana 2.1",
+                aspectRatio: "16:9",
+                count: 4,
+                status: "completed",
+                creditsCost: 0,
+                outputs: batchOutputs,
+                createdAt: "2026-12-07T12:00:00.000Z",
+              },
+              {
+                id: "job_vid_1",
+                mode: "video",
+                prompt: "霓虹雨夜城市航拍，镜头缓缓推进",
+                model: "Veo 3.1 - Lite",
+                aspectRatio: "16:9",
+                duration: 8,
+                resolution: "720p",
+                count: 1,
+                status: "completed",
+                creditsCost: 20,
+                outputs: [
+                  {
+                    path: "/tmp/flow-outputs/flow_vid_1.mp4",
+                    filename: "flow_vid_1.mp4",
+                    mimeType: "video/mp4",
+                    exists: true,
+                  },
+                ],
+                createdAt: "2026-12-07T12:05:00.000Z",
+              },
+            ],
+            outputDir: "/tmp/flow-outputs",
+          },
+        };
+      }
+      if (name === "flow_list_models") return defaultModelsResponse();
+      if (name === "get_media_preview") {
+        previewRequestedPaths.add(args.path);
+        return {
+          content: [{ type: "text", text: "ok" }],
+          structuredContent: {
+            path: args.path,
+            mimeType: args.path.endsWith(".mp4") ? "video/mp4" : "image/png",
+            previewable: args.path.endsWith(".mp4") ? Boolean(args.includeVideoDataUrl) : true,
+            dataUrl: args.path.endsWith(".mp4")
+              ? (args.includeVideoDataUrl ? TINY_VIDEO_DATA_URL : null)
+              : TINY_PNG_DATA_URL,
+          },
+        };
+      }
+      if (name === "flow_get_account_status") {
+        return {
+          content: [{ type: "text", text: "ok" }],
+          structuredContent: {
+            ok: true,
+            state: {
+              auth: { status: "logged_in", accountHint: "hycerlance@gmail.com" },
+              account: { email: "hycerlance@gmail.com", credits: 1080, recaptchaReady: true },
+            },
+          },
+        };
+      }
+      return { content: [{ type: "text", text: "ok" }], structuredContent: { ok: true } };
+    });
+
+    await page.evaluate(() => window.__mountStudio());
+    const frame = page.frameLocator("#studio-frame");
+    await frame.locator("#studio-sidebar").waitFor({ state: "visible" });
+    await frame.locator(".composer-dock").waitFor({ state: "visible" });
+    await frame.locator("#credits-pill").getByText("1,050 积分").waitFor({ state: "visible" });
+
+    // Wait for thumbnail #14 (beyond 12 items!) to finish loading
+    await frame.locator("img[alt='img_14.png']").waitFor({ state: "visible", timeout: 8000 });
+    assert.equal(previewRequestedPaths.size, 14, "All 14 image thumbnails must load beyond the old 12-item slice");
+
+    // Verify wide sidebar is visible and not collapsed
+    const sidebarBox = await frame.locator("#studio-sidebar").boundingBox();
+    assert.ok(sidebarBox && sidebarBox.width >= 180, "Wide sidebar must be docked and expanded");
+
+    // Toggle sidebar collapse & expand in wide mode
+    await frame.locator("#btn-toggle-sidebar").click();
+    assert.ok(
+      await frame.locator("#studio-sidebar").evaluate((el) => el.classList.contains("collapsed-wide")),
+      "Clicking toggle must collapse wide sidebar"
+    );
+    await frame.locator("#btn-toggle-sidebar").click();
+    assert.ok(
+      !(await frame.locator("#studio-sidebar").evaluate((el) => el.classList.contains("collapsed-wide"))),
+      "Clicking toggle again must expand wide sidebar"
+    );
+
+    // Topbar credits refresh
+    await frame.locator("#btn-refresh-credits").click();
+    await frame.locator("#credits-pill").getByText("1,080 积分").waitFor({ state: "visible" });
+
+    // Sidebar filtering: all (15) -> image (14) -> video (1) -> queue (2 jobs)
+    assert.equal(await frame.locator(".gallery-card").count(), 15);
+    await frame.locator("#sidebar-filter-image").click();
+    assert.equal(await frame.locator(".gallery-card").count(), 14);
+    assert.equal(await frame.locator("[data-media-path='/tmp/flow-outputs/flow_vid_1.mp4']").count(), 0);
+
+    await frame.locator("#sidebar-filter-video").click();
+    assert.equal(await frame.locator(".gallery-card").count(), 1);
+    assert.equal(await frame.locator("[data-media-path='/tmp/flow-outputs/flow_vid_1.mp4']").count(), 1);
+
+    await frame.locator("#sidebar-filter-queue").click();
+    assert.equal(await frame.locator("#gallery-section .job-card").count(), 2);
+
+    // focusJobId push via open_studio tool-result resets activeFilter ("queue" -> "all") and highlights job
+    await page.evaluate(() => {
+      window.__pushToolResult({
+        ok: true,
+        focusJobId: "job_img_batch",
+        jobs: [
+          {
+            id: "job_img_batch",
+            mode: "image",
+            prompt: "极简玻璃建筑摄影，清晨日光",
+            model: "Nano Banana 2.1",
+            aspectRatio: "16:9",
+            count: 4,
+            status: "completed",
+            outputs: [
+              {
+                path: "/tmp/flow-outputs/img_1.png",
+                filename: "img_1.png",
+                mimeType: "image/png",
+                exists: true,
+              },
+            ],
+            createdAt: "2026-12-07T12:00:00.000Z",
+          },
+        ],
+      });
+    });
+    await frame.locator(".gallery-card.highlight[data-job-id='job_img_batch']").waitFor({ state: "visible" });
+
+    const frameHandle = await page.$("#studio-frame");
+    const contentFrame = await frameHandle.contentFrame();
+    const inv1280 = await inspectFrameInvariants(contentFrame);
+    assert.equal(inv1280.overflowX, false, `1280x800 overflow: ${inv1280.scrollWidth} > ${inv1280.clientWidth}`);
+    assert.deepEqual(inv1280.overlaps, []);
+    assert.deepEqual(inv1280.badStepMatches, []);
+    assert.deepEqual(inv1280.fileBindings, []);
+
+    // Also verify 1440x900 wide viewport
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.waitForTimeout(100);
+    const inv1440 = await inspectFrameInvariants(contentFrame);
+    assert.equal(inv1440.overflowX, false, `1440x900 overflow: ${inv1440.scrollWidth} > ${inv1440.clientWidth}`);
+    assert.deepEqual(inv1440.overlaps, []);
+    assert.deepEqual(errors, []);
+    await context.close();
+  });
+
+  // 3. Narrow aux_pane viewports (380x820 & 360x780): sidebar drawer, chip filter, all popovers, auth & settings drawers
+  await t.test("380x820 & 360x780 narrow aux_pane: collapsed sidebar, popovers without clipping, auth & settings", async () => {
+    for (const vp of [{ width: 380, height: 820 }, { width: 360, height: 780 }]) {
+      const context = await browser.newContext({ viewport: vp });
+      const page = await context.newPage();
+      const errors = [];
+      page.on("console", (msg) => {
+        if (msg.type() === "error") errors.push(`console.error: ${msg.text()}`);
+      });
+      page.on("pageerror", (err) => errors.push(`pageerror: ${err.message}`));
+
+      await page.goto(server.url);
+      await page.exposeFunction("__handleToolCall", (name, args) => {
+        if (name === "get_state") {
+          return {
+            content: [{ type: "text", text: "ok" }],
+            structuredContent: {
+              auth: {
+                status: "needs_attention",
+                accountHint: "",
+                notes: "检测到人机验证，请重新导入 Cookie。",
+              },
+              account: { email: "", credits: null, recaptchaReady: false, lastError: "reCAPTCHA 加载失败" },
+              settings: {
+                flowUrl: "https://flow.google.com",
+                proxyServer: "",
+                defaultMode: "image",
+                defaultImageModel: "Nano Banana 2.1",
+                defaultVideoModel: "Veo 3.1 - Lite",
+                defaultAspectRatio: "16:9",
+                defaultCount: 1,
+                maxCreditsPerJob: 100,
+                outputDir: "/tmp/flow-outputs",
+              },
+              jobs: [
+                {
+                  id: "job_n_img",
+                  mode: "image",
+                  prompt: "窄屏测试图片",
+                  model: "Nano Banana 2.1",
+                  aspectRatio: "16:9",
+                  count: 1,
+                  status: "completed",
+                  outputs: [{ path: "/tmp/flow-outputs/n_1.png", filename: "n_1.png", mimeType: "image/png", exists: true }],
+                  createdAt: "2026-12-07T12:00:00.000Z",
+                },
+                {
+                  id: "job_n_vid",
+                  mode: "video",
+                  prompt: "窄屏测试视频",
+                  model: "Veo 3.1 - Lite",
+                  aspectRatio: "16:9",
+                  duration: 8,
+                  resolution: "720p",
+                  count: 1,
+                  status: "completed",
+                  outputs: [{ path: "/tmp/flow-outputs/n_1.mp4", filename: "n_1.mp4", mimeType: "video/mp4", exists: true }],
+                  createdAt: "2026-12-07T12:05:00.000Z",
+                },
+              ],
+              outputDir: "/tmp/flow-outputs",
+            },
+          };
+        }
+        if (name === "flow_list_models") return defaultModelsResponse();
+        if (name === "get_media_preview") {
+          return {
+            content: [{ type: "text", text: "ok" }],
+            structuredContent: { path: args.path, mimeType: "image/png", previewable: true, dataUrl: TINY_PNG_DATA_URL },
+          };
+        }
+        if (name === "browser_import_cookies") {
+          return {
+            content: [{ type: "text", text: "ok" }],
+            structuredContent: {
+              ok: true,
+              importedCount: 12,
+              auth: { status: "logged_in", accountHint: "hycerlance@gmail.com" },
+              state: {
+                auth: { status: "logged_in", accountHint: "hycerlance@gmail.com", notes: "" },
+                account: { email: "hycerlance@gmail.com", credits: 1050, recaptchaReady: true, lastError: "" },
+              },
+            },
+          };
+        }
+        if (name === "browser_check_auth") {
+          return {
+            content: [{ type: "text", text: "ok" }],
+            structuredContent: {
+              ok: true,
+              auth: { status: "logged_in", accountHint: "hycerlance@gmail.com" },
+              state: {
+                auth: { status: "logged_in", accountHint: "hycerlance@gmail.com", notes: "" },
+                account: { email: "hycerlance@gmail.com", credits: 1050, recaptchaReady: true, lastError: "" },
+              },
+            },
+          };
+        }
+        if (name === "browser_clear_auth") {
+          return {
+            content: [{ type: "text", text: "ok" }],
+            structuredContent: {
+              ok: true,
+              state: {
+                auth: { status: "logged_out", accountHint: "" },
+                account: { email: "", credits: null, recaptchaReady: null },
+              },
+            },
+          };
+        }
+        if (name === "update_settings") {
+          return {
+            content: [{ type: "text", text: "ok" }],
+            structuredContent: { ok: true, settings: args },
+          };
+        }
+        return { content: [{ type: "text", text: "ok" }], structuredContent: { ok: true } };
+      });
+
+      await page.evaluate(() => window.__mountStudio());
+      const frame = page.frameLocator("#studio-frame");
+      const frameHandle = await page.$("#studio-frame");
+      const contentFrame = await frameHandle.contentFrame();
+
+      // Auth drawer opens automatically as a modal when needs_attention
+      await frame.locator("#auth-drawer").waitFor({ state: "visible" });
+      assert.equal(await frame.locator(".alert-banner").count(), 1);
+
+      // Import cookies (clears input & closes auth modal), then dismiss alert banner
+      await frame.locator("#cookie-input").fill('[{"name":"SID","value":"secret_val","domain":".google.com"}]');
+      await frame.locator("#btn-import-cookies").click();
+      await frame.locator("#credits-pill").getByText("1,050 积分").waitFor({ state: "visible" });
+      await frame.locator("#auth-drawer").waitFor({ state: "detached" });
+
+      // Dismiss alert banner once modal is closed
+      await frame.locator("#btn-dismiss-alert").click();
+      await frame.locator(".alert-banner").waitFor({ state: "detached" });
+
+      // Re-open auth drawer -> check auth -> clear auth -> re-import
+      await frame.locator("#btn-toggle-auth-drawer").click();
+      await frame.locator("#auth-drawer").waitFor({ state: "visible" });
+      await frame.locator("#btn-check-auth").click();
+      await frame.locator("#btn-clear-auth").click();
+      await frame.locator("#credits-pill").getByText("-- 积分").waitFor({ state: "visible" });
+      await frame.locator("#cookie-input").fill("SID=abc; HSID=xyz");
+      await frame.locator("#btn-import-cookies").click();
+      await frame.locator("#credits-pill").getByText("1,050 积分").waitFor({ state: "visible" });
+
+      // Settings drawer in narrow viewport: open & close via button, then reopen & save
+      await frame.locator("#btn-toggle-settings-drawer").click();
+      await frame.locator("#settings-drawer").waitFor({ state: "visible" });
+      await frame.locator("#btn-close-settings-drawer").click();
+      await frame.locator("#settings-drawer").waitFor({ state: "detached" });
+
+      await frame.locator("#btn-toggle-settings-drawer").click();
+      await frame.locator("#settings-drawer").waitFor({ state: "visible" });
+      await frame.locator("#cfg-proxy").fill("http://127.0.0.1:7890");
+      await frame.locator("#cfg-max-credits").fill("150");
+      await frame.locator("#btn-save-settings").click();
+      await frame.locator(".alert-banner").getByText("设置已保存。").waitFor({ state: "visible" });
+      await frame.locator("#settings-drawer").waitFor({ state: "detached" });
+
+      // Narrow sidebar starts collapsed; chip bar is visible
+      assert.ok(
+        !(await frame.locator("#studio-sidebar").evaluate((el) => el.classList.contains("open-narrow"))),
+        `${vp.width}x${vp.height}: sidebar must start collapsed in narrow viewport`
+      );
+      await frame.locator("#narrow-filter-bar").waitFor({ state: "visible" });
+      await frame.locator("#chip-filter-image").click();
+      assert.equal(await frame.locator(".gallery-card").count(), 1);
+
+      // Toggle narrow sidebar drawer open -> select video filter -> auto-closes
+      await frame.locator("#btn-toggle-sidebar").click();
+      assert.ok(
+        await frame.locator("#studio-sidebar").evaluate((el) => el.classList.contains("open-narrow"))
+      );
+      await frame.locator("#sidebar-filter-video").click();
+      assert.equal(await frame.locator(".gallery-card").count(), 1);
+      assert.equal(await frame.locator("[data-media-path='/tmp/flow-outputs/n_1.mp4']").count(), 1);
+      assert.ok(
+        !(await frame.locator("#studio-sidebar").evaluate((el) => el.classList.contains("open-narrow"))),
+        "Selecting filter in narrow drawer must auto-close sidebar"
+      );
+      await frame.locator("#chip-filter-all").click();
+
+      // Open and inspect every composer popover at narrow viewport (must not clip or overflow)
+      for (const trigger of ["#btn-popover-model", "#btn-popover-ratio", "#btn-popover-count", "#btn-popover-refs"]) {
+        await frame.locator(trigger).click();
+        await frame.locator("#composer-popover").waitFor({ state: "visible" });
+        const inv = await inspectFrameInvariants(contentFrame);
+        assert.equal(inv.overflowX, false, `${vp.width}x${vp.height} ${trigger} caused overflow`);
+        assert.equal(inv.popoverOutOfBounds, null, `${vp.width}x${vp.height} ${trigger} clipped: ${JSON.stringify(inv.popoverOutOfBounds)}`);
+        await frame.locator("#btn-close-popover").click();
+      }
+
+      // Switch to video mode & inspect resolution + duration popovers
+      await frame.locator("#mode-video").click();
+      for (const trigger of ["#btn-popover-resolution", "#btn-popover-duration", "#btn-popover-refs"]) {
+        await frame.locator(trigger).click();
+        await frame.locator("#composer-popover").waitFor({ state: "visible" });
+        const inv = await inspectFrameInvariants(contentFrame);
+        assert.equal(inv.overflowX, false, `${vp.width}x${vp.height} video ${trigger} caused overflow`);
+        assert.equal(inv.popoverOutOfBounds, null, `${vp.width}x${vp.height} video ${trigger} clipped: ${JSON.stringify(inv.popoverOutOfBounds)}`);
+        await frame.locator("#btn-close-popover").click();
+      }
+
+      const finalInv = await inspectFrameInvariants(contentFrame);
+      assert.equal(finalInv.overflowX, false);
+      assert.deepEqual(finalInv.overlaps, []);
+      assert.deepEqual(finalInv.badStepMatches, []);
+      assert.deepEqual(finalInv.fileBindings, []);
+      assert.deepEqual(errors, []);
+      await context.close();
+    }
+  });
+
+  // 4. Light & Dark Theme Variable Switching (initial + dynamic host-context-changed)
+  await t.test("Theme switching (light <-> dark + host CSS variables) updates data-theme & component colors with contrast", async () => {
+    const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const page = await context.newPage();
+    const errors = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") errors.push(`console.error: ${msg.text()}`);
+    });
+    page.on("pageerror", (err) => errors.push(`pageerror: ${err.message}`));
+
+    await page.goto(server.url);
+    await page.exposeFunction("__handleToolCall", (name, args) => {
+      if (name === "get_state") {
+        return {
+          content: [{ type: "text", text: "ok" }],
+          structuredContent: {
+            auth: { status: "logged_in", accountHint: "hycerlance@gmail.com" },
+            account: { email: "hycerlance@gmail.com", credits: 800, recaptchaReady: true },
+            jobs: [
+              {
+                id: "job_theme_1",
+                mode: "image",
+                prompt: "主题切换校验作品",
+                model: "Nano Banana 2.1",
+                aspectRatio: "16:9",
+                count: 1,
+                status: "completed",
+                outputs: [{ path: "/tmp/flow-outputs/theme_1.png", filename: "theme_1.png", mimeType: "image/png", exists: true }],
+                createdAt: "2026-12-07T12:00:00.000Z",
+              },
+            ],
+          },
+        };
+      }
+      if (name === "flow_list_models") return defaultModelsResponse();
+      if (name === "get_media_preview") {
+        return {
+          content: [{ type: "text", text: "ok" }],
+          structuredContent: { path: args.path, mimeType: "image/png", previewable: true, dataUrl: TINY_PNG_DATA_URL },
+        };
+      }
+      return { content: [{ type: "text", text: "ok" }], structuredContent: { ok: true } };
+    });
+
+    await page.evaluate(() => {
+      window.__setMockConfig({
+        context: {
+          theme: "light",
+          styles: {
+            variables: {
+              "--color-background-primary": "rgb(250, 248, 244)",
+              "--color-background-secondary": "rgb(240, 237, 230)",
+              "--color-background-tertiary": "rgb(228, 224, 215)",
+              "--color-text-primary": "rgb(24, 28, 36)",
+              "--color-border-primary": "rgb(210, 205, 195)",
+            },
+          },
+        },
+      });
+      window.__mountStudio();
+    });
+
+    const frame = page.frameLocator("#studio-frame");
+    await frame.locator(".gallery-card").waitFor({ state: "visible" });
+    await frame.locator("#btn-popover-model").click();
+    await frame.locator("#composer-popover").waitFor({ state: "visible" });
+
+    const frameHandle = await page.$("#studio-frame");
+    const contentFrame = await frameHandle.contentFrame();
+
+    const readThemeStyles = async () =>
+      contentFrame.evaluate(() => {
+        const pick = (sel) => {
+          const el = document.querySelector(sel);
+          if (!el) return null;
+          const s = getComputedStyle(el);
+          return { bg: s.backgroundColor, fg: s.color, border: s.borderColor };
+        };
+        return {
+          theme: document.documentElement.getAttribute("data-theme"),
+          body: pick("body"),
+          topbar: pick(".studio-topbar"),
+          sidebar: pick("#studio-sidebar"),
+          card: pick(".gallery-card"),
+          popover: pick("#composer-popover"),
+          composer: pick(".composer-dock"),
+        };
+      });
+
+    const lightStyles = await readThemeStyles();
+    assert.equal(lightStyles.theme, "light");
+    assert.equal(lightStyles.body.bg, "rgb(250, 248, 244)");
+    assert.equal(lightStyles.body.fg, "rgb(24, 28, 36)");
+    for (const region of ["topbar", "sidebar", "card", "popover", "composer"]) {
+      assert.ok(lightStyles[region], `${region} must exist`);
+      assert.equal(lightStyles[region].bg, "rgb(240, 237, 230)", `light ${region} bg should use host secondary`);
+      assert.equal(lightStyles[region].fg, "rgb(24, 28, 36)", `light ${region} fg should use host text primary`);
+      assert.notEqual(lightStyles[region].bg, lightStyles[region].fg, `light ${region} must maintain contrast`);
+    }
+
+    // Dynamically switch to dark theme + distinct dark variables
+    await page.evaluate(() => {
+      window.__pushHostContext({
+        theme: "dark",
+        styles: {
+          variables: {
+            "--color-background-primary": "rgb(18, 22, 30)",
+            "--color-background-secondary": "rgb(28, 34, 46)",
+            "--color-background-tertiary": "rgb(40, 48, 64)",
+            "--color-text-primary": "rgb(236, 242, 248)",
+            "--color-border-primary": "rgb(56, 66, 84)",
+          },
+        },
+      });
+    });
+    await page.waitForTimeout(100);
+
+    const darkStyles = await readThemeStyles();
+    assert.equal(darkStyles.theme, "dark");
+    assert.equal(darkStyles.body.bg, "rgb(18, 22, 30)");
+    assert.equal(darkStyles.body.fg, "rgb(236, 242, 248)");
+    for (const region of ["topbar", "sidebar", "card", "popover", "composer"]) {
+      assert.equal(darkStyles[region].bg, "rgb(28, 34, 46)", `dark ${region} bg should follow host variable`);
+      assert.equal(darkStyles[region].fg, "rgb(236, 242, 248)", `dark ${region} fg should follow host variable`);
+      assert.notEqual(darkStyles[region].bg, darkStyles[region].fg, `dark ${region} must maintain contrast`);
+      assert.notEqual(darkStyles[region].bg, lightStyles[region].bg, `${region} bg must change on theme switch`);
+    }
+
+    assert.deepEqual(errors, []);
+    await context.close();
+  });
+
+  // 5. Composer mode toggle, popovers, file upload, Video Frames lock, flow_generate & conditional AI button
+  await t.test("Composer: mode clamp, file upload (upload_reference_media), Video Frames lock, direct & AI generate", async () => {
+    const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const page = await context.newPage();
+    const errors = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") errors.push(`console.error: ${msg.text()}`);
+    });
+    page.on("pageerror", (err) => errors.push(`pageerror: ${err.message}`));
+
+    await page.goto(server.url);
+    await page.exposeFunction("__handleToolCall", (name, args) => {
+      if (name === "get_state") {
+        return {
+          content: [{ type: "text", text: "ok" }],
+          structuredContent: {
+            auth: { status: "logged_in", accountHint: "hycerlance@gmail.com" },
+            account: { email: "hycerlance@gmail.com", credits: 1050, recaptchaReady: true },
+            settings: {
+              flowUrl: "https://flow.google.com",
+              defaultMode: "image",
+              defaultImageModel: "Nano Banana 2.1",
+              defaultVideoModel: "Veo 3.1 - Lite",
+              defaultAspectRatio: "16:9",
+              defaultCount: 1,
+            },
+            jobs: [],
+          },
+        };
+      }
+      if (name === "flow_list_models") return defaultModelsResponse();
+      if (name === "upload_reference_media") {
+        const savedPath = `/tmp/flow-uploads/${args.filename}`;
+        return {
+          content: [{ type: "text", text: "uploaded" }],
+          structuredContent: { ok: true, path: savedPath, filename: args.filename, mimeType: args.mimeType || "image/png", bytes: 68 },
+        };
+      }
+      if (name === "flow_generate") {
+        return {
+          content: [{ type: "text", text: "ok" }],
+          structuredContent: {
+            ok: true,
+            job: { id: "job_gen_1", ...args, status: "queued", progress: { stage: "queued", percent: 0, message: "等待执行" }, outputs: [] },
+            state: {
+              jobs: [{ id: "job_gen_1", ...args, status: "queued", progress: { stage: "queued", percent: 0, message: "等待执行" }, outputs: [] }],
+            },
+          },
+        };
+      }
+      if (name === "create_job") {
+        return {
+          content: [{ type: "text", text: "ok" }],
+          structuredContent: {
+            ok: true,
+            job: { id: "job_ai_1", ...args, status: "queued", outputs: [] },
+            state: { jobs: [{ id: "job_ai_1", ...args, status: "queued", outputs: [] }] },
+          },
+        };
+      }
+      return { content: [{ type: "text", text: "ok" }], structuredContent: { ok: true } };
+    });
+
+    // Part A: canMessage === false hides #btn-ai-generate
+    await page.evaluate(() => {
+      window.__setMockConfig({
+        capabilities: { openLinks: {}, serverTools: {} },
+        context: { theme: "light", styles: { variables: {} } },
+      });
+      window.__mountStudio();
+    });
+
+    const frame = page.frameLocator("#studio-frame");
+    await frame.locator("#btn-generate").waitFor({ state: "visible" });
+    assert.equal(await frame.locator("#btn-ai-generate").count(), 0, "#btn-ai-generate must hide when canMessage=false");
+
+    // Choose 1:1 via popover -> switch to Video -> must clamp to 16:9
+    await frame.locator("#btn-popover-ratio").click();
+    await frame.locator("[data-select-ratio='1:1']").click();
+    await frame.locator("#btn-popover-ratio").getByText("1:1").waitFor({ state: "visible" });
+
+    await frame.locator("#mode-video").click();
+    await frame.locator("#btn-popover-ratio").getByText("16:9").waitFor({ state: "visible" });
+    await frame.locator("#btn-popover-duration").waitFor({ state: "visible" });
+    await frame.locator("#btn-popover-resolution").waitFor({ state: "visible" });
+
+    // Open refs popover & verify >10 MiB upload is rejected client-side without calling upload_reference_media
+    await frame.locator("#btn-popover-refs").click();
+    await frame.locator("#composer-popover").waitFor({ state: "visible" });
+
+    await frame.locator("#ref-file-input").setInputFiles({
+      name: "too-large.png",
+      mimeType: "image/png",
+      buffer: Buffer.alloc(10 * 1024 * 1024 + 64, 1),
+    });
+    await frame.locator(".alert-banner").getByText(/超过 10 MiB 大小限制/).waitFor({ state: "visible" });
+    await frame.locator("#btn-dismiss-alert").click();
+
+    await frame.locator("#ref-file-input").setInputFiles({
+      name: "start-frame.png",
+      mimeType: "image/png",
+      buffer: Buffer.from(TINY_PNG_BASE64, "base64"),
+    });
+    await frame.locator("#composer-popover .chip").getByText("start-frame.png").waitFor({ state: "visible" });
+
+    await frame.locator("#end-frame-file-input").setInputFiles({
+      name: "end-frame.png",
+      mimeType: "image/png",
+      buffer: Buffer.from(TINY_PNG_BASE64, "base64"),
+    });
+
+    // Video Frames mode semantics: hint displayed, slot 1 labeled 首帧, extra ref inputs disabled
+    await frame.locator(".frames-hint").waitFor({ state: "visible" });
+    await frame.locator("#composer-popover .chip").getByText("首帧: start-frame.png").waitFor({ state: "visible" });
+    assert.equal(await frame.locator("#ref-file-input").isDisabled(), true);
+    assert.equal(await frame.locator("#ref-path-input").isDisabled(), true);
+    assert.equal(await frame.locator("#btn-add-ref").isDisabled(), true);
+
+    await frame.locator("#btn-close-popover").click();
+    await frame.locator("#prompt-input").fill("山谷晨雾延时摄影");
+    await frame.locator("#btn-generate").click();
+    await frame.locator("#active-queue-section").waitFor({ state: "visible" });
+
+    const callsA = await page.evaluate(() => window.__mcpCalls);
+    const uploads = callsA.filter((c) => c.method === "tools/call" && c.params?.name === "upload_reference_media");
+    assert.equal(uploads.length, 2);
+    const genCall = callsA.find((c) => c.method === "tools/call" && c.params?.name === "flow_generate");
+    assert.ok(genCall);
+    assert.equal(genCall.params.arguments.wait, false);
+    assert.equal(genCall.params.arguments.mode, "video");
+    assert.equal(genCall.params.arguments.aspectRatio, "16:9");
+    assert.deepEqual(genCall.params.arguments.referenceImagePaths, ["/tmp/flow-uploads/start-frame.png"]);
+    assert.equal(genCall.params.arguments.endFramePath, "/tmp/flow-uploads/end-frame.png");
+
+    // Part B: canMessage === true exposes #btn-ai-generate and sends create_job + ui/message
+    await page.evaluate(() => {
+      window.__mcpCalls = [];
+      window.__setMockConfig({
+        capabilities: { message: {}, openLinks: {}, serverTools: {} },
+        context: { theme: "light", styles: { variables: {} } },
+      });
+      window.__mountStudio();
+    });
+    await frame.locator("#btn-ai-generate").waitFor({ state: "visible" });
+    await frame.locator("#prompt-input").fill("赛博朋克猫武士");
+    await frame.locator("#btn-ai-generate").click();
+    await frame.locator(".alert-banner").getByText(/已发送至 AI 助手润色并生成/).waitFor({ state: "visible" });
+
+    const callsB = await page.evaluate(() => window.__mcpCalls);
+    assert.ok(callsB.some((c) => c.method === "tools/call" && c.params?.name === "create_job"));
+    const msgCall = callsB.find((c) => c.method === "ui/message");
+    assert.ok(msgCall);
+    assert.match(msgCall.params.content[0].text, /\[google-flow-action:generate\]/);
+
+    assert.deepEqual(errors, []);
+    await context.close();
+  });
+
+  // 6. Active queue polling safety: preserves #prompt-input focus, unsaved text, IME & open popover, stops on idle
+  await t.test("Active queue: 2s polling preserves prompt focus/text/IME & open popover, cancels job, stops when idle", async () => {
+    const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const page = await context.newPage();
+    const errors = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") errors.push(`console.error: ${msg.text()}`);
+    });
+    page.on("pageerror", (err) => errors.push(`pageerror: ${err.message}`));
+
+    await page.goto(server.url);
+    let getStateCount = 0;
+
+    await page.exposeFunction("__handleToolCall", (name, args) => {
+      if (name === "get_state") {
+        getStateCount += 1;
+        const pct = getStateCount === 1 ? 55 : getStateCount === 2 ? 85 : 100;
+        const finished = getStateCount >= 3;
+        return {
+          content: [{ type: "text", text: "ok" }],
+          structuredContent: {
+            auth: { status: "logged_in", accountHint: "hycerlance@gmail.com" },
+            account: { email: "hycerlance@gmail.com", credits: 950, recaptchaReady: true },
+            jobs: [
+              {
+                id: "job_run_1",
+                mode: "video",
+                prompt: "海浪拍打黑色玄武岩海岸",
+                model: "Veo 3.1 - Fast",
+                aspectRatio: "16:9",
+                duration: 8,
+                resolution: "720p",
+                count: 1,
+                status: finished ? "completed" : "running",
+                progress: {
+                  stage: finished ? "completed" : "generating",
+                  percent: pct,
+                  message: finished ? "生成完成" : "正在渲染视频…",
+                },
+                outputs: [],
+                createdAt: "2026-12-07T12:10:00.000Z",
+              },
+              {
+                id: "job_queue_2",
+                mode: "image",
+                prompt: "静物陶瓷茶具",
+                model: "Nano Banana 2.1",
+                aspectRatio: "1:1",
+                count: 2,
+                status: finished ? "cancelled" : "queued",
+                progress: { stage: "queued", percent: 0, message: "等待队列执行" },
+                outputs: [],
+                createdAt: "2026-12-07T12:11:00.000Z",
+              },
+            ],
+          },
+        };
+      }
+      if (name === "flow_list_models") return defaultModelsResponse();
+      if (name === "flow_cancel_job") {
+        return { content: [{ type: "text", text: "ok" }], structuredContent: { ok: true, jobId: args.jobId } };
+      }
+      return { content: [{ type: "text", text: "ok" }], structuredContent: { ok: true } };
+    });
+
+    await page.evaluate(() => window.__mountStudio());
+    const frame = page.frameLocator("#studio-frame");
+    const frameHandle = await page.$("#studio-frame");
+    const contentFrame = await frameHandle.contentFrame();
+
+    await frame.locator("#active-queue-section").waitFor({ state: "visible" });
+    await frame.locator("#active-queue-section").getByText("55%").waitFor({ state: "visible" });
+
+    // Open a popover, focus #prompt-input, type unsaved text + simulate IME compositionstart
+    await frame.locator("#btn-popover-count").click();
+    await frame.locator("#composer-popover").waitFor({ state: "visible" });
+    await frame.locator("#prompt-input").focus();
+    await frame.locator("#prompt-input").fill("未提交的中文提示词");
+    await contentFrame.evaluate(() => {
+      const el = document.getElementById("prompt-input");
+      el.dispatchEvent(new CompositionEvent("compositionstart", { data: "zhongwen" }));
+    });
+
+    // Wait for first 2s poll tick (55% -> 85%) and check composer was NOT clobbered
+    await frame.locator("#active-queue-section").getByText("85%").waitFor({ state: "visible", timeout: 4000 });
+    const preserved = await contentFrame.evaluate(() => ({
+      activeId: document.activeElement?.id || "",
+      promptVal: document.getElementById("prompt-input")?.value || "",
+      popoverOpen: Boolean(document.getElementById("composer-popover")),
+    }));
+    assert.equal(preserved.activeId, "prompt-input", "2s polling must preserve #prompt-input focus");
+    assert.equal(preserved.promptVal, "未提交的中文提示词", "2s polling must preserve unsaved text");
+    assert.equal(preserved.popoverOpen, true, "2s polling must preserve open #composer-popover");
+
+    // Cancel queued job
+    await frame.locator("[data-cancel-job='job_queue_2']").click();
+
+    // Wait for next poll tick -> transitions to idle
+    await page.waitForTimeout(2300);
+    assert.equal(await frame.locator("#active-queue-section").count(), 0);
+    const countWhenIdle = getStateCount;
+
+    // Wait another 2.2s to verify polling stopped cleanly
+    await page.waitForTimeout(2200);
+    assert.equal(getStateCount, countWhenIdle, "Polling must stop when no queued/running jobs remain");
+
+    const calls = await page.evaluate(() => window.__mcpCalls);
+    assert.ok(calls.some((c) => c.method === "tools/call" && c.params?.name === "flow_cancel_job" && c.params?.arguments?.jobId === "job_queue_2"));
+    assert.deepEqual(errors, []);
+    await context.close();
+  });
+
+  // 7. Gallery detail modal (image & video), reuse, set ref/end-frame restriction, save copy, toggle-aux-pane, delete_media & missing-file/empty-job cleanup
+  await t.test("Gallery & Lightbox: image/video preview, reuse, ref/end-frame image-only guard, save copy, side pane, delete_media & missing-file cleanup", async () => {
+    const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const page = await context.newPage();
+    const errors = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") errors.push(`console.error: ${msg.text()}`);
+    });
+    page.on("pageerror", (err) => errors.push(`pageerror: ${err.message}`));
+
+    await page.goto(server.url);
+    const previewCalls = [];
+
+    let jobsState = [
+      {
+        id: "job_g_img",
+        mode: "image",
+        prompt: "玻璃温室阳光植物",
+        optimizedPrompt: "Sunlight inside a glass botanical conservatory",
+        model: "Nano Banana Pro",
+        aspectRatio: "4:3",
+        count: 2,
+        status: "completed",
+        creditsCost: 0,
+        outputs: [
+          { path: "/tmp/flow-outputs/g_1.png", filename: "g_1.png", mimeType: "image/png", exists: true },
+          { path: "/tmp/flow-outputs/g_missing.png", filename: "g_missing.png", mimeType: "image/png", exists: false },
+        ],
+        createdAt: "2026-12-07T12:00:00.000Z",
+      },
+      {
+        id: "job_g_vid",
+        mode: "video",
+        prompt: "雪山无人机环绕",
+        model: "Veo 3.1 - Quality",
+        aspectRatio: "16:9",
+        duration: 8,
+        resolution: "720p",
+        count: 1,
+        status: "completed",
+        creditsCost: 20,
+        outputs: [{ path: "/tmp/flow-outputs/g_v1.mp4", filename: "g_v1.mp4", mimeType: "video/mp4", exists: true }],
+        createdAt: "2026-12-07T12:05:00.000Z",
+      },
+      {
+        id: "job_g_empty",
+        mode: "image",
+        prompt: "空输出已完成任务",
+        model: "Nano Banana 2.1",
+        aspectRatio: "1:1",
+        count: 1,
+        status: "completed",
+        outputs: [],
+        createdAt: "2026-12-07T12:06:00.000Z",
+      },
+    ];
+
+    await page.exposeFunction("__handleToolCall", (name, args) => {
+      if (name === "get_state") {
+        return {
+          content: [{ type: "text", text: "ok" }],
+          structuredContent: {
+            auth: { status: "logged_in", accountHint: "hycerlance@gmail.com" },
+            account: { email: "hycerlance@gmail.com", credits: 1050, recaptchaReady: true },
+            jobs: jobsState,
+          },
+        };
+      }
+      if (name === "flow_list_models") return defaultModelsResponse();
+      if (name === "get_media_preview") {
+        previewCalls.push(args);
+        if (args.path.endsWith(".mp4")) {
+          return {
+            content: [{ type: "text", text: "ok" }],
+            structuredContent: {
+              path: args.path,
+              mimeType: "video/mp4",
+              previewable: Boolean(args.includeVideoDataUrl),
+              dataUrl: args.includeVideoDataUrl ? TINY_VIDEO_DATA_URL : null,
+            },
+          };
+        }
+        return {
+          content: [{ type: "text", text: "ok" }],
+          structuredContent: { path: args.path, mimeType: "image/png", previewable: true, dataUrl: TINY_PNG_DATA_URL },
+        };
+      }
+      if (name === "save_media_copy") {
+        return {
+          content: [{ type: "text", text: "ok" }],
+          structuredContent: { ok: true, savedPath: args.targetPath || "/home/hycer/Downloads/g_1.png" },
+        };
+      }
+      if (name === "delete_media") {
+        jobsState = jobsState
+          .map((j) =>
+            j.id === args.jobId || !args.jobId
+              ? { ...j, outputs: (j.outputs || []).filter((o) => o.path !== args.path) }
+              : j
+          )
+          .filter((j) => !(j.status === "completed" && j.outputs.length === 0 && j.id === args.jobId));
+        return {
+          content: [{ type: "text", text: "deleted" }],
+          structuredContent: {
+            ok: true,
+            deleted: true,
+            deletedFile: args.path !== "/tmp/flow-outputs/g_missing.png",
+            state: { jobs: jobsState },
+          },
+        };
+      }
+      if (name === "delete_job") {
+        jobsState = jobsState.filter((j) => j.id !== args.jobId);
+        return {
+          content: [{ type: "text", text: "deleted" }],
+          structuredContent: { ok: true, deleted: true, state: { jobs: jobsState } },
+        };
+      }
+      return { content: [{ type: "text", text: "ok" }], structuredContent: { ok: true } };
+    });
+
+    await page.evaluate(() => window.__mountStudio());
+    const frame = page.frameLocator("#studio-frame");
+
+    await frame.locator("img[alt='g_1.png']").waitFor({ state: "visible" });
+    // Missing file renders placeholder and MUST NOT call get_media_preview
+    await frame.locator("[data-media-path='/tmp/flow-outputs/g_missing.png']").getByText("文件不存在/已移除").waitFor({ state: "visible" });
+    assert.ok(!previewCalls.some((c) => c.path === "/tmp/flow-outputs/g_missing.png"), "Must skip get_media_preview when out.exists === false");
+
+    // Empty completed job renders as status card with 复用参数 and 删除
+    await frame.locator("[data-job-card='job_g_empty']").getByText("任务已完成（暂无本地输出文件）").waitFor({ state: "visible" });
+    await frame.locator("[data-job-card='job_g_empty'] [data-delete-job='job_g_empty']").click();
+    await frame.locator("[data-job-card='job_g_empty']").waitFor({ state: "detached" });
+
+    // Clean stale missing-file output via delete_media
+    await frame.locator("[data-delete-media='/tmp/flow-outputs/g_missing.png']").click();
+    await frame.locator("[data-media-path='/tmp/flow-outputs/g_missing.png']").waitFor({ state: "detached" });
+
+    // Open image lightbox modal
+    await frame.locator("[data-lightbox-path='/tmp/flow-outputs/g_1.png']").first().click();
+    await frame.locator("#lightbox-modal").waitFor({ state: "visible" });
+    await frame.locator("#btn-lightbox-set-ref").waitFor({ state: "visible" });
+    await frame.locator("#btn-lightbox-set-end-frame").waitFor({ state: "visible" });
+    await frame.locator("#btn-lightbox-reuse").waitFor({ state: "visible" });
+
+    // 设为参考图
+    await frame.locator("#btn-lightbox-set-ref").click();
+    assert.equal(await frame.locator("#lightbox-modal").count(), 0);
+    await frame.locator(".composer-attachments .chip").getByText("g_1.png").waitFor({ state: "visible" });
+
+    // Reopen image lightbox -> 设为尾帧 (switches to video mode)
+    await frame.locator("[data-lightbox-path='/tmp/flow-outputs/g_1.png']").first().click();
+    await frame.locator("#btn-lightbox-set-end-frame").click();
+    await frame.locator(".composer-attachments .chip").getByText("尾帧: g_1.png").waitFor({ state: "visible" });
+    assert.equal(await frame.locator("#mode-video").getAttribute("aria-selected"), "true");
+
+    // Reopen image lightbox -> 复用参数
+    await frame.locator("[data-lightbox-path='/tmp/flow-outputs/g_1.png']").first().click();
+    await frame.locator("#btn-lightbox-reuse").click();
+    assert.equal(await frame.locator("#prompt-input").inputValue(), "玻璃温室阳光植物");
+    assert.equal(await frame.locator("#mode-image").getAttribute("aria-selected"), "true");
+
+    // Reopen image lightbox -> 另存副本 with custom path & 侧边栏打开 & 删除
+    await frame.locator("[data-lightbox-path='/tmp/flow-outputs/g_1.png']").first().click();
+    await frame.locator("#lightbox-save-copy-input").fill("/tmp/exports/custom_g_1.png");
+    await frame.locator("#btn-lightbox-save-copy").click();
+    await frame.locator(".alert-banner").getByText("/tmp/exports/custom_g_1.png").waitFor({ state: "visible" });
+    await frame.locator("#lightbox-modal [data-open-path='/tmp/flow-outputs/g_1.png']").click();
+    await frame.locator("#btn-lightbox-delete").click();
+    await frame.locator("#lightbox-modal").waitFor({ state: "detached" });
+    await frame.locator("[data-media-path='/tmp/flow-outputs/g_1.png']").waitFor({ state: "detached" });
+
+    // Card inline video preview -> renders video.media-video-player via get_media_preview({ includeVideoDataUrl: true })
+    await frame.locator("[data-preview-video='/tmp/flow-outputs/g_v1.mp4']").click();
+    await frame.locator("video.media-video-player").waitFor({ state: "visible" });
+
+    // Open video lightbox -> displays <video controls>, NO 设为参考图/设为尾帧 buttons!
+    await frame.locator("[data-lightbox-path='/tmp/flow-outputs/g_v1.mp4']").first().click();
+    await frame.locator("#lightbox-modal video").waitFor({ state: "visible" });
+    assert.equal(await frame.locator("#btn-lightbox-set-ref").count(), 0, "设为参考图 must NOT appear on video outputs");
+    assert.equal(await frame.locator("#btn-lightbox-set-end-frame").count(), 0, "设为尾帧 must NOT appear on video outputs");
+    await frame.locator("#btn-close-lightbox").click();
+    await frame.locator("#lightbox-modal").waitFor({ state: "detached" });
+
+    const calls = await page.evaluate(() => window.__mcpCalls);
+    assert.ok(calls.some((c) => c.method === "com.google.antigravity/toggle-aux-pane" && c.params?.uri === "file:///tmp/flow-outputs/g_1.png"));
+    assert.ok(calls.some((c) => c.method === "tools/call" && c.params?.name === "delete_media" && c.params?.arguments?.path === "/tmp/flow-outputs/g_missing.png"));
+    assert.ok(calls.some((c) => c.method === "tools/call" && c.params?.name === "delete_media" && c.params?.arguments?.path === "/tmp/flow-outputs/g_1.png"));
+    assert.ok(calls.some((c) => c.method === "tools/call" && c.params?.name === "delete_job" && c.params?.arguments?.jobId === "job_g_empty"));
+    assert.ok(previewCalls.some((p) => p.path === "/tmp/flow-outputs/g_v1.mp4" && p.includeVideoDataUrl === true));
+
+    assert.deepEqual(errors, []);
+    await context.close();
+  });
+
+  // 8. Gate 2 Regressions: XSS blocking, 320x640 popover bounds, save-copy focus preservation, light-theme accent contrast
+  await t.test("Gate 2 regressions: XSS blocked, 320x640 refs popover, save-copy input focus across poll/async preview, light accent contrast", async () => {
+    // 8a. Malformed dataUrl XSS & unescaped video preview error HTML blocked
+    {
+      const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+      const page = await context.newPage();
+      const errors = [];
+      page.on("console", (msg) => {
+        if (msg.type() === "error") errors.push(`console.error: ${msg.text()}`);
+      });
+      page.on("pageerror", (err) => errors.push(`pageerror: ${err.message}`));
+
+      await page.goto(server.url);
+      await page.exposeFunction("__handleToolCall", (name, args) => {
+        if (name === "get_state") {
+          return {
+            content: [{ type: "text", text: "ok" }],
+            structuredContent: {
+              auth: { status: "logged_in", accountHint: "hycerlance@gmail.com" },
+              account: { email: "hycerlance@gmail.com", credits: 1000, recaptchaReady: true },
+              jobs: [
+                {
+                  id: "job_xss_img",
+                  mode: "image",
+                  prompt: "XSS image test",
+                  model: "Nano Banana 2.1",
+                  aspectRatio: "16:9",
+                  count: '1" onmouseover="window.__xssFired=true',
+                  status: "completed",
+                  outputs: [{ path: "/tmp/flow-outputs/xss_img.png", filename: "xss_img.png", mimeType: "image/png", exists: true }],
+                  createdAt: "2026-12-07T12:00:00.000Z",
+                },
+                {
+                  id: "job_xss_vid",
+                  mode: "video",
+                  prompt: "XSS video error test",
+                  model: "Veo 3.1 - Lite",
+                  aspectRatio: "16:9",
+                  duration: 8,
+                  resolution: "720p",
+                  count: 1,
+                  status: "completed",
+                  outputs: [{ path: "/tmp/flow-outputs/xss_vid.mp4", filename: "xss_vid.mp4", mimeType: "video/mp4", exists: true }],
+                  createdAt: "2026-12-07T12:01:00.000Z",
+                },
+              ],
+            },
+          };
+        }
+        if (name === "flow_list_models") return defaultModelsResponse();
+        if (name === "get_media_preview") {
+          if (args.path.endsWith(".mp4")) {
+            return {
+              content: [{ type: "text", text: "ok" }],
+              structuredContent: {
+                path: args.path,
+                mimeType: "video/mp4",
+                previewable: false,
+                dataUrl: null,
+                error: '<img src=x onerror="window.__xssFired=true">',
+              },
+            };
+          }
+          return {
+            content: [{ type: "text", text: "ok" }],
+            structuredContent: {
+              path: args.path,
+              mimeType: "image/png",
+              previewable: true,
+              dataUrl: 'data:image/png;base64,AAAA" onerror="window.__xssFired=true',
+            },
+          };
+        }
+        return { content: [{ type: "text", text: "ok" }], structuredContent: { ok: true } };
+      });
+
+      await page.evaluate(() => window.__mountStudio());
+      const frame = page.frameLocator("#studio-frame");
+      const frameHandle = await page.$("#studio-frame");
+      const contentFrame = await frameHandle.contentFrame();
+
+      await frame.locator("[data-media-path='/tmp/flow-outputs/xss_img.png']").waitFor({ state: "visible" });
+      await frame.locator("[data-lightbox-path='/tmp/flow-outputs/xss_vid.mp4']").first().click();
+      await frame.locator("#lightbox-modal").waitFor({ state: "visible" });
+      await frame.locator("#lightbox-stage").getByText('<img src=x onerror="window.__xssFired=true">').waitFor({ state: "visible" });
+
+      const xssCheck = await contentFrame.evaluate(() => ({
+        xssFired: Boolean(window.__xssFired),
+        onerrorImgCount: document.querySelectorAll("img[onerror]").length,
+        onmouseoverCount: document.querySelectorAll("[onmouseover]").length,
+      }));
+      assert.equal(xssCheck.xssFired, false, "XSS payload must never execute");
+      assert.equal(xssCheck.onerrorImgCount, 0, "No img[onerror] element may be injected");
+      assert.equal(xssCheck.onmouseoverCount, 0, "No [onmouseover] attribute may be injected");
+      assert.deepEqual(errors, []);
+      await context.close();
+    }
+
+    // 8b. 320x640 Video mode with 4 reference images + end frame: popoverRect.top >= topbarRect.bottom & #btn-close-popover clickable
+    {
+      const context = await browser.newContext({ viewport: { width: 320, height: 640 } });
+      const page = await context.newPage();
+      const errors = [];
+      page.on("console", (msg) => {
+        if (msg.type() === "error") errors.push(`console.error: ${msg.text()}`);
+      });
+      page.on("pageerror", (err) => errors.push(`pageerror: ${err.message}`));
+
+      await page.goto(server.url);
+      await page.exposeFunction("__handleToolCall", (name) => {
+        if (name === "get_state") {
+          return {
+            content: [{ type: "text", text: "ok" }],
+            structuredContent: {
+              auth: { status: "logged_in", accountHint: "hycerlance@gmail.com" },
+              account: { email: "hycerlance@gmail.com", credits: 1000, recaptchaReady: true },
+              jobs: [],
+            },
+          };
+        }
+        if (name === "flow_list_models") return defaultModelsResponse();
+        return { content: [{ type: "text", text: "ok" }], structuredContent: { ok: true } };
+      });
+
+      await page.evaluate(() => window.__mountStudio());
+      const frame = page.frameLocator("#studio-frame");
+      const frameHandle = await page.$("#studio-frame");
+      const contentFrame = await frameHandle.contentFrame();
+
+      await frame.locator("#mode-video").click();
+      await frame.locator("#btn-popover-refs").click();
+      await frame.locator("#composer-popover").waitFor({ state: "visible" });
+
+      for (let i = 1; i <= 4; i++) {
+        await frame.locator("#ref-path-input").fill(`/tmp/ref_${i}.png`);
+        await frame.locator("#btn-add-ref").click();
+      }
+      await frame.locator("#end-frame-input").fill("/tmp/end_frame.png");
+
+      const bounds = await contentFrame.evaluate(() => {
+        const pop = document.getElementById("composer-popover")?.getBoundingClientRect();
+        const topbar = document.querySelector(".studio-topbar")?.getBoundingClientRect();
+        return {
+          popTop: pop?.top ?? -1,
+          popBottom: pop?.bottom ?? -1,
+          topbarBottom: topbar?.bottom ?? 9999,
+          overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+        };
+      });
+      assert.ok(bounds.popTop >= bounds.topbarBottom, `Popover top (${bounds.popTop}) must be >= topbar bottom (${bounds.topbarBottom}) at 320x640`);
+      assert.equal(bounds.overflowX, false, "320x640 refs popover must not overflow horizontally");
+
+      await frame.locator("#btn-close-popover").click();
+      await frame.locator("#composer-popover").waitFor({ state: "detached" });
+
+      // Reopen #btn-popover-refs after endFrame is committed and verify close again
+      await frame.locator("#btn-popover-refs").click();
+      await frame.locator("#composer-popover").waitFor({ state: "visible" });
+      const boundsAfter = await contentFrame.evaluate(() => {
+        const pop = document.getElementById("composer-popover")?.getBoundingClientRect();
+        const topbar = document.querySelector(".studio-topbar")?.getBoundingClientRect();
+        return { popTop: pop?.top ?? -1, topbarBottom: topbar?.bottom ?? 9999 };
+      });
+      assert.ok(boundsAfter.popTop >= boundsAfter.topbarBottom);
+      await frame.locator("#btn-close-popover").click();
+      await frame.locator("#composer-popover").waitFor({ state: "detached" });
+
+      assert.deepEqual(errors, []);
+      await context.close();
+    }
+
+    // 8c. #save-copy-input and #lightbox-save-copy-input focus/value preserved across 2s poll ticks & async video preview
+    {
+      const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+      const page = await context.newPage();
+      const errors = [];
+      page.on("console", (msg) => {
+        if (msg.type() === "error") errors.push(`console.error: ${msg.text()}`);
+      });
+      page.on("pageerror", (err) => errors.push(`pageerror: ${err.message}`));
+
+      await page.goto(server.url);
+      let pollTick = 0;
+      await page.exposeFunction("__handleToolCall", async (name, args) => {
+        if (name === "get_state") {
+          pollTick += 1;
+          const pct = Math.min(95, 30 + pollTick * 20);
+          return {
+            content: [{ type: "text", text: "ok" }],
+            structuredContent: {
+              auth: { status: "logged_in", accountHint: "hycerlance@gmail.com" },
+              account: { email: "hycerlance@gmail.com", credits: 900, recaptchaReady: true },
+              jobs: [
+                {
+                  id: "job_poll_active",
+                  mode: "image",
+                  prompt: "Active polling job",
+                  model: "Nano Banana 2.1",
+                  aspectRatio: "16:9",
+                  count: 1,
+                  status: "running",
+                  progress: { stage: "generating", percent: pct, message: `生成中 ${pct}%` },
+                  outputs: [],
+                  createdAt: "2026-12-07T12:10:00.000Z",
+                },
+                {
+                  id: "job_poll_img",
+                  mode: "image",
+                  prompt: "Completed image",
+                  model: "Nano Banana 2.1",
+                  aspectRatio: "16:9",
+                  count: 1,
+                  status: "completed",
+                  outputs: [{ path: "/tmp/flow-outputs/poll_img.png", filename: "poll_img.png", mimeType: "image/png", exists: true }],
+                  createdAt: "2026-12-07T12:00:00.000Z",
+                },
+                {
+                  id: "job_poll_vid",
+                  mode: "video",
+                  prompt: "Completed video",
+                  model: "Veo 3.1 - Lite",
+                  aspectRatio: "16:9",
+                  duration: 8,
+                  resolution: "720p",
+                  count: 1,
+                  status: "completed",
+                  outputs: [{ path: "/tmp/flow-outputs/poll_vid.mp4", filename: "poll_vid.mp4", mimeType: "video/mp4", exists: true }],
+                  createdAt: "2026-12-07T12:01:00.000Z",
+                },
+              ],
+            },
+          };
+        }
+        if (name === "flow_list_models") return defaultModelsResponse();
+        if (name === "get_media_preview") {
+          if (args.path.endsWith(".mp4")) {
+            await new Promise((r) => setTimeout(r, 600));
+            return {
+              content: [{ type: "text", text: "ok" }],
+              structuredContent: {
+                path: args.path,
+                mimeType: "video/mp4",
+                previewable: Boolean(args.includeVideoDataUrl),
+                dataUrl: args.includeVideoDataUrl ? TINY_VIDEO_DATA_URL : null,
+              },
+            };
+          }
+          return {
+            content: [{ type: "text", text: "ok" }],
+            structuredContent: { path: args.path, mimeType: "image/png", previewable: true, dataUrl: TINY_PNG_DATA_URL },
+          };
+        }
+        return { content: [{ type: "text", text: "ok" }], structuredContent: { ok: true } };
+      });
+
+      await page.evaluate(() => window.__mountStudio());
+      const frame = page.frameLocator("#studio-frame");
+      const frameHandle = await page.$("#studio-frame");
+      const contentFrame = await frameHandle.contentFrame();
+
+      await frame.locator("#active-queue-section").getByText("50%", { exact: true }).waitFor({ state: "visible" });
+      await frame.locator("[data-toggle-save-copy='/tmp/flow-outputs/poll_img.png']").click();
+      await frame.locator("#save-copy-input").focus();
+      await frame.locator("#save-copy-input").fill("/tmp/my-copy-1.png");
+
+      // Wait for next 2s poll tick (50% -> 70%) while #save-copy-input stays focused
+      await frame.locator("#active-queue-section").getByText("70%", { exact: true }).waitFor({ state: "visible", timeout: 4500 });
+      const cardSaveState = await contentFrame.evaluate(() => ({
+        activeId: document.activeElement?.id || "",
+        val: document.getElementById("save-copy-input")?.value || "",
+      }));
+      assert.equal(cardSaveState.activeId, "save-copy-input", "2s poll tick must preserve #save-copy-input focus");
+      assert.equal(cardSaveState.val, "/tmp/my-copy-1.png", "2s poll tick must preserve #save-copy-input value");
+
+      // Open video lightbox (async 600ms video preview), immediately focus #lightbox-save-copy-input
+      await frame.locator("[data-lightbox-path='/tmp/flow-outputs/poll_vid.mp4']").first().click();
+      await frame.locator("#lightbox-save-copy-input").waitFor({ state: "visible" });
+      await frame.locator("#lightbox-save-copy-input").focus();
+      await frame.locator("#lightbox-save-copy-input").fill("/tmp/my-vid-copy.mp4");
+
+      // Wait for async video preview to resolve AND another poll tick
+      await frame.locator("#lightbox-stage video").waitFor({ state: "visible", timeout: 4000 });
+      await frame.locator("#active-queue-section").getByText("90%", { exact: true }).waitFor({ state: "visible", timeout: 4500 });
+
+      const lightboxSaveState = await contentFrame.evaluate(() => ({
+        activeId: document.activeElement?.id || "",
+        val: document.getElementById("lightbox-save-copy-input")?.value || "",
+      }));
+      assert.equal(lightboxSaveState.activeId, "lightbox-save-copy-input", "Async video preview + 2s poll must preserve #lightbox-save-copy-input focus");
+      assert.equal(lightboxSaveState.val, "/tmp/my-vid-copy.mp4", "Async video preview + 2s poll must preserve #lightbox-save-copy-input value");
+
+      assert.deepEqual(errors, []);
+      await context.close();
+    }
+
+    // 8d. Light-theme --accent on --accent-soft contrast >= 4.5 (WCAG AA)
+    {
+      const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+      const page = await context.newPage();
+      await page.goto(server.url);
+      await page.exposeFunction("__handleToolCall", (name) => {
+        if (name === "get_state") {
+          return {
+            content: [{ type: "text", text: "ok" }],
+            structuredContent: {
+              auth: { status: "logged_in", accountHint: "hycerlance@gmail.com" },
+              account: { email: "hycerlance@gmail.com", credits: 1000, recaptchaReady: true },
+              jobs: [
+                {
+                  id: "job_contrast",
+                  mode: "image",
+                  prompt: "contrast check",
+                  model: "Nano Banana 2.1",
+                  aspectRatio: "16:9",
+                  count: 1,
+                  status: "running",
+                  progress: { stage: "generating", percent: 50, message: "running" },
+                  outputs: [],
+                  createdAt: "2026-12-07T12:00:00.000Z",
+                },
+              ],
+            },
+          };
+        }
+        if (name === "flow_list_models") return defaultModelsResponse();
+        return { content: [{ type: "text", text: "ok" }], structuredContent: { ok: true } };
+      });
+
+      await page.evaluate(() => window.__mountStudio());
+      const frame = page.frameLocator("#studio-frame");
+      await frame.locator(".badge-accent").first().waitFor({ state: "visible" });
+      const frameHandle = await page.$("#studio-frame");
+      const contentFrame = await frameHandle.contentFrame();
+
+      const contrastRatio = await contentFrame.evaluate(() => {
+        const parseRgba = (str) => {
+          const m = str.match(/rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)/i);
+          if (!m) throw new Error(`Unexpected color: ${str}`);
+          return { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), a: m[4] === undefined ? 1 : Number(m[4]) };
+        };
+        const badge = document.querySelector(".badge-accent");
+        const fg = parseRgba(getComputedStyle(badge).color);
+        const soft = parseRgba(getComputedStyle(badge).backgroundColor);
+        const base = parseRgba(getComputedStyle(document.querySelector(".queue-section-card") || document.body).backgroundColor);
+
+        // Alpha-composite --accent-soft over the card surface background
+        const bg = {
+          r: soft.r * soft.a + base.r * (1 - soft.a),
+          g: soft.g * soft.a + base.g * (1 - soft.a),
+          b: soft.b * soft.a + base.b * (1 - soft.a),
+        };
+        const relLum = ({ r, g, b }) => {
+          const toLin = (c) => {
+            const s = c / 255;
+            return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+          };
+          return 0.2126 * toLin(r) + 0.7152 * toLin(g) + 0.0722 * toLin(b);
+        };
+        const l1 = relLum(fg);
+        const l2 = relLum(bg);
+        return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+      });
+
+      assert.ok(contrastRatio >= 4.5, `Light-theme --accent on --accent-soft contrast must be >= 4.5 (got ${contrastRatio.toFixed(2)})`);
+      await context.close();
+    }
+  });
+});

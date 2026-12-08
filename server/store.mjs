@@ -1,0 +1,1361 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import crypto from "node:crypto";
+
+export const DEFAULT_FLOW_URL = "https://flow.google.com";
+export const DEFAULT_IMAGE_MODEL = "Nano Banana 2.1";
+export const DEFAULT_VIDEO_MODEL = "Veo 3.1 - Lite";
+export const IMAGE_PREVIEW_MAX_BYTES = 4 * 1024 * 1024;
+export const VIDEO_PREVIEW_MAX_BYTES = 8 * 1024 * 1024;
+export const UPLOAD_MAX_BYTES = 10 * 1024 * 1024;
+export const UPLOAD_MAX_BASE64_CHARS = 14 * 1024 * 1024;
+
+export const SUPPORTED_MEDIA_INPUT_EXTS = new Set([
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".webp",
+  ".gif",
+  ".heic",
+  ".avif",
+]);
+
+const EXT_BY_IMAGE_MIME = {
+  "image/png": ".png",
+  "image/jpeg": ".jpg",
+  "image/jpg": ".jpg",
+  "image/webp": ".webp",
+  "image/gif": ".gif",
+  "image/heic": ".heic",
+  "image/heif": ".heic",
+  "image/avif": ".avif",
+};
+
+export const IMAGE_MODELS = [
+  {
+    id: "Nano Banana 2.1",
+    name: "Nano Banana 2.1",
+    mode: "image",
+    isDefault: true,
+    aspectRatios: ["16:9", "9:16", "1:1", "4:3", "3:4"],
+    maxCount: 4,
+    capabilities: ["t2i", "i2i", "ingredients"],
+  },
+  {
+    id: "Nano Banana 2 Lite",
+    name: "Nano Banana 2 Lite",
+    mode: "image",
+    isDefault: false,
+    aspectRatios: ["16:9", "9:16", "1:1", "4:3", "3:4"],
+    maxCount: 4,
+    capabilities: ["t2i", "i2i", "ingredients"],
+  },
+  {
+    id: "Nano Banana Pro",
+    name: "Nano Banana Pro",
+    mode: "image",
+    isDefault: false,
+    aspectRatios: ["16:9", "9:16", "1:1", "4:3", "3:4"],
+    maxCount: 4,
+    capabilities: ["t2i", "i2i", "ingredients"],
+  },
+];
+
+export const VIDEO_MODELS = [
+  {
+    id: "Veo 3.1 - Lite",
+    name: "Veo 3.1 - Lite",
+    mode: "video",
+    isDefault: true,
+    aspectRatios: ["16:9", "9:16"],
+    resolutions: ["720p", "360p"],
+    durations: [8],
+    maxCount: 4,
+    capabilities: ["t2v", "i2v", "frames", "ingredients"],
+  },
+  {
+    id: "Veo 3.1 - Fast",
+    name: "Veo 3.1 - Fast",
+    mode: "video",
+    isDefault: false,
+    aspectRatios: ["16:9", "9:16"],
+    resolutions: ["720p", "360p"],
+    durations: [8],
+    maxCount: 4,
+    capabilities: ["t2v", "i2v", "frames", "ingredients"],
+  },
+  {
+    id: "Veo 3.1 - Quality",
+    name: "Veo 3.1 - Quality",
+    mode: "video",
+    isDefault: false,
+    aspectRatios: ["16:9", "9:16"],
+    resolutions: ["720p", "360p"],
+    durations: [8],
+    maxCount: 4,
+    capabilities: ["t2v", "i2v", "frames", "ingredients"],
+  },
+  {
+    id: "Omni 1.2 Flash",
+    name: "Omni 1.2 Flash",
+    mode: "video",
+    isDefault: false,
+    aspectRatios: ["16:9", "9:16"],
+    resolutions: ["720p", "360p"],
+    durations: [8],
+    maxCount: 4,
+    capabilities: ["t2v", "i2v", "frames", "ingredients"],
+  },
+  {
+    id: "Omni 1.1 Flash",
+    name: "Omni 1.1 Flash",
+    mode: "video",
+    isDefault: false,
+    aspectRatios: ["16:9", "9:16"],
+    resolutions: ["720p", "360p"],
+    durations: [8],
+    maxCount: 4,
+    capabilities: ["t2v", "i2v", "frames", "ingredients"],
+  },
+];
+
+export function listModels() {
+  return {
+    image: IMAGE_MODELS.map((m) => ({ ...m })),
+    video: VIDEO_MODELS.map((m) => ({ ...m })),
+    defaults: {
+      image: DEFAULT_IMAGE_MODEL,
+      video: DEFAULT_VIDEO_MODEL,
+    },
+  };
+}
+
+const MIME_BY_EXT = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+  ".heic": "image/heic",
+  ".avif": "image/avif",
+  ".mp4": "video/mp4",
+  ".webm": "video/webm",
+  ".mov": "video/quicktime",
+};
+
+export function guessMimeType(filePath) {
+  const ext = path.extname(filePath || "").toLowerCase();
+  return MIME_BY_EXT[ext] || "application/octet-stream";
+}
+
+export class FlowStoreError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.name = "FlowStoreError";
+    this.code = code;
+  }
+}
+
+const VALID_JOB_STATUSES = new Set([
+  "queued",
+  "running",
+  "completed",
+  "failed",
+  "cancelled",
+]);
+
+function defaultProgressForStatus(status, error = "") {
+  switch (status) {
+    case "running":
+      return { stage: "preparing", percent: 5, message: "正在执行" };
+    case "completed":
+      return { stage: "completed", percent: 100, message: "已完成" };
+    case "cancelled":
+      return { stage: "failed", percent: 0, message: error || "已取消" };
+    case "failed":
+      return { stage: "failed", percent: 0, message: error || "执行失败" };
+    case "queued":
+    default:
+      return { stage: "queued", percent: 0, message: "等待执行" };
+  }
+}
+
+function normalizeProgress(rawProgress, status, error) {
+  const fallback = defaultProgressForStatus(status, error);
+  if (!rawProgress || typeof rawProgress !== "object") {
+    return fallback;
+  }
+  const pct = Number(rawProgress.percent);
+  return {
+    stage:
+      typeof rawProgress.stage === "string" && rawProgress.stage.trim()
+        ? rawProgress.stage.trim()
+        : fallback.stage,
+    percent: Number.isFinite(pct) ? Math.max(0, Math.min(100, Math.round(pct))) : fallback.percent,
+    message:
+      typeof rawProgress.message === "string"
+        ? rawProgress.message
+        : fallback.message,
+  };
+}
+
+function normalizeOutputEntry(entry) {
+  if (!entry) return null;
+  const rawPath = typeof entry === "string" ? entry : entry.path;
+  const trimmed = String(rawPath || "").trim();
+  if (!trimmed) return null;
+  const abs = path.resolve(trimmed);
+  let exists = false;
+  let bytes = 0;
+  try {
+    const stat = fs.statSync(abs);
+    if (stat.isFile()) {
+      exists = true;
+      bytes = stat.size;
+    }
+  } catch {
+    exists = false;
+    bytes = Number.isFinite(Number(entry?.bytes)) ? Number(entry.bytes) : 0;
+  }
+  return {
+    path: abs,
+    filename:
+      typeof entry === "object" && entry.filename
+        ? String(entry.filename)
+        : path.basename(abs),
+    mimeType:
+      typeof entry === "object" && entry.mimeType
+        ? String(entry.mimeType)
+        : guessMimeType(abs),
+    exists,
+    bytes,
+  };
+}
+
+function normalizeReferencePaths(referenceImagePath, referenceImagePaths) {
+  const refs = [];
+  if (Array.isArray(referenceImagePaths)) {
+    for (const item of referenceImagePaths) {
+      const s = String(item || "").trim();
+      if (s && !refs.includes(s)) refs.push(s);
+    }
+  }
+  const single = referenceImagePath ? String(referenceImagePath).trim() : "";
+  if (single && !refs.includes(single)) {
+    refs.unshift(single);
+  }
+  return {
+    referenceImagePath: refs[0] || "",
+    referenceImagePaths: refs,
+  };
+}
+
+function normalizeJob(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const mode = raw.mode === "video" ? "video" : "image";
+  const status = VALID_JOB_STATUSES.has(raw.status) ? raw.status : "failed";
+  const error = String(raw.error || "");
+  const refs = normalizeReferencePaths(raw.referenceImagePath, raw.referenceImagePaths);
+  const rawCount = Number(raw.count);
+  const count = Number.isFinite(rawCount) ? Math.max(1, Math.min(4, Math.round(rawCount))) : 1;
+  const rawDuration = Number(raw.duration);
+  const duration = Number.isFinite(rawDuration) && rawDuration > 0 ? Math.round(rawDuration) : 8;
+  const rawCreditsCost = Number(raw.creditsCost);
+  const creditsCost = Number.isFinite(rawCreditsCost) && rawCreditsCost >= 0 ? rawCreditsCost : 0;
+
+  return {
+    id: String(raw.id || ""),
+    mode,
+    prompt: String(raw.prompt || ""),
+    optimizedPrompt: String(raw.optimizedPrompt || ""),
+    model: typeof raw.model === "string" ? raw.model : "",
+    aspectRatio: typeof raw.aspectRatio === "string" && raw.aspectRatio ? raw.aspectRatio : "16:9",
+    duration,
+    resolution:
+      typeof raw.resolution === "string" && raw.resolution ? raw.resolution : "720p",
+    count,
+    referenceImagePath: refs.referenceImagePath,
+    referenceImagePaths: refs.referenceImagePaths,
+    endFramePath: typeof raw.endFramePath === "string" ? raw.endFramePath.trim() : "",
+    projectId: typeof raw.projectId === "string" ? raw.projectId : "",
+    maxCredits:
+      raw.maxCredits !== null &&
+      raw.maxCredits !== undefined &&
+      Number.isFinite(Number(raw.maxCredits)) &&
+      Number(raw.maxCredits) >= 0
+        ? Math.round(Number(raw.maxCredits))
+        : null,
+    autoTranslatePrompt:
+      raw.autoTranslatePrompt !== undefined ? Boolean(raw.autoTranslatePrompt) : true,
+    status,
+    progress: normalizeProgress(raw.progress, status, error),
+    creditsCost,
+    mediaIds: Array.isArray(raw.mediaIds)
+      ? raw.mediaIds.map((m) => String(m || "").trim()).filter(Boolean)
+      : [],
+    outputs: Array.isArray(raw.outputs)
+      ? raw.outputs.map(normalizeOutputEntry).filter(Boolean)
+      : [],
+    error,
+    createdAt: raw.createdAt || new Date().toISOString(),
+    updatedAt: raw.updatedAt || raw.createdAt || new Date().toISOString(),
+  };
+}
+
+export function validateMediaInputPaths({
+  referenceImagePath,
+  referenceImagePaths,
+  endFramePath,
+  mode,
+  aspectRatio,
+} = {}) {
+  if (mode === "video" && aspectRatio !== undefined && aspectRatio !== null && String(aspectRatio).trim() !== "") {
+    const ar = String(aspectRatio).trim();
+    if (ar !== "16:9" && ar !== "9:16") {
+      throw new FlowStoreError(
+        "INVALID_ARGUMENT",
+        `Video mode only supports 16:9 or 9:16 aspect ratio (received "${ar}").`
+      );
+    }
+  }
+
+  const refs = normalizeReferencePaths(referenceImagePath, referenceImagePaths).referenceImagePaths;
+  const resolvedRefs = [];
+
+  for (const p of refs) {
+    if (p.includes("\0")) {
+      throw new FlowStoreError("INVALID_ARGUMENT", "Reference image path contains invalid null byte.");
+    }
+    const abs = path.resolve(p);
+    if (!fs.existsSync(abs)) {
+      throw new FlowStoreError("INVALID_ARGUMENT", `Reference image file not found: ${abs}`);
+    }
+    let stat;
+    try {
+      stat = fs.statSync(abs);
+    } catch (err) {
+      throw new FlowStoreError("INVALID_ARGUMENT", `Cannot inspect reference image: ${abs} (${err.message})`);
+    }
+    if (!stat.isFile()) {
+      throw new FlowStoreError("INVALID_ARGUMENT", `Reference image path is not a regular file: ${abs}`);
+    }
+    const ext = path.extname(abs).toLowerCase();
+    if (!SUPPORTED_MEDIA_INPUT_EXTS.has(ext)) {
+      throw new FlowStoreError(
+        "INVALID_ARGUMENT",
+        `Unsupported reference image extension "${ext || "(none)"}" for ${abs}. Supported: ${[...SUPPORTED_MEDIA_INPUT_EXTS].join(", ")}`
+      );
+    }
+    resolvedRefs.push(abs);
+  }
+
+  let resolvedEndFrame = "";
+  if (endFramePath !== undefined && endFramePath !== null && String(endFramePath).trim() !== "") {
+    const rawEnd = String(endFramePath).trim();
+    if (rawEnd.includes("\0")) {
+      throw new FlowStoreError("INVALID_ARGUMENT", "End frame path contains invalid null byte.");
+    }
+    const absEnd = path.resolve(rawEnd);
+    if (!fs.existsSync(absEnd)) {
+      throw new FlowStoreError("INVALID_ARGUMENT", `End frame file not found: ${absEnd}`);
+    }
+    let stat;
+    try {
+      stat = fs.statSync(absEnd);
+    } catch (err) {
+      throw new FlowStoreError("INVALID_ARGUMENT", `Cannot inspect end frame file: ${absEnd} (${err.message})`);
+    }
+    if (!stat.isFile()) {
+      throw new FlowStoreError("INVALID_ARGUMENT", `End frame path is not a regular file: ${absEnd}`);
+    }
+    const ext = path.extname(absEnd).toLowerCase();
+    if (!SUPPORTED_MEDIA_INPUT_EXTS.has(ext)) {
+      throw new FlowStoreError(
+        "INVALID_ARGUMENT",
+        `Unsupported end frame extension "${ext || "(none)"}" for ${absEnd}.`
+      );
+    }
+    resolvedEndFrame = absEnd;
+  }
+
+  return {
+    referenceImagePath: resolvedRefs[0] || "",
+    referenceImagePaths: resolvedRefs,
+    endFramePath: resolvedEndFrame,
+  };
+}
+
+function buildUniqueDestination(targetPath, fallbackFilename) {
+  let dest = path.resolve(targetPath);
+  try {
+    if (
+      targetPath.endsWith(path.sep) ||
+      (fs.existsSync(dest) && fs.statSync(dest).isDirectory())
+    ) {
+      dest = path.join(dest, fallbackFilename);
+    }
+  } catch {
+    // ignore stat errors for non-existent path
+  }
+
+  if (!fs.existsSync(dest)) {
+    return dest;
+  }
+
+  const dir = path.dirname(dest);
+  const ext = path.extname(dest);
+  const base = path.basename(dest, ext);
+  const stamp = Date.now();
+  let candidate = path.join(dir, `${base}-${stamp}${ext}`);
+  if (fs.existsSync(candidate)) {
+    candidate = path.join(
+      dir,
+      `${base}-${stamp}-${crypto.randomBytes(2).toString("hex")}${ext}`
+    );
+  }
+  return candidate;
+}
+
+export class FlowStore {
+  constructor(dataDir) {
+    this.dataDir = path.resolve(dataDir);
+    this.defaultOutputDir = path.join(this.dataDir, "outputs");
+    this.defaultExportsDir = path.join(this.dataDir, "exports");
+    this.defaultUploadsDir = path.join(this.dataDir, "uploads");
+    this.stateFile = path.join(this.dataDir, "state.json");
+    fs.mkdirSync(this.dataDir, { recursive: true });
+    fs.mkdirSync(this.defaultOutputDir, { recursive: true });
+    fs.mkdirSync(this.defaultUploadsDir, { recursive: true });
+    this._ensureStateFile();
+    this._recoverInterruptedJobs();
+  }
+
+  _defaultState() {
+    return {
+      auth: {
+        status: "unknown",
+        accountHint: "",
+        lastVerifiedAt: null,
+        notes: "尚未在内置浏览器中验证 Google Flow 登录状态",
+      },
+      account: {
+        email: "",
+        displayName: "",
+        credits: null,
+        creditsResetAt: null,
+        recaptchaReady: null,
+        activeProjectId: "",
+        lastSyncedAt: null,
+        lastError: "",
+      },
+      settings: {
+        flowUrl: DEFAULT_FLOW_URL,
+        proxyServer: "",
+        defaultMode: "image",
+        defaultImageModel: DEFAULT_IMAGE_MODEL,
+        defaultVideoModel: DEFAULT_VIDEO_MODEL,
+        defaultAspectRatio: "16:9",
+        defaultDuration: 8,
+        defaultResolution: "720p",
+        defaultCount: 1,
+        maxCreditsPerJob: 100,
+        autoTranslatePrompt: true,
+        outputDir: this.defaultOutputDir,
+      },
+      jobs: [],
+    };
+  }
+
+  _ensureStateFile() {
+    if (!fs.existsSync(this.stateFile)) {
+      this._writeState(this._defaultState());
+    }
+  }
+
+  _recoverInterruptedJobs() {
+    const state = this._readState();
+    let changed = false;
+    const now = new Date().toISOString();
+    const interruptionMessage = "进程重启导致任务中断";
+    for (const job of state.jobs) {
+      if (job.status === "running" || job.status === "queued") {
+        job.status = "failed";
+        job.error = interruptionMessage;
+        job.progress = {
+          stage: "failed",
+          percent: job.progress?.percent ?? 0,
+          message: interruptionMessage,
+        };
+        job.updatedAt = now;
+        changed = true;
+      }
+    }
+    if (changed) {
+      this._writeState(state);
+    }
+  }
+
+  _readState() {
+    try {
+      const raw = fs.readFileSync(this.stateFile, "utf8");
+      const parsed = JSON.parse(raw);
+      const base = this._defaultState();
+      const parsedSettings =
+        parsed && typeof parsed.settings === "object" && parsed.settings ? parsed.settings : {};
+      const parsedAccount =
+        parsed && typeof parsed.account === "object" && parsed.account ? parsed.account : {};
+      const parsedAuth =
+        parsed && typeof parsed.auth === "object" && parsed.auth ? parsed.auth : {};
+
+      return {
+        auth: { ...base.auth, ...parsedAuth },
+        account: { ...base.account, ...parsedAccount },
+        settings: {
+          ...base.settings,
+          ...parsedSettings,
+          outputDir: parsedSettings.outputDir || this.defaultOutputDir,
+        },
+        jobs: Array.isArray(parsed.jobs)
+          ? parsed.jobs.map(normalizeJob).filter((j) => j && j.id)
+          : [],
+      };
+    } catch {
+      const fallback = this._defaultState();
+      this._writeState(fallback);
+      return fallback;
+    }
+  }
+
+  _writeState(state) {
+    const tmp = `${this.stateFile}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
+    try {
+      fs.writeFileSync(tmp, JSON.stringify(state, null, 2), "utf8");
+      fs.renameSync(tmp, this.stateFile);
+    } catch (err) {
+      try {
+        if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+      } catch {
+        // ignore cleanup failure
+      }
+      throw err;
+    }
+  }
+
+  getState() {
+    const state = this._readState();
+    return {
+      ...state,
+      dataDir: this.dataDir,
+      outputDir: state.settings.outputDir || this.defaultOutputDir,
+    };
+  }
+
+  getAccount() {
+    return this._readState().account;
+  }
+
+  updateAccount(patch = {}) {
+    const state = this._readState();
+    const next = { ...state.account };
+    if (patch.email !== undefined) {
+      next.email = String(patch.email || "").trim();
+    }
+    if (patch.displayName !== undefined) {
+      next.displayName = String(patch.displayName || "").trim();
+    }
+    if (patch.credits !== undefined) {
+      if (patch.credits === null) {
+        next.credits = null;
+      } else {
+        const n = Number(patch.credits);
+        if (Number.isFinite(n) && n >= 0) {
+          next.credits = n;
+        }
+      }
+    }
+    if (patch.creditsResetAt !== undefined) {
+      next.creditsResetAt = patch.creditsResetAt ? String(patch.creditsResetAt) : null;
+    }
+    if (patch.recaptchaReady !== undefined) {
+      next.recaptchaReady =
+        patch.recaptchaReady === null ? null : Boolean(patch.recaptchaReady);
+    }
+    if (patch.activeProjectId !== undefined) {
+      next.activeProjectId = String(patch.activeProjectId || "").trim();
+    }
+    if (patch.lastError !== undefined) {
+      next.lastError = String(patch.lastError || "");
+    }
+    if (patch.lastSyncedAt !== undefined) {
+      next.lastSyncedAt = patch.lastSyncedAt ? String(patch.lastSyncedAt) : null;
+    } else {
+      next.lastSyncedAt = new Date().toISOString();
+    }
+
+    state.account = next;
+    this._writeState(state);
+    return this.getState();
+  }
+
+  setAuthStatus({ status, accountHint, notes }) {
+    const state = this._readState();
+    state.auth = {
+      status,
+      accountHint: accountHint !== undefined ? accountHint : state.auth.accountHint,
+      lastVerifiedAt: new Date().toISOString(),
+      notes: notes !== undefined ? notes : state.auth.notes,
+    };
+    this._writeState(state);
+    return this.getState();
+  }
+
+  updateSettings(patch = {}) {
+    const state = this._readState();
+    const next = { ...state.settings };
+    if (patch.flowUrl !== undefined && String(patch.flowUrl).trim()) {
+      next.flowUrl = String(patch.flowUrl).trim();
+    }
+    if (patch.proxyServer !== undefined) {
+      next.proxyServer = String(patch.proxyServer || "").trim();
+    }
+    if (patch.defaultMode === "image" || patch.defaultMode === "video") {
+      next.defaultMode = patch.defaultMode;
+    }
+    if (patch.defaultImageModel !== undefined && String(patch.defaultImageModel).trim()) {
+      next.defaultImageModel = String(patch.defaultImageModel).trim();
+    }
+    if (patch.defaultVideoModel !== undefined && String(patch.defaultVideoModel).trim()) {
+      next.defaultVideoModel = String(patch.defaultVideoModel).trim();
+    }
+    if (patch.defaultAspectRatio !== undefined && String(patch.defaultAspectRatio).trim()) {
+      next.defaultAspectRatio = String(patch.defaultAspectRatio).trim();
+    }
+    if (patch.defaultDuration !== undefined) {
+      const d = Number(patch.defaultDuration);
+      if (Number.isFinite(d) && d > 0) {
+        next.defaultDuration = Math.round(d);
+      }
+    }
+    if (patch.defaultResolution !== undefined && String(patch.defaultResolution).trim()) {
+      next.defaultResolution = String(patch.defaultResolution).trim();
+    }
+    if (patch.defaultCount !== undefined) {
+      const n = Number(patch.defaultCount);
+      if (Number.isFinite(n) && n >= 1 && n <= 4) {
+        next.defaultCount = Math.round(n);
+      }
+    }
+    if (patch.maxCreditsPerJob !== undefined) {
+      const mc = Number(patch.maxCreditsPerJob);
+      if (Number.isFinite(mc) && mc >= 0) {
+        next.maxCreditsPerJob = Math.round(mc);
+      }
+    }
+    if (patch.autoTranslatePrompt !== undefined) {
+      next.autoTranslatePrompt = Boolean(patch.autoTranslatePrompt);
+    }
+    if (patch.outputDir !== undefined && String(patch.outputDir).trim()) {
+      const resolved = path.resolve(String(patch.outputDir).trim());
+      fs.mkdirSync(resolved, { recursive: true });
+      next.outputDir = resolved;
+    }
+    state.settings = next;
+    this._writeState(state);
+    return this.getState();
+  }
+
+  listModels() {
+    return listModels();
+  }
+
+  validateMediaInputPaths(input) {
+    return validateMediaInputPaths(input);
+  }
+
+  getJob(jobId) {
+    const state = this._readState();
+    return state.jobs.find((j) => j.id === jobId) || null;
+  }
+
+  createJob({
+    mode,
+    prompt,
+    optimizedPrompt,
+    model,
+    aspectRatio,
+    duration,
+    resolution,
+    count,
+    referenceImagePath,
+    referenceImagePaths,
+    endFramePath,
+    projectId,
+    maxCredits,
+    autoTranslatePrompt,
+  }) {
+    const state = this._readState();
+    const now = new Date().toISOString();
+    const id = `flow_${Date.now().toString(36)}_${crypto.randomBytes(3).toString("hex")}`;
+    const normalizedMode = mode === "video" ? "video" : "image";
+    const refs = normalizeReferencePaths(referenceImagePath, referenceImagePaths);
+    const defaultModel =
+      normalizedMode === "video"
+        ? state.settings.defaultVideoModel || DEFAULT_VIDEO_MODEL
+        : state.settings.defaultImageModel || DEFAULT_IMAGE_MODEL;
+
+    const job = {
+      id,
+      mode: normalizedMode,
+      prompt: String(prompt || "").trim(),
+      optimizedPrompt: optimizedPrompt ? String(optimizedPrompt).trim() : "",
+      model: model && String(model).trim() ? String(model).trim() : defaultModel,
+      aspectRatio:
+        aspectRatio && String(aspectRatio).trim()
+          ? String(aspectRatio).trim()
+          : state.settings.defaultAspectRatio || "16:9",
+      duration:
+        Number.isFinite(Number(duration)) && Number(duration) > 0
+          ? Math.round(Number(duration))
+          : state.settings.defaultDuration || 8,
+      resolution:
+        resolution && String(resolution).trim()
+          ? String(resolution).trim()
+          : state.settings.defaultResolution || "720p",
+      count: Number.isFinite(Number(count))
+        ? Math.max(1, Math.min(4, Math.round(Number(count))))
+        : state.settings.defaultCount || 1,
+      referenceImagePath: refs.referenceImagePath,
+      referenceImagePaths: refs.referenceImagePaths,
+      endFramePath: endFramePath ? String(endFramePath).trim() : "",
+      projectId: projectId ? String(projectId).trim() : "",
+      maxCredits:
+        maxCredits !== null &&
+        maxCredits !== undefined &&
+        Number.isFinite(Number(maxCredits)) &&
+        Number(maxCredits) >= 0
+          ? Math.round(Number(maxCredits))
+          : null,
+      autoTranslatePrompt:
+        autoTranslatePrompt !== undefined
+          ? Boolean(autoTranslatePrompt)
+          : state.settings.autoTranslatePrompt,
+      status: "queued",
+      progress: {
+        stage: "queued",
+        percent: 0,
+        message: "等待执行",
+      },
+      creditsCost: 0,
+      mediaIds: [],
+      outputs: [],
+      error: "",
+      createdAt: now,
+      updatedAt: now,
+    };
+    state.jobs.unshift(job);
+    if (state.jobs.length > 100) {
+      state.jobs = state.jobs.slice(0, 100);
+    }
+    this._writeState(state);
+    return { job, state: this.getState() };
+  }
+
+  updateJob({
+    jobId,
+    status,
+    optimizedPrompt,
+    outputPaths,
+    outputs,
+    error,
+    progress,
+    creditsCost,
+    mediaIds,
+    projectId,
+    model,
+  }) {
+    const state = this._readState();
+    const job = state.jobs.find((j) => j.id === jobId);
+    if (!job) {
+      throw new FlowStoreError("NOT_FOUND", `Job not found: ${jobId}`);
+    }
+    if (status !== undefined) {
+      if (!VALID_JOB_STATUSES.has(status)) {
+        throw new FlowStoreError("INVALID_ARGUMENT", `Invalid job status: ${status}`);
+      }
+      job.status = status;
+    }
+    if (optimizedPrompt !== undefined) {
+      job.optimizedPrompt = String(optimizedPrompt);
+    }
+    if (model !== undefined) {
+      job.model = String(model || "");
+    }
+    if (projectId !== undefined) {
+      job.projectId = String(projectId || "");
+    }
+    if (creditsCost !== undefined) {
+      const c = Number(creditsCost);
+      if (Number.isFinite(c) && c >= 0) {
+        job.creditsCost = c;
+      }
+    }
+    if (Array.isArray(mediaIds)) {
+      job.mediaIds = mediaIds.map((m) => String(m || "").trim()).filter(Boolean);
+    }
+    if (Array.isArray(outputPaths)) {
+      job.outputs = outputPaths
+        .map((p) => normalizeOutputEntry(p))
+        .filter(Boolean);
+    } else if (Array.isArray(outputs)) {
+      job.outputs = outputs
+        .map((o) => normalizeOutputEntry(o))
+        .filter(Boolean);
+    }
+    if (error !== undefined) {
+      job.error = String(error || "");
+    }
+    if (progress !== undefined && progress && typeof progress === "object") {
+      job.progress = normalizeProgress(
+        { ...job.progress, ...progress },
+        job.status,
+        job.error
+      );
+    } else if (status !== undefined) {
+      if (status === "completed") {
+        job.progress = { stage: "completed", percent: 100, message: "已完成" };
+      } else if (status === "failed") {
+        job.progress = {
+          stage: "failed",
+          percent: job.progress?.percent ?? 0,
+          message: job.error || "执行失败",
+        };
+      } else if (status === "cancelled") {
+        job.progress = {
+          stage: "failed",
+          percent: job.progress?.percent ?? 0,
+          message: job.error || "已取消",
+        };
+      } else if (status === "running" && job.progress?.stage === "queued") {
+        job.progress = { stage: "preparing", percent: 5, message: "正在执行" };
+      }
+    }
+
+    job.updatedAt = new Date().toISOString();
+    this._writeState(state);
+    return { job, state: this.getState() };
+  }
+
+  setJobProgress(jobId, { stage, percent, message }) {
+    return this.updateJob({
+      jobId,
+      progress: { stage, percent, message },
+    });
+  }
+
+  cancelJob(jobId, reason = "任务已取消") {
+    const state = this._readState();
+    const job = state.jobs.find((j) => j.id === jobId);
+    if (!job) {
+      throw new FlowStoreError("NOT_FOUND", `Job not found: ${jobId}`);
+    }
+    if (job.status === "completed" || job.status === "failed" || job.status === "cancelled") {
+      return {
+        cancelled: false,
+        alreadyTerminal: true,
+        job,
+        state: this.getState(),
+      };
+    }
+    job.status = "cancelled";
+    job.error = String(reason || "任务已取消");
+    job.progress = {
+      stage: "failed",
+      percent: job.progress?.percent ?? 0,
+      message: job.error,
+    };
+    job.updatedAt = new Date().toISOString();
+    this._writeState(state);
+    return {
+      cancelled: true,
+      alreadyTerminal: false,
+      job,
+      state: this.getState(),
+    };
+  }
+
+  _isOutputReferenced(jobs, target, targetReal) {
+    return jobs.some(
+      (j) =>
+        Array.isArray(j.outputs) &&
+        j.outputs.some((o) => {
+          if (!o || !o.path) return false;
+          const recResolved = path.resolve(o.path);
+          if (recResolved === target) return true;
+          if (targetReal) {
+            try {
+              if (fs.existsSync(recResolved) && fs.realpathSync(recResolved) === targetReal) {
+                return true;
+              }
+            } catch {
+              // ignore broken symlink or permission error
+            }
+          }
+          return false;
+        })
+    );
+  }
+
+  _unlinkIfUnreferencedRegularFile(jobs, rawPath) {
+    if (!rawPath) return false;
+    const target = path.resolve(rawPath);
+    if (!fs.existsSync(target)) {
+      return false;
+    }
+    let lstat;
+    try {
+      lstat = fs.lstatSync(target);
+    } catch {
+      return false;
+    }
+    if (!lstat.isFile()) {
+      return false;
+    }
+    let targetReal = null;
+    try {
+      targetReal = fs.realpathSync(target);
+    } catch {
+      targetReal = null;
+    }
+    if (this._isOutputReferenced(jobs, target, targetReal)) {
+      return false;
+    }
+    try {
+      fs.unlinkSync(target);
+      return true;
+    } catch (err) {
+      if (err && err.code === "ENOENT") {
+        return false;
+      }
+      throw err;
+    }
+  }
+
+  deleteJob(jobId, opts = {}) {
+    const deleteFiles = Boolean(opts && typeof opts === "object" && opts.deleteFiles);
+    const state = this._readState();
+    const removedJobs = state.jobs.filter((j) => j.id === jobId);
+    const before = state.jobs.length;
+    state.jobs = state.jobs.filter((j) => j.id !== jobId);
+    const deleted = state.jobs.length < before;
+    this._writeState(state);
+
+    const deletedFiles = [];
+    if (deleted && deleteFiles) {
+      const seenTargets = new Set();
+      for (const job of removedJobs) {
+        if (!Array.isArray(job.outputs)) continue;
+        for (const out of job.outputs) {
+          if (!out || !out.path) continue;
+          const resolved = path.resolve(out.path);
+          if (seenTargets.has(resolved)) continue;
+          seenTargets.add(resolved);
+          if (this._unlinkIfUnreferencedRegularFile(state.jobs, resolved)) {
+            deletedFiles.push(resolved);
+          }
+        }
+      }
+    }
+
+    if (deleteFiles) {
+      return { deleted, deletedFiles, state: this.getState() };
+    }
+    return { deleted, state: this.getState() };
+  }
+
+  deleteMedia({ path: filePath, jobId, deleteFile = true } = {}) {
+    if (typeof filePath !== "string" || !filePath.trim() || filePath.includes("\0")) {
+      throw new FlowStoreError("ACCESS_DENIED", "Access denied: invalid file path");
+    }
+
+    const state = this._readState();
+    const target = path.resolve(filePath.trim());
+
+    let targetReal = null;
+    try {
+      if (fs.existsSync(target)) {
+        targetReal = fs.realpathSync(target);
+      }
+    } catch {
+      targetReal = null;
+    }
+
+    const matchesEntry = (o) => Boolean(o && o.path && path.resolve(o.path) === target);
+
+    let removedJob = false;
+    const now = new Date().toISOString();
+
+    if (jobId !== undefined && jobId !== null && String(jobId).trim() !== "") {
+      const targetJobId = String(jobId).trim();
+      const job = state.jobs.find((j) => j.id === targetJobId);
+      if (!job) {
+        throw new FlowStoreError("NOT_FOUND", `Job not found: ${targetJobId}`);
+      }
+      const hasMatch = Array.isArray(job.outputs) && job.outputs.some(matchesEntry);
+      if (!hasMatch) {
+        throw new FlowStoreError(
+          "ACCESS_DENIED",
+          "Access denied: file is not a recorded Flow output"
+        );
+      }
+      job.outputs = job.outputs.filter((o) => !matchesEntry(o));
+      job.updatedAt = now;
+      if (job.status === "completed" && job.outputs.length === 0) {
+        state.jobs = state.jobs.filter((j) => j.id !== targetJobId);
+        removedJob = true;
+      }
+    } else {
+      const hasAnyMatch = state.jobs.some(
+        (j) => Array.isArray(j.outputs) && j.outputs.some(matchesEntry)
+      );
+      if (!hasAnyMatch) {
+        throw new FlowStoreError(
+          "ACCESS_DENIED",
+          "Access denied: file is not a recorded Flow output"
+        );
+      }
+      const nextJobs = [];
+      for (const job of state.jobs) {
+        if (Array.isArray(job.outputs) && job.outputs.some(matchesEntry)) {
+          job.outputs = job.outputs.filter((o) => !matchesEntry(o));
+          job.updatedAt = now;
+          if (job.status === "completed" && job.outputs.length === 0) {
+            removedJob = true;
+            continue;
+          }
+        }
+        nextJobs.push(job);
+      }
+      state.jobs = nextJobs;
+    }
+
+    this._writeState(state);
+
+    let deletedFile = false;
+    if (deleteFile !== false && fs.existsSync(target)) {
+      let lstat = null;
+      try {
+        lstat = fs.lstatSync(target);
+      } catch {
+        lstat = null;
+      }
+      if (lstat && lstat.isFile()) {
+        let currentReal = targetReal;
+        try {
+          currentReal = fs.realpathSync(target);
+        } catch {
+          currentReal = targetReal;
+        }
+        if (!this._isOutputReferenced(state.jobs, target, currentReal)) {
+          fs.unlinkSync(target);
+          deletedFile = true;
+        }
+      }
+    }
+
+    return {
+      ok: true,
+      deleted: true,
+      deletedFile,
+      removedJob,
+      state: this.getState(),
+    };
+  }
+
+  saveUploadedReference({ filename, mimeType, dataBase64 } = {}) {
+    if (typeof filename !== "string" || !filename.trim() || filename.includes("\0")) {
+      throw new FlowStoreError("INVALID_ARGUMENT", "Invalid filename for uploaded reference.");
+    }
+    const trimmedFilename = filename.trim();
+    if (trimmedFilename.length > 200) {
+      throw new FlowStoreError("INVALID_ARGUMENT", "Filename exceeds 200 characters.");
+    }
+    if (typeof dataBase64 !== "string" || !dataBase64.trim()) {
+      throw new FlowStoreError("INVALID_ARGUMENT", "Empty base64 payload.");
+    }
+
+    let rawPayload = dataBase64.trim();
+    let dataUrlMime = "";
+    const dataUrlMatch = rawPayload.match(/^data:([^;]+);base64,(.*)$/is);
+    if (dataUrlMatch) {
+      dataUrlMime = String(dataUrlMatch[1] || "").trim().toLowerCase();
+      rawPayload = dataUrlMatch[2];
+    } else if (/^data:/i.test(rawPayload)) {
+      throw new FlowStoreError(
+        "INVALID_ARGUMENT",
+        "Invalid data URL format; expected base64 encoding."
+      );
+    }
+
+    const cleanB64 = rawPayload.replace(/\s+/g, "");
+    if (!cleanB64) {
+      throw new FlowStoreError("INVALID_ARGUMENT", "Empty base64 payload.");
+    }
+    if (cleanB64.length > UPLOAD_MAX_BASE64_CHARS) {
+      throw new FlowStoreError(
+        "INVALID_ARGUMENT",
+        `Encoded payload exceeds maximum allowed size (${UPLOAD_MAX_BASE64_CHARS} chars).`
+      );
+    }
+    if (cleanB64.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(cleanB64)) {
+      throw new FlowStoreError("INVALID_ARGUMENT", "Invalid base64 payload.");
+    }
+
+    const buf = Buffer.from(cleanB64, "base64");
+    if (buf.length < 1 || buf.length > UPLOAD_MAX_BYTES) {
+      throw new FlowStoreError(
+        "INVALID_ARGUMENT",
+        `Decoded media size must be between 1 byte and ${UPLOAD_MAX_BYTES} bytes (got ${buf.length}).`
+      );
+    }
+
+    const baseRaw = path.basename(trimmedFilename.replace(/\\/g, "/"));
+    const rawExt = path.extname(baseRaw).toLowerCase();
+    let ext = "";
+    if (rawExt !== "") {
+      if (!SUPPORTED_MEDIA_INPUT_EXTS.has(rawExt)) {
+        throw new FlowStoreError(
+          "INVALID_ARGUMENT",
+          `Unsupported uploaded reference extension "${rawExt}". Supported: ${[...SUPPORTED_MEDIA_INPUT_EXTS].join(", ")}`
+        );
+      }
+      ext = rawExt;
+    } else {
+      const effectiveMime = String(mimeType || dataUrlMime || "")
+        .trim()
+        .toLowerCase()
+        .split(";")[0];
+      ext = EXT_BY_IMAGE_MIME[effectiveMime] || "";
+      if (!ext || !SUPPORTED_MEDIA_INPUT_EXTS.has(ext)) {
+        throw new FlowStoreError(
+          "INVALID_ARGUMENT",
+          `Cannot determine supported image extension from filename or mimeType (${effectiveMime || "none"}).`
+        );
+      }
+    }
+
+    const stemRaw = rawExt ? baseRaw.slice(0, baseRaw.length - rawExt.length) : baseRaw;
+    let safeStem = stemRaw.replace(/[^a-zA-Z0-9._-]/g, "_").replace(/^\.+/, "");
+    if (!safeStem) {
+      safeStem = "upload";
+    }
+    safeStem = safeStem.slice(0, 80);
+
+    const prefix = `${Date.now().toString(36)}_${crypto.randomBytes(4).toString("hex")}`;
+    const finalFilename = `${prefix}_${safeStem}${ext}`;
+
+    fs.mkdirSync(this.defaultUploadsDir, { recursive: true });
+    const destPath = path.resolve(this.defaultUploadsDir, finalFilename);
+    const uploadsPrefix = this.defaultUploadsDir.endsWith(path.sep)
+      ? this.defaultUploadsDir
+      : this.defaultUploadsDir + path.sep;
+    if (!destPath.startsWith(uploadsPrefix)) {
+      throw new FlowStoreError("ACCESS_DENIED", "Access denied: invalid upload destination.");
+    }
+
+    fs.writeFileSync(destPath, buf);
+
+    return {
+      ok: true,
+      path: destPath,
+      filename: finalFilename,
+      mimeType: guessMimeType(destPath),
+      bytes: buf.length,
+    };
+  }
+
+  _assertRecordedOutput(filePath) {
+    if (typeof filePath !== "string" || !filePath.trim() || filePath.includes("\0")) {
+      throw new FlowStoreError("ACCESS_DENIED", "Access denied: invalid file path");
+    }
+    const state = this._readState();
+    const target = path.resolve(filePath.trim());
+
+    let targetReal = null;
+    try {
+      if (fs.existsSync(target)) {
+        targetReal = fs.realpathSync(target);
+      }
+    } catch {
+      targetReal = null;
+    }
+
+    const recorded = state.jobs.some(
+      (j) =>
+        Array.isArray(j.outputs) &&
+        j.outputs.some((o) => {
+          if (!o || !o.path) return false;
+          const recResolved = path.resolve(o.path);
+          if (recResolved === target) {
+            if (!targetReal) return true;
+            try {
+              const recReal = fs.existsSync(recResolved) ? fs.realpathSync(recResolved) : null;
+              return recReal === targetReal;
+            } catch {
+              return false;
+            }
+          }
+          return false;
+        })
+    );
+
+    if (!recorded) {
+      throw new FlowStoreError(
+        "ACCESS_DENIED",
+        "Access denied: file is not a recorded Flow output"
+      );
+    }
+
+    if (!fs.existsSync(target)) {
+      throw new FlowStoreError("NOT_FOUND", `File not found: ${target}`);
+    }
+
+    const stat = fs.statSync(target);
+    if (!stat.isFile()) {
+      throw new FlowStoreError("ACCESS_DENIED", `Target is not a regular file: ${target}`);
+    }
+
+    return {
+      target,
+      realTarget: targetReal || target,
+      stat,
+    };
+  }
+
+  readRecordedMediaPreview(input) {
+    const opts =
+      typeof input === "string"
+        ? { path: input, includeVideoDataUrl: false }
+        : input && typeof input === "object"
+          ? input
+          : {};
+    const filePath = opts.path;
+    const includeVideoDataUrl = Boolean(opts.includeVideoDataUrl);
+
+    const { target, realTarget, stat } = this._assertRecordedOutput(filePath);
+    const mimeType = guessMimeType(target);
+    const filename = path.basename(target);
+
+    if (mimeType.startsWith("image/")) {
+      if (stat.size > IMAGE_PREVIEW_MAX_BYTES) {
+        return {
+          path: target,
+          filename,
+          mimeType,
+          size: stat.size,
+          previewable: false,
+          dataUrl: null,
+          reason: "Image larger than 4 MiB; open in side pane instead",
+        };
+      }
+      const buf = fs.readFileSync(realTarget);
+      return {
+        path: target,
+        filename,
+        mimeType,
+        size: stat.size,
+        previewable: true,
+        dataUrl: `data:${mimeType};base64,${buf.toString("base64")}`,
+      };
+    }
+
+    if (mimeType.startsWith("video/")) {
+      if (!includeVideoDataUrl) {
+        return {
+          path: target,
+          filename,
+          mimeType,
+          size: stat.size,
+          previewable: false,
+          dataUrl: null,
+        };
+      }
+      if (stat.size > VIDEO_PREVIEW_MAX_BYTES) {
+        return {
+          path: target,
+          filename,
+          mimeType,
+          size: stat.size,
+          previewable: false,
+          dataUrl: null,
+          reason: "Video larger than 8 MiB; open in side pane instead",
+        };
+      }
+      const buf = fs.readFileSync(realTarget);
+      return {
+        path: target,
+        filename,
+        mimeType,
+        size: stat.size,
+        previewable: true,
+        dataUrl: `data:${mimeType};base64,${buf.toString("base64")}`,
+      };
+    }
+
+    return {
+      path: target,
+      filename,
+      mimeType,
+      size: stat.size,
+      previewable: false,
+      dataUrl: null,
+    };
+  }
+
+  saveMediaCopy({ sourcePath, targetPath } = {}) {
+    const { realTarget, stat } = this._assertRecordedOutput(sourcePath);
+    const baseFilename = path.basename(realTarget);
+
+    if (targetPath !== undefined && targetPath !== null && String(targetPath).trim() !== "") {
+      const rawTarget = String(targetPath).trim();
+      if (rawTarget.includes("\0")) {
+        throw new FlowStoreError("INVALID_ARGUMENT", "Target path contains invalid null byte");
+      }
+      const dest = buildUniqueDestination(rawTarget, baseFilename);
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.copyFileSync(realTarget, dest);
+      return {
+        ok: true,
+        savedPath: dest,
+        filename: path.basename(dest),
+        bytes: stat.size,
+      };
+    }
+
+    const downloadsDir = path.join(os.homedir(), "Downloads");
+    try {
+      fs.mkdirSync(downloadsDir, { recursive: true });
+      const dest = buildUniqueDestination(path.join(downloadsDir, baseFilename), baseFilename);
+      fs.copyFileSync(realTarget, dest);
+      return {
+        ok: true,
+        savedPath: dest,
+        filename: path.basename(dest),
+        bytes: stat.size,
+      };
+    } catch {
+      fs.mkdirSync(this.defaultExportsDir, { recursive: true });
+      const fallbackDest = buildUniqueDestination(
+        path.join(this.defaultExportsDir, baseFilename),
+        baseFilename
+      );
+      fs.copyFileSync(realTarget, fallbackDest);
+      return {
+        ok: true,
+        savedPath: fallbackDest,
+        filename: path.basename(fallbackDest),
+        bytes: stat.size,
+      };
+    }
+  }
+}
