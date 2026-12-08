@@ -70,7 +70,7 @@ export const VIDEO_MODELS = [
     isDefault: true,
     aspectRatios: ["16:9", "9:16"],
     resolutions: ["720p", "360p"],
-    durations: [8],
+    durations: [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
     maxCount: 4,
     capabilities: ["t2v", "i2v", "frames", "ingredients"],
   },
@@ -81,7 +81,7 @@ export const VIDEO_MODELS = [
     isDefault: false,
     aspectRatios: ["16:9", "9:16"],
     resolutions: ["720p", "360p"],
-    durations: [8],
+    durations: [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
     maxCount: 4,
     capabilities: ["t2v", "i2v", "frames", "ingredients"],
   },
@@ -92,7 +92,7 @@ export const VIDEO_MODELS = [
     isDefault: false,
     aspectRatios: ["16:9", "9:16"],
     resolutions: ["720p", "360p"],
-    durations: [8],
+    durations: [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
     maxCount: 4,
     capabilities: ["t2v", "i2v", "frames", "ingredients"],
   },
@@ -103,7 +103,7 @@ export const VIDEO_MODELS = [
     isDefault: false,
     aspectRatios: ["16:9", "9:16"],
     resolutions: ["720p", "360p"],
-    durations: [8],
+    durations: [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
     maxCount: 4,
     capabilities: ["t2v", "i2v", "frames", "ingredients"],
   },
@@ -114,7 +114,7 @@ export const VIDEO_MODELS = [
     isDefault: false,
     aspectRatios: ["16:9", "9:16"],
     resolutions: ["720p", "360p"],
-    durations: [8],
+    durations: [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
     maxCount: 4,
     capabilities: ["t2v", "i2v", "frames", "ingredients"],
   },
@@ -260,7 +260,10 @@ function normalizeJob(raw) {
   const rawCount = Number(raw.count);
   const count = Number.isFinite(rawCount) ? Math.max(1, Math.min(4, Math.round(rawCount))) : 1;
   const rawDuration = Number(raw.duration);
-  const duration = Number.isFinite(rawDuration) && rawDuration > 0 ? Math.round(rawDuration) : 8;
+  const duration =
+    Number.isFinite(rawDuration) && rawDuration > 0
+      ? Math.max(3, Math.min(15, Math.round(rawDuration)))
+      : 8;
   const rawCreditsCost = Number(raw.creditsCost);
   const creditsCost = Number.isFinite(rawCreditsCost) && rawCreditsCost >= 0 ? rawCreditsCost : 0;
 
@@ -446,6 +449,7 @@ export class FlowStore {
         creditsResetAt: null,
         recaptchaReady: null,
         activeProjectId: "",
+        activeProjectTitle: "",
         lastSyncedAt: null,
         lastError: "",
       },
@@ -583,6 +587,9 @@ export class FlowStore {
     }
     if (patch.activeProjectId !== undefined) {
       next.activeProjectId = String(patch.activeProjectId || "").trim();
+    }
+    if (patch.activeProjectTitle !== undefined) {
+      next.activeProjectTitle = String(patch.activeProjectTitle || "").trim();
     }
     if (patch.lastError !== undefined) {
       next.lastError = String(patch.lastError || "");

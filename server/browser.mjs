@@ -1098,6 +1098,8 @@ export class FlowBrowserManager {
     if (projects.length > 0 && (!activeProjectId || !projects.some((p) => p.id === activeProjectId))) {
       activeProjectId = projects[0].id;
     }
+    const activeProject = projects.find((p) => p.id === activeProjectId);
+    const activeProjectTitle = activeProject?.title || currentAccount.activeProjectTitle || "";
 
     // Only evaluate recaptchaReady when explicitly inspecting a /project/<id> route
     let recaptchaReady = currentAccount.recaptchaReady;
@@ -1127,6 +1129,7 @@ export class FlowBrowserManager {
       credits,
       creditsResetAt,
       activeProjectId,
+      activeProjectTitle,
       recaptchaReady,
       lastError: "",
     });

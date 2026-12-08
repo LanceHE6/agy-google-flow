@@ -718,7 +718,9 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
       // Switch to video mode inside params popover & verify resolution/duration controls fit cleanly
       await frame.locator("#mode-video").click();
       await frame.locator("[data-select-resolution='720p']").waitFor({ state: "visible" });
-      await frame.locator("[data-select-duration='8']").waitFor({ state: "visible" });
+      await frame.locator("#duration-slider").waitFor({ state: "visible" });
+      assert.equal(await frame.locator("#duration-slider").getAttribute("min"), "3");
+      assert.equal(await frame.locator("#duration-slider").getAttribute("max"), "15");
       {
         const inv = await inspectFrameInvariants(contentFrame);
         assert.equal(inv.overflowX, false, `${vp.width}x${vp.height} video params popover caused overflow`);
@@ -961,7 +963,9 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
 
     await frame.locator("#mode-video").click();
     assert.equal(await frame.locator("#ratio-select").inputValue(), "16:9");
-    await frame.locator("[data-select-duration='8']").waitFor({ state: "visible" });
+    await frame.locator("#duration-slider").waitFor({ state: "visible" });
+    await frame.locator("#duration-slider").fill("12");
+    await frame.locator("#duration-slider-value").getByText("12s").waitFor({ state: "visible" });
     await frame.locator("[data-select-resolution='720p']").waitFor({ state: "visible" });
     await frame.locator("#btn-popover-params").click();
 

@@ -180,6 +180,8 @@ let busySettings = false;
 let busyUpload = false;
 
 let bannerMessage = null; // { text: string, level: "info" | "warn" | "err" }
+let toastTimer = null;
+let knownJobStatuses = new Map();
 let dismissedStateSignature = "";
 let dismissedNoticeText = "";
 
@@ -405,6 +407,10 @@ function switchMode(nextMode) {
 }
 
 function setBanner(text, level = "info") {
+  if (toastTimer) {
+    clearTimeout(toastTimer);
+    toastTimer = null;
+  }
   if (!text) {
     bannerMessage = null;
     renderAlert();
@@ -412,6 +418,19 @@ function setBanner(text, level = "info") {
   }
   bannerMessage = { text: String(text), level };
   renderAlert();
+  if (level === "info" || level === "ok") {
+    toastTimer = setTimeout(() => {
+      bannerMessage = null;
+      toastTimer = null;
+      renderAlert();
+    }, 3800);
+  } else if (level === "warn") {
+    toastTimer = setTimeout(() => {
+      bannerMessage = null;
+      toastTimer = null;
+      renderAlert();
+    }, 6000);
+  }
 }
 
 function getStateAlertInfo() {
@@ -531,6 +550,7 @@ function applyIncomingState(data) {
     data = data.state;
   }
   const prevAuthDrawer = showAuthDrawer;
+  const prevStatusSnapshot = new Map(knownJobStatuses);
   state = {
     ...state,
     ...data,
@@ -540,6 +560,33 @@ function applyIncomingState(data) {
     jobs: Array.isArray(data.jobs) ? data.jobs : state.jobs,
     models: data.models || state.models,
   };
+
+  // Detect active job completion/failure transitions and surface live Toast feedback
+  const nextStatusMap = new Map();
+  let transitionToast = null;
+  for (const job of state.jobs || []) {
+    nextStatusMap.set(job.id, job.status);
+    const oldStatus = prevStatusSnapshot.get(job.id);
+    if (oldStatus === "queued" || oldStatus === "running") {
+      if (job.status === "completed") {
+        transitionToast = {
+          text: `${job.mode === "video" ? "视频" : "图片"}生成完成，已保存至画廊`,
+          level: "ok",
+        };
+      } else if (job.status === "failed") {
+        transitionToast = {
+          text: `生成失败：${job.error || "请查看任务详情"}`,
+          level: "err",
+        };
+      } else if (job.status === "cancelled") {
+        transitionToast = { text: `任务 ${job.id} 已取消`, level: "warn" };
+      }
+    }
+  }
+  knownJobStatuses = nextStatusMap;
+  if (transitionToast) {
+    setBanner(transitionToast.text, transitionToast.level);
+  }
 
   if (data.focusJobId) {
     maybeResetFilterForFocusJob(data.focusJobId);
@@ -1539,7 +1586,9 @@ function renderSidebar() {
   const isHidden = narrow ? !sidebarOpenNarrow : sidebarCollapsedWide;
 
   const outDirSummary = state.outputDir || state.settings?.outputDir || "默认目录";
-  const projectSummary = state.account?.activeProjectId || "";
+  const projectId = state.account?.activeProjectId || "";
+  const projectTitle = state.account?.activeProjectTitle || "";
+  const projectTooltip = projectTitle && projectId ? `${projectTitle} (${projectId})` : projectTitle || projectId;
 
   slot.innerHTML = `
     ${narrow && sidebarOpenNarrow ? `<div class="sidebar-backdrop" id="sidebar-backdrop"></div>` : ""}
@@ -1577,11 +1626,20 @@ function renderSidebar() {
 
       <div class="sidebar-footer">
         ${
-          projectSummary
+          projectId || projectTitle
             ? `
               <div class="sidebar-meta-box">
                 <span class="sidebar-meta-title">当前项目</span>
-                <span class="sidebar-meta-val" title="${escapeHtml(projectSummary)}">${escapeHtml(projectSummary)}</span>
+                ${
+                  projectTitle
+                    ? `<span class="sidebar-meta-name" title="${escapeHtml(projectTooltip)}">${escapeHtml(projectTitle)}</span>`
+                    : ""
+                }
+                ${
+                  projectId
+                    ? `<span class="sidebar-meta-val" title="${escapeHtml(projectTooltip)}">${escapeHtml(projectId)}</span>`
+                    : ""
+                }
               </div>
             `
             : ""
@@ -1589,12 +1647,12 @@ function renderSidebar() {
         <div class="sidebar-meta-box">
           <div class="row-between">
             <span class="sidebar-meta-title">输出目录</span>
-            <button class="btn btn-xs" id="btn-sidebar-browse-outdir" type="button">浏览</button>
+            <button class="btn btn-xs btn-tinted" id="btn-sidebar-browse-outdir" type="button">浏览</button>
           </div>
           <span class="sidebar-meta-val" title="${escapeHtml(outDirSummary)}">${escapeHtml(outDirSummary)}</span>
         </div>
         <div class="sidebar-quick-actions">
-          <button class="btn btn-xs" id="btn-sidebar-settings" type="button">工作台设置</button>
+          <button class="btn btn-xs btn-tinted" id="btn-sidebar-settings" type="button">工作台设置</button>
         </div>
       </div>
     </aside>
@@ -2254,19 +2312,34 @@ function renderPopoverContent(models, ratios) {
           draft.mode === "video"
             ? `
               <div class="flow-sub-section">
-                <div class="flow-sub-label">分辨率与时长</div>
-                <div class="flow-inline-segments">
-                  <div class="flow-seg-bar" role="group" aria-label="输出分辨率">
-                    ${["720p", "360p"]
-                      .map(
-                        (res) =>
-                          `<button class="flow-seg-btn ${draft.resolution === res ? "active" : ""}" data-select-resolution="${res}" type="button">${res}</button>`
-                      )
-                      .join("")}
-                  </div>
-                  <div class="flow-seg-bar" role="group" aria-label="视频时长">
-                    <button class="flow-seg-btn ${draft.duration === "8" ? "active" : ""}" data-select-duration="8" type="button">8s</button>
-                  </div>
+                <div class="flow-sub-label">输出分辨率</div>
+                <div class="flow-seg-bar" role="group" aria-label="输出分辨率">
+                  ${["720p", "360p"]
+                    .map(
+                      (res) =>
+                        `<button class="flow-seg-btn ${draft.resolution === res ? "active" : ""}" data-select-resolution="${res}" type="button">${res}</button>`
+                    )
+                    .join("")}
+                </div>
+              </div>
+              <div class="flow-sub-section">
+                <div class="flow-slider-header">
+                  <span class="flow-sub-label">视频时长</span>
+                  <span class="flow-slider-value" id="duration-slider-value">${escapeHtml(draft.duration)}s</span>
+                </div>
+                <div class="flow-slider-wrap">
+                  <span class="flow-slider-bound">3s</span>
+                  <input
+                    id="duration-slider"
+                    class="flow-range-slider"
+                    type="range"
+                    min="3"
+                    max="15"
+                    step="1"
+                    value="${escapeHtml(draft.duration)}"
+                    aria-label="视频时长"
+                  />
+                  <span class="flow-slider-bound">15s</span>
                 </div>
               </div>
             `
@@ -2600,11 +2673,13 @@ function renderComposer() {
     });
   });
 
-  slot.querySelectorAll("[data-select-duration]").forEach((el) => {
-    el.addEventListener("click", () => {
-      draft.duration = el.getAttribute("data-select-duration") || draft.duration;
-      renderComposer();
-    });
+  document.getElementById("duration-slider")?.addEventListener("input", (e) => {
+    const val = Math.max(3, Math.min(15, Math.round(Number(e.target.value) || 8)));
+    draft.duration = String(val);
+    const valEl = document.getElementById("duration-slider-value");
+    if (valEl) valEl.textContent = `${val}s`;
+    const footEl = document.querySelector(".flow-popover-foot");
+    if (footEl) footEl.textContent = estimateCreditsHint();
   });
 
   // Reference upload & path bindings
@@ -2831,7 +2906,7 @@ function renderSettingsDrawer() {
               <label for="cfg-outdir">输出目录</label>
               <div class="ref-input-row">
                 <input id="cfg-outdir" type="text" value="${escapeHtml(draftSettings.outputDir)}" />
-                <button class="btn btn-sm" id="btn-browse-outdir" type="button">浏览…</button>
+                <button class="btn btn-sm btn-tinted" id="btn-browse-outdir" type="button">浏览…</button>
               </div>
             </div>
             <div class="field">
