@@ -224,7 +224,10 @@ async function inspectFrameInvariants(frame) {
       ".studio-topbar button",
       ".narrow-filter-bar button",
       ".composer-top-row button",
+      ".composer-bar button",
       ".composer-footer button",
+      ".media-actions button",
+      ".job-card-actions button",
       ".lightbox-footer button",
     ];
     const overlaps = [];
@@ -1723,6 +1726,733 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
 
       assert.ok(contrastRatio >= 4.5, `Light-theme --accent on --accent-soft contrast must be >= 4.5 (got ${contrastRatio.toFixed(2)})`);
       await context.close();
+    }
+  });
+
+  // 9. Milestone 3 Regressions: Dual-theme WCAG AA contrast, Escape modal stacking, Lightbox Prev/Next & Keyboard Nav, Enter submission, Narrow/Wide layout invariants
+  await t.test("Milestone 3 regressions: dual-theme WCAG AA contrast, modal Escape stacking, Lightbox Prev/Next, Enter submit, layout invariants", async () => {
+    // 9a. Dark & Light WCAG AA contrast (>= 4.5:1) across --fg-3, --credits-fg, .btn-primary, .badge-accent, .btn-secondary, .composer-ref-badge
+    {
+      const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+      const page = await context.newPage();
+      const errors = [];
+      page.on("console", (msg) => {
+        if (msg.type() === "error") errors.push(`console.error: ${msg.text()}`);
+      });
+      page.on("pageerror", (err) => errors.push(`pageerror: ${err.message}`));
+
+      await page.goto(server.url);
+      await page.exposeFunction("__handleToolCall", (name, args) => {
+        if (name === "get_state") {
+          return {
+            content: [{ type: "text", text: "ok" }],
+            structuredContent: {
+              auth: { status: "logged_in", accountHint: "hycerlance@gmail.com" },
+              account: { email: "hycerlance@gmail.com", credits: 1050, recaptchaReady: true },
+              jobs: [
+                {
+                  id: "job_m3_run",
+                  mode: "image",
+                  prompt: "对比度检测进行中任务",
+                  model: "Nano Banana 2.1",
+                  aspectRatio: "16:9",
+                  count: 1,
+                  status: "running",
+                  progress: { stage: "generating", percent: 45, message: "正在生成…" },
+                  outputs: [],
+                  createdAt: "2026-12-08T01:00:00.000Z",
+                },
+                {
+                  id: "job_m3_done",
+                  mode: "image",
+                  prompt: "对比度检测已完成作品",
+                  model: "Nano Banana 2.1",
+                  aspectRatio: "16:9",
+                  count: 1,
+                  status: "completed",
+                  outputs: [
+                    { path: "/tmp/flow-outputs/c_1.png", filename: "c_1.png", mimeType: "image/png", exists: true },
+                  ],
+                  createdAt: "2026-12-08T00:55:00.000Z",
+                },
+              ],
+            },
+          };
+        }
+        if (name === "flow_list_models") return defaultModelsResponse();
+        if (name === "get_media_preview") {
+          return {
+            content: [{ type: "text", text: "ok" }],
+            structuredContent: { path: args.path, mimeType: "image/png", previewable: true, dataUrl: TINY_PNG_DATA_URL },
+          };
+        }
+        return { content: [{ type: "text", text: "ok" }], structuredContent: { ok: true } };
+      });
+
+      await page.evaluate(() => {
+        window.__setMockConfig({
+          capabilities: { message: {}, openLinks: {}, serverTools: {} },
+          context: { theme: "light", styles: { variables: {} } },
+        });
+        window.__mountStudio();
+      });
+
+      const frame = page.frameLocator("#studio-frame");
+      const frameHandle = await page.$("#studio-frame");
+      const contentFrame = await frameHandle.contentFrame();
+
+      await frame.locator(".sidebar-label").waitFor({ state: "visible" });
+      await frame.locator(".gallery-meta-line").first().waitFor({ state: "visible" });
+      await frame.locator("#active-queue-section .badge-accent").first().waitFor({ state: "visible" });
+      await frame.locator("#btn-ai-generate").waitFor({ state: "visible" });
+
+      // Add a reference image so .composer-ref-badge renders
+      await frame.locator("#btn-popover-refs").click();
+      await frame.locator("#ref-path-input").fill("/tmp/flow-outputs/ref_contrast.png");
+      await frame.locator("#btn-add-ref").click();
+      await frame.locator("#btn-close-popover").click();
+      await frame.locator(".composer-ref-badge").waitFor({ state: "visible" });
+
+      // Open inline save-copy box so .save-copy-box .btn-primary renders
+      await frame.locator("[data-toggle-save-copy='/tmp/flow-outputs/c_1.png']").click();
+      await frame.locator(".save-copy-box .btn-primary").waitFor({ state: "visible" });
+
+      const measureContrastAll = async () =>
+        contentFrame.evaluate(() => {
+          const parseRgba = (str) => {
+            const m = String(str || "").match(
+              /rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)/i
+            );
+            if (!m) return null;
+            return {
+              r: Number(m[1]),
+              g: Number(m[2]),
+              b: Number(m[3]),
+              a: m[4] === undefined ? 1 : Number(m[4]),
+            };
+          };
+          const compositeOver = (fg, bg) => {
+            const a = fg.a ?? 1;
+            return {
+              r: fg.r * a + bg.r * (1 - a),
+              g: fg.g * a + bg.g * (1 - a),
+              b: fg.b * a + bg.b * (1 - a),
+              a: 1,
+            };
+          };
+          const effectiveBg = (el) => {
+            const chain = [];
+            let cur = el;
+            while (cur && cur.nodeType === 1) {
+              const bg = parseRgba(getComputedStyle(cur).backgroundColor);
+              if (bg && bg.a > 0) chain.unshift(bg);
+              cur = cur.parentElement;
+            }
+            let acc =
+              document.documentElement.getAttribute("data-theme") === "dark"
+                ? { r: 17, g: 19, b: 23, a: 1 }
+                : { r: 255, g: 255, b: 255, a: 1 };
+            for (const layer of chain) {
+              acc = compositeOver(layer, acc);
+            }
+            return acc;
+          };
+          const relLum = ({ r, g, b }) => {
+            const toLin = (c) => {
+              const s = c / 255;
+              return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+            };
+            return 0.2126 * toLin(r) + 0.7152 * toLin(g) + 0.0722 * toLin(b);
+          };
+          const measure = (selector) => {
+            const el = document.querySelector(selector);
+            if (!el) throw new Error(`Missing contrast target: ${selector}`);
+            const bg = effectiveBg(el);
+            const rawFg = parseRgba(getComputedStyle(el).color);
+            const fg = rawFg.a < 1 ? compositeOver(rawFg, bg) : rawFg;
+            const l1 = relLum(fg);
+            const l2 = relLum(bg);
+            return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+          };
+
+          const selectors = [
+            ".sidebar-label",
+            ".gallery-meta-line",
+            ".credits-pill",
+            ".save-copy-box .btn-primary",
+            ".badge-accent",
+            ".btn-secondary",
+            ".composer-ref-badge",
+          ];
+          const ratios = {};
+          for (const sel of selectors) {
+            ratios[sel] = measure(sel);
+          }
+          return {
+            theme: document.documentElement.getAttribute("data-theme"),
+            ratios,
+          };
+        });
+
+      const lightContrast = await measureContrastAll();
+      assert.equal(lightContrast.theme, "light");
+      for (const [sel, ratio] of Object.entries(lightContrast.ratios)) {
+        assert.ok(ratio >= 4.5, `Light theme ${sel} contrast must be >= 4.5 (got ${ratio.toFixed(2)})`);
+      }
+
+      await page.evaluate(() => {
+        window.__pushHostContext({ theme: "dark", styles: { variables: {} } });
+      });
+      await page.waitForTimeout(100);
+
+      const darkContrast = await measureContrastAll();
+      assert.equal(darkContrast.theme, "dark");
+      for (const [sel, ratio] of Object.entries(darkContrast.ratios)) {
+        assert.ok(ratio >= 4.5, `Dark theme ${sel} contrast must be >= 4.5 (got ${ratio.toFixed(2)})`);
+      }
+
+      assert.deepEqual(errors, []);
+      await context.close();
+    }
+
+    // 9b & 9c. Modal Escape stacking, Enter submission (#dir-new-folder-input, #save-copy-input, #lightbox-save-copy-input), and Lightbox Prev/Next + Arrow navigation
+    {
+      const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+      const page = await context.newPage();
+      const errors = [];
+      page.on("console", (msg) => {
+        if (msg.type() === "error") errors.push(`console.error: ${msg.text()}`);
+      });
+      page.on("pageerror", (err) => errors.push(`pageerror: ${err.message}`));
+
+      await page.goto(server.url);
+      await page.exposeFunction("__handleToolCall", (name, args) => {
+        if (name === "get_state") {
+          return {
+            content: [{ type: "text", text: "ok" }],
+            structuredContent: {
+              auth: { status: "logged_in", accountHint: "hycerlance@gmail.com" },
+              account: { email: "hycerlance@gmail.com", credits: 1050, recaptchaReady: true },
+              settings: {
+                flowUrl: "https://flow.google.com",
+                proxyServer: "",
+                defaultMode: "image",
+                defaultImageModel: "Nano Banana 2.1",
+                defaultVideoModel: "Veo 3.1 - Lite",
+                defaultAspectRatio: "16:9",
+                defaultCount: 1,
+                maxCreditsPerJob: 100,
+                outputDir: "/tmp/flow-outputs",
+              },
+              jobs: [
+                {
+                  id: "job_nav_1",
+                  mode: "image",
+                  prompt: "第一组画廊图片",
+                  model: "Nano Banana 2.1",
+                  aspectRatio: "16:9",
+                  count: 2,
+                  status: "completed",
+                  outputs: [
+                    { path: "/tmp/flow-outputs/m3_1.png", filename: "m3_1.png", mimeType: "image/png", exists: true },
+                    { path: "/tmp/flow-outputs/m3_missing.png", filename: "m3_missing.png", mimeType: "image/png", exists: false },
+                    { path: "/tmp/flow-outputs/m3_2.png", filename: "m3_2.png", mimeType: "image/png", exists: true },
+                  ],
+                  createdAt: "2026-12-08T01:00:00.000Z",
+                },
+                {
+                  id: "job_nav_2",
+                  mode: "video",
+                  prompt: "第三项画廊视频",
+                  model: "Veo 3.1 - Lite",
+                  aspectRatio: "16:9",
+                  duration: 8,
+                  resolution: "720p",
+                  count: 1,
+                  status: "completed",
+                  outputs: [
+                    { path: "/tmp/flow-outputs/m3_3.mp4", filename: "m3_3.mp4", mimeType: "video/mp4", exists: true },
+                  ],
+                  createdAt: "2026-12-08T01:05:00.000Z",
+                },
+              ],
+              outputDir: "/tmp/flow-outputs",
+            },
+          };
+        }
+        if (name === "flow_list_models") return defaultModelsResponse();
+        if (name === "get_media_preview") {
+          return {
+            content: [{ type: "text", text: "ok" }],
+            structuredContent: {
+              path: args.path,
+              mimeType: args.path.endsWith(".mp4") ? "video/mp4" : "image/png",
+              previewable: true,
+              dataUrl: args.path.endsWith(".mp4") ? TINY_VIDEO_DATA_URL : TINY_PNG_DATA_URL,
+            },
+          };
+        }
+        if (name === "browse_directories") {
+          const basePath = args.path || "/tmp/flow-outputs";
+          const nextPath = args.createFolder ? `${basePath}/${args.createFolder}` : basePath;
+          return {
+            content: [{ type: "text", text: "ok" }],
+            structuredContent: {
+              ok: true,
+              currentPath: nextPath,
+              parentPath: "/tmp",
+              shortcuts: [{ label: "输出目录", path: "/tmp/flow-outputs" }],
+              directories: [{ name: "exports", path: `${nextPath}/exports` }],
+            },
+          };
+        }
+        if (name === "save_media_copy") {
+          return {
+            content: [{ type: "text", text: "ok" }],
+            structuredContent: { ok: true, savedPath: args.targetPath || "/home/hycer/Downloads/copy.png" },
+          };
+        }
+        return { content: [{ type: "text", text: "ok" }], structuredContent: { ok: true } };
+      });
+
+      await page.evaluate(() => window.__mountStudio());
+      const frame = page.frameLocator("#studio-frame");
+      const frameHandle = await page.$("#studio-frame");
+      const contentFrame = await frameHandle.contentFrame();
+
+      await frame.locator("img[alt='m3_1.png']").waitFor({ state: "visible" });
+
+      // Modal stacking & Escape order: #settings-drawer -> #dir-browser-modal -> Escape closes #dir-browser-modal first -> Escape closes #settings-drawer
+      await frame.locator("#btn-toggle-settings-drawer").click();
+      await frame.locator("#settings-drawer").waitFor({ state: "visible" });
+      await frame.locator("#btn-browse-outdir").click();
+      await frame.locator("#dir-browser-modal").waitFor({ state: "visible" });
+
+      const zOrder = await contentFrame.evaluate(() => ({
+        settingsZ: Number(getComputedStyle(document.getElementById("settings-modal-backdrop")).zIndex),
+        dirZ: Number(getComputedStyle(document.getElementById("dir-browser-backdrop")).zIndex),
+      }));
+      assert.ok(zOrder.dirZ > zOrder.settingsZ, `Dir browser z-index (${zOrder.dirZ}) must exceed Settings (${zOrder.settingsZ})`);
+
+      await page.keyboard.press("Escape");
+      await frame.locator("#dir-browser-modal").waitFor({ state: "detached" });
+      assert.equal(await frame.locator("#settings-drawer").isVisible(), true, "First Escape must close #dir-browser-modal while keeping #settings-drawer open");
+
+      await page.keyboard.press("Escape");
+      await frame.locator("#settings-drawer").waitFor({ state: "detached" });
+
+      // Enter key submission in #dir-new-folder-input
+      await frame.locator("#btn-toggle-settings-drawer").click();
+      await frame.locator("#btn-browse-outdir").click();
+      await frame.locator("#dir-new-folder-input").waitFor({ state: "visible" });
+      await frame.locator("#dir-new-folder-input").fill("enter_created_folder");
+      await frame.locator("#dir-new-folder-input").press("Enter");
+      await frame.locator(".dir-current-path").getByText("enter_created_folder").waitFor({ state: "visible" });
+      await page.keyboard.press("Escape");
+      await frame.locator("#dir-browser-modal").waitFor({ state: "detached" });
+      await page.keyboard.press("Escape");
+      await frame.locator("#settings-drawer").waitFor({ state: "detached" });
+
+      // Enter key submission in gallery card #save-copy-input
+      await frame.locator("[data-toggle-save-copy='/tmp/flow-outputs/m3_1.png']").click();
+      await frame.locator("#save-copy-input").fill("/tmp/exports/enter_card.png");
+      await frame.locator("#save-copy-input").press("Enter");
+      await frame.locator(".alert-banner").getByText("/tmp/exports/enter_card.png").waitFor({ state: "visible" });
+
+      // Lightbox Prev/Next & ArrowLeft/ArrowRight navigation (3 existing items, excluding missing item)
+      await frame.locator("[data-lightbox-path='/tmp/flow-outputs/m3_1.png']").first().click();
+      await frame.locator("#lightbox-modal").waitFor({ state: "visible" });
+      assert.equal(await frame.locator(".lightbox-counter").innerText(), "1 / 3");
+      assert.equal(await frame.locator("#btn-lightbox-prev").isDisabled(), true);
+      assert.equal(await frame.locator("#btn-lightbox-next").isDisabled(), false);
+      assert.equal(await frame.locator("#lightbox-modal").getAttribute("data-lightbox-modal-path"), "/tmp/flow-outputs/m3_1.png");
+
+      await frame.locator("#btn-lightbox-next").click();
+      assert.equal(await frame.locator(".lightbox-counter").innerText(), "2 / 3");
+      assert.equal(await frame.locator("#btn-lightbox-prev").isDisabled(), false);
+      assert.equal(await frame.locator("#btn-lightbox-next").isDisabled(), false);
+      assert.equal(await frame.locator("#lightbox-modal").getAttribute("data-lightbox-modal-path"), "/tmp/flow-outputs/m3_2.png");
+
+      await page.keyboard.press("ArrowRight");
+      assert.equal(await frame.locator(".lightbox-counter").innerText(), "3 / 3");
+      assert.equal(await frame.locator("#btn-lightbox-next").isDisabled(), true);
+      assert.equal(await frame.locator("#lightbox-modal").getAttribute("data-lightbox-modal-path"), "/tmp/flow-outputs/m3_3.mp4");
+
+      // ArrowLeft inside #lightbox-save-copy-input must NOT navigate away; Enter must trigger save_media_copy
+      await frame.locator("#lightbox-save-copy-input").focus();
+      await frame.locator("#lightbox-save-copy-input").fill("/tmp/exports/enter_lightbox.mp4");
+      await page.keyboard.press("ArrowLeft");
+      assert.equal(await frame.locator("#lightbox-modal").getAttribute("data-lightbox-modal-path"), "/tmp/flow-outputs/m3_3.mp4");
+      await frame.locator("#lightbox-save-copy-input").press("Enter");
+      await frame.locator(".alert-banner").getByText("/tmp/exports/enter_lightbox.mp4").waitFor({ state: "visible" });
+
+      // Blur input and navigate back cleanly with ArrowLeft
+      await frame.locator(".lightbox-counter").click();
+      await page.keyboard.press("ArrowLeft");
+      assert.equal(await frame.locator(".lightbox-counter").innerText(), "2 / 3");
+      assert.equal(await frame.locator("#lightbox-modal").getAttribute("data-lightbox-modal-path"), "/tmp/flow-outputs/m3_2.png");
+      await page.keyboard.press("ArrowLeft");
+      assert.equal(await frame.locator(".lightbox-counter").innerText(), "1 / 3");
+      assert.equal(await frame.locator("#lightbox-modal").getAttribute("data-lightbox-modal-path"), "/tmp/flow-outputs/m3_1.png");
+
+      await page.keyboard.press("Escape");
+      await frame.locator("#lightbox-modal").waitFor({ state: "detached" });
+
+      const calls = await page.evaluate(() => window.__mcpCalls);
+      assert.ok(
+        calls.some(
+          (c) =>
+            c.method === "tools/call" &&
+            c.params?.name === "browse_directories" &&
+            c.params?.arguments?.createFolder === "enter_created_folder"
+        ),
+        "Enter in #dir-new-folder-input must call browse_directories with createFolder"
+      );
+      assert.ok(
+        calls.some(
+          (c) =>
+            c.method === "tools/call" &&
+            c.params?.name === "save_media_copy" &&
+            c.params?.arguments?.targetPath === "/tmp/exports/enter_card.png"
+        ),
+        "Enter in #save-copy-input must call save_media_copy"
+      );
+      assert.ok(
+        calls.some(
+          (c) =>
+            c.method === "tools/call" &&
+            c.params?.name === "save_media_copy" &&
+            c.params?.arguments?.targetPath === "/tmp/exports/enter_lightbox.mp4"
+        ),
+        "Enter in #lightbox-save-copy-input must call save_media_copy"
+      );
+
+      assert.deepEqual(errors, []);
+      await context.close();
+    }
+
+    // 9d. Narrow (360x780, 380x780) & Wide (1280x800) layout invariants in BOTH light and dark themes
+    for (const vp of [
+      { width: 360, height: 780 },
+      { width: 380, height: 780 },
+      { width: 1280, height: 800 },
+    ]) {
+      for (const theme of ["light", "dark"]) {
+        const context = await browser.newContext({ viewport: vp });
+        const page = await context.newPage();
+        const errors = [];
+        page.on("console", (msg) => {
+          if (msg.type() === "error") errors.push(`console.error: ${msg.text()}`);
+        });
+        page.on("pageerror", (err) => errors.push(`pageerror: ${err.message}`));
+
+        await page.goto(server.url);
+        await page.exposeFunction("__handleToolCall", (name, args) => {
+          if (name === "get_state") {
+            return {
+              content: [{ type: "text", text: "ok" }],
+              structuredContent: {
+                auth: { status: "logged_in", accountHint: "hycerlance@gmail.com" },
+                account: { email: "hycerlance@gmail.com", credits: 1050, recaptchaReady: true },
+                jobs: [
+                  {
+                    id: "job_layout_run",
+                    mode: "video",
+                    prompt: "窄宽屏布局验证进行中任务",
+                    model: "Veo 3.1 - Quality",
+                    aspectRatio: "16:9",
+                    duration: 8,
+                    resolution: "720p",
+                    count: 1,
+                    status: "running",
+                    progress: { stage: "generating", percent: 60, message: "正在渲染…" },
+                    outputs: [],
+                    createdAt: "2026-12-08T01:10:00.000Z",
+                  },
+                  {
+                    id: "job_layout_done",
+                    mode: "image",
+                    prompt: "窄宽屏布局验证图片卡片",
+                    model: "Nano Banana 2.1",
+                    aspectRatio: "16:9",
+                    count: 1,
+                    status: "completed",
+                    outputs: [
+                      { path: "/tmp/flow-outputs/layout_1.png", filename: "layout_1.png", mimeType: "image/png", exists: true },
+                    ],
+                    createdAt: "2026-12-08T01:00:00.000Z",
+                  },
+                ],
+              },
+            };
+          }
+          if (name === "flow_list_models") return defaultModelsResponse();
+          if (name === "get_media_preview") {
+            return {
+              content: [{ type: "text", text: "ok" }],
+              structuredContent: { path: args.path, mimeType: "image/png", previewable: true, dataUrl: TINY_PNG_DATA_URL },
+            };
+          }
+          return { content: [{ type: "text", text: "ok" }], structuredContent: { ok: true } };
+        });
+
+        await page.evaluate((tName) => {
+          window.__setMockConfig({
+            capabilities: { message: {}, openLinks: {}, serverTools: {} },
+            context: { theme: tName, styles: { variables: {} } },
+          });
+          window.__mountStudio();
+        }, theme);
+
+        const frame = page.frameLocator("#studio-frame");
+        const frameHandle = await page.$("#studio-frame");
+        const contentFrame = await frameHandle.contentFrame();
+
+        await frame.locator("img[alt='layout_1.png']").waitFor({ state: "visible" });
+
+        // Topbar compactness at narrow viewports + main stage invariants
+        const topbarHeight = await contentFrame.evaluate(
+          () => document.querySelector(".studio-topbar")?.getBoundingClientRect().height || 999
+        );
+        if (vp.width <= 380) {
+          assert.ok(
+            topbarHeight <= 88,
+            `${vp.width}x${vp.height} ${theme}: .studio-topbar height (${topbarHeight}px) must be <= 88px`
+          );
+        }
+
+        const baseInv = await inspectFrameInvariants(contentFrame);
+        assert.equal(baseInv.overflowX, false, `${vp.width}x${vp.height} ${theme} main overflowX`);
+        assert.deepEqual(baseInv.overlaps, [], `${vp.width}x${vp.height} ${theme} main button overlaps`);
+
+        // Params popover (image & video)
+        await frame.locator("#btn-popover-params").click();
+        await frame.locator("#composer-popover").waitFor({ state: "visible" });
+        const imgPopInv = await inspectFrameInvariants(contentFrame);
+        assert.equal(imgPopInv.overflowX, false, `${vp.width}x${vp.height} ${theme} image params overflowX`);
+        assert.equal(imgPopInv.popoverOutOfBounds, null, `${vp.width}x${vp.height} ${theme} image params clipped`);
+
+        await frame.locator("#mode-video").click();
+        const vidPopInv = await inspectFrameInvariants(contentFrame);
+        assert.equal(vidPopInv.overflowX, false, `${vp.width}x${vp.height} ${theme} video params overflowX`);
+        assert.equal(vidPopInv.popoverOutOfBounds, null, `${vp.width}x${vp.height} ${theme} video params clipped`);
+        await frame.locator("#btn-close-popover").click();
+
+        // Refs popover
+        await frame.locator("#btn-popover-refs").click();
+        await frame.locator("#composer-popover").waitFor({ state: "visible" });
+        const refsPopInv = await inspectFrameInvariants(contentFrame);
+        assert.equal(refsPopInv.overflowX, false, `${vp.width}x${vp.height} ${theme} refs popover overflowX`);
+        assert.equal(refsPopInv.popoverOutOfBounds, null, `${vp.width}x${vp.height} ${theme} refs popover clipped`);
+        await frame.locator("#btn-close-popover").click();
+
+        assert.deepEqual(errors, []);
+        await context.close();
+      }
+    }
+
+    // 9e. Gate 2 Challenger fixes: 320x640 topbar non-overlap, 360x780 long video filename & 16:9 badge bounds, and dir-browser breadcrumb root separator
+    {
+      // (1) 320x640 with credits: 12345
+      const ctx320 = await browser.newContext({ viewport: { width: 320, height: 640 } });
+      const page320 = await ctx320.newPage();
+      const errors320 = [];
+      page320.on("console", (msg) => {
+        if (msg.type() === "error") errors320.push(`console.error: ${msg.text()}`);
+      });
+      page320.on("pageerror", (err) => errors320.push(`pageerror: ${err.message}`));
+
+      await page320.goto(server.url);
+      await page320.exposeFunction("__handleToolCall", (name) => {
+        if (name === "get_state") {
+          return {
+            content: [{ type: "text", text: "ok" }],
+            structuredContent: {
+              auth: { status: "logged_in", accountHint: "hycerlance@gmail.com" },
+              account: { email: "hycerlance@gmail.com", credits: 12345, recaptchaReady: true },
+              jobs: [],
+            },
+          };
+        }
+        if (name === "flow_list_models") return defaultModelsResponse();
+        return { content: [{ type: "text", text: "ok" }], structuredContent: { ok: true } };
+      });
+
+      await page320.evaluate(() => window.__mountStudio());
+      const frame320 = page320.frameLocator("#studio-frame");
+      await frame320.locator("#credits-pill").getByText("12,345 积分").waitFor({ state: "visible" });
+      const frameHandle320 = await page320.$("#studio-frame");
+      const contentFrame320 = await frameHandle320.contentFrame();
+
+      const topbar320 = await contentFrame320.evaluate(() => {
+        const title = document.querySelector(".brand-title");
+        const pill = document.getElementById("credits-pill");
+        const docEl = document.documentElement;
+        const tr = title.getBoundingClientRect();
+        const pr = pill.getBoundingClientRect();
+        return {
+          titleRight: tr.right,
+          pillLeft: pr.left,
+          docScrollWidth: docEl.scrollWidth,
+          docClientWidth: docEl.clientWidth,
+        };
+      });
+      assert.ok(
+        topbar320.titleRight <= topbar320.pillLeft,
+        `320x640: .brand-title right (${topbar320.titleRight}) must be <= #credits-pill left (${topbar320.pillLeft})`
+      );
+      assert.ok(
+        topbar320.docScrollWidth <= topbar320.docClientWidth,
+        `320x640: document scrollWidth (${topbar320.docScrollWidth}) must be <= clientWidth (${topbar320.docClientWidth})`
+      );
+      assert.deepEqual(errors320, []);
+      await ctx320.close();
+
+      // (2) 360x780 long video filename & 16:9 overlay pill + (3) #dir-browser-modal breadcrumb for /home/hycer
+      const ctx360 = await browser.newContext({ viewport: { width: 360, height: 780 } });
+      const page360 = await ctx360.newPage();
+      const errors360 = [];
+      page360.on("console", (msg) => {
+        if (msg.type() === "error") errors360.push(`console.error: ${msg.text()}`);
+      });
+      page360.on("pageerror", (err) => errors360.push(`pageerror: ${err.message}`));
+
+      await page360.goto(server.url);
+      await page360.exposeFunction("__handleToolCall", (name, args) => {
+        if (name === "get_state") {
+          return {
+            content: [{ type: "text", text: "ok" }],
+            structuredContent: {
+              auth: { status: "logged_in", accountHint: "hycerlance@gmail.com" },
+              account: { email: "hycerlance@gmail.com", credits: 1050, recaptchaReady: true },
+              settings: {
+                flowUrl: "https://flow.google.com",
+                proxyServer: "",
+                defaultMode: "image",
+                defaultImageModel: "Nano Banana 2.1",
+                defaultVideoModel: "Veo 3.1 - Lite",
+                defaultAspectRatio: "16:9",
+                defaultCount: 1,
+                maxCreditsPerJob: 100,
+                outputDir: "/home/hycer",
+              },
+              jobs: [
+                {
+                  id: "job_long_vid",
+                  mode: "video",
+                  prompt: "长文件名视频卡片窄屏截断与角标验证",
+                  model: "Veo 3.1 - Lite",
+                  aspectRatio: "16:9",
+                  duration: 8,
+                  resolution: "720p",
+                  count: 1,
+                  status: "completed",
+                  outputs: [
+                    {
+                      path: "/tmp/flow-outputs/very_long_output_filename_test_0.mp4",
+                      filename: "very_long_output_filename_test_0.mp4",
+                      mimeType: "video/mp4",
+                      exists: true,
+                    },
+                  ],
+                  createdAt: "2026-12-08T01:20:00.000Z",
+                },
+              ],
+              outputDir: "/home/hycer",
+            },
+          };
+        }
+        if (name === "flow_list_models") return defaultModelsResponse();
+        if (name === "get_media_preview") {
+          return {
+            content: [{ type: "text", text: "ok" }],
+            structuredContent: {
+              path: args.path,
+              mimeType: "video/mp4",
+              previewable: Boolean(args.includeVideoDataUrl),
+              dataUrl: args.includeVideoDataUrl ? TINY_VIDEO_DATA_URL : null,
+            },
+          };
+        }
+        if (name === "browse_directories") {
+          return {
+            content: [{ type: "text", text: "ok" }],
+            structuredContent: {
+              ok: true,
+              currentPath: "/home/hycer",
+              parentPath: "/home",
+              shortcuts: [{ label: "主目录", path: "/home/hycer" }],
+              directories: [{ name: "Pictures", path: "/home/hycer/Pictures" }],
+            },
+          };
+        }
+        return { content: [{ type: "text", text: "ok" }], structuredContent: { ok: true } };
+      });
+
+      await page360.evaluate(() => window.__mountStudio());
+      const frame360 = page360.frameLocator("#studio-frame");
+      await frame360.locator(".media-placeholder-title").first().waitFor({ state: "visible" });
+      const frameHandle360 = await page360.$("#studio-frame");
+      const contentFrame360 = await frameHandle360.contentFrame();
+
+      const cardMetrics360 = await contentFrame360.evaluate(() => {
+        const wrap = document.querySelector(".gallery-media-wrap");
+        const title = document.querySelector(".gallery-media-wrap .media-placeholder-title");
+        const aspectPill = document.querySelector(".gallery-overlay-badges .overlay-pill:last-child");
+        const wr = wrap.getBoundingClientRect();
+        const tr = title.getBoundingClientRect();
+        return {
+          wrapLeft: wr.left,
+          wrapRight: wr.right,
+          titleLeft: tr.left,
+          titleRight: tr.right,
+          aspectText: aspectPill.innerText.trim(),
+          aspectScrollWidth: aspectPill.scrollWidth,
+          aspectClientWidth: aspectPill.clientWidth,
+        };
+      });
+      assert.ok(
+        cardMetrics360.titleLeft >= cardMetrics360.wrapLeft - 1 &&
+          cardMetrics360.titleRight <= cardMetrics360.wrapRight + 1,
+        `360x780: .media-placeholder-title (${cardMetrics360.titleLeft}..${cardMetrics360.titleRight}) must sit within .gallery-media-wrap (${cardMetrics360.wrapLeft}..${cardMetrics360.wrapRight})`
+      );
+      assert.equal(cardMetrics360.aspectText, "16:9");
+      assert.ok(
+        cardMetrics360.aspectScrollWidth <= cardMetrics360.aspectClientWidth + 1,
+        `360x780: .overlay-pill:last-child scrollWidth (${cardMetrics360.aspectScrollWidth}) must be <= clientWidth + 1 (${cardMetrics360.aspectClientWidth + 1})`
+      );
+
+      // #dir-browser-modal breadcrumb check for currentPath: "/home/hycer"
+      await frame360.locator("#btn-toggle-settings-drawer").click();
+      await frame360.locator("#settings-drawer").waitFor({ state: "visible" });
+      await frame360.locator("#btn-browse-outdir").click();
+      await frame360.locator("#dir-browser-modal").waitFor({ state: "visible" });
+      await frame360.locator(".dir-breadcrumbs .dir-crumb-btn").first().waitFor({ state: "visible" });
+
+      const breadcrumbMetrics = await contentFrame360.evaluate(() => {
+        const nav = document.querySelector("#dir-browser-modal .dir-breadcrumbs");
+        const children = [...nav.children].map((el) => ({
+          className: el.className,
+          text: el.textContent.trim(),
+        }));
+        return {
+          fullText: nav.textContent.replace(/\s+/g, " ").trim(),
+          children,
+        };
+      });
+      assert.ok(
+        !breadcrumbMetrics.fullText.includes("/ /"),
+        `.dir-breadcrumbs must not contain duplicate '/ /' (got "${breadcrumbMetrics.fullText}")`
+      );
+      assert.equal(breadcrumbMetrics.children[0]?.text, "/");
+      assert.equal(breadcrumbMetrics.children[1]?.text, "home");
+      assert.ok(
+        !breadcrumbMetrics.children[1]?.className.includes("dir-crumb-sep"),
+        `First child after root '/' crumb must be 'home' without a .dir-crumb-sep between '/' and 'home'`
+      );
+
+      assert.deepEqual(errors360, []);
+      await ctx360.close();
     }
   });
 });

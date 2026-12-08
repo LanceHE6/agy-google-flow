@@ -60,6 +60,54 @@ const ICON_SIDEBAR = `
 </svg>
 `;
 
+const ICON_IMAGE = `
+<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <rect x="3" y="3" width="18" height="18" rx="2"></rect>
+  <circle cx="8.5" cy="8.5" r="1.5"></circle>
+  <path d="M21 15l-5-5L5 21"></path>
+</svg>
+`;
+
+const ICON_VIDEO = `
+<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <rect x="2" y="5" width="15" height="14" rx="2"></rect>
+  <polygon points="23 7 17 12 23 17 23 7"></polygon>
+</svg>
+`;
+
+const ICON_SPARK = `
+<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
+</svg>
+`;
+
+const ICON_REFRESH = `
+<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <polyline points="23 4 23 10 17 10"></polyline>
+  <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
+</svg>
+`;
+
+const ICON_FOLDER = `
+<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
+</svg>
+`;
+
+const ICON_PLAY = `
+<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+  <polygon points="7 4 20 12 7 20 7 4"></polygon>
+</svg>
+`;
+
+const ICON_ALERT = `
+<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <circle cx="12" cy="12" r="10"></circle>
+  <line x1="12" y1="8" x2="12" y2="12"></line>
+  <line x1="12" y1="16" x2="12.01" y2="16"></line>
+</svg>
+`;
+
 let state = {
   auth: {
     status: "unknown",
@@ -139,6 +187,12 @@ let lightboxMedia = null; // { path, filename, mimeType, jobId, exists }
 let lightboxSaveCopyDraft = "";
 let activeSaveCopyPath = "";
 let saveCopyTargetDraft = "";
+
+let authReturnFocusEl = null;
+let settingsReturnFocusEl = null;
+let dirBrowserReturnFocusEl = null;
+let promptReturnFocusEl = null;
+let lightboxReturnFocusEl = null;
 
 let pollTimer = null;
 let formInitialized = false;
@@ -737,8 +791,7 @@ async function handleDeleteMedia(filePath, jobId) {
     }
     previewCache.delete(filePath);
     if (lightboxMedia?.path === filePath) {
-      lightboxMedia = null;
-      renderLightbox();
+      closeLightbox();
     }
     if (res?.structuredContent?.state) {
       applyIncomingState(res.structuredContent.state);
@@ -1233,7 +1286,20 @@ function setActiveFilter(nextFilter) {
   renderMainStage();
 }
 
+function restoreFocusEl(el) {
+  if (el && typeof el.focus === "function" && document.contains(el)) {
+    try {
+      el.focus();
+    } catch {
+      // ignore focus restoration failure
+    }
+  }
+}
+
 function openLightboxForMedia(filePath, jobId) {
+  if (!lightboxMedia) {
+    lightboxReturnFocusEl = document.activeElement;
+  }
   const job = (state.jobs || []).find((j) => j.id === jobId) ||
     (state.jobs || []).find((j) => (j.outputs || []).some((o) => o.path === filePath));
   const out = (job?.outputs || []).find((o) => o.path === filePath);
@@ -1263,6 +1329,45 @@ function openLightboxForMedia(filePath, jobId) {
       }
     }
   }
+}
+
+function getGalleryMediaSequence() {
+  const jobs = state.jobs || [];
+  const items = [];
+  const pushJobOutputs = (job, filterMode) => {
+    const outputs = Array.isArray(job?.outputs) ? job.outputs : [];
+    for (const out of outputs) {
+      if (!out?.path || out.exists === false) continue;
+      const isImg = out?.mimeType?.startsWith("image/") || (!out?.mimeType && job.mode === "image");
+      const isVid = out?.mimeType?.startsWith("video/") || (!out?.mimeType && job.mode === "video");
+      if (
+        filterMode === "all" ||
+        filterMode === "queue" ||
+        (filterMode === "image" && isImg) ||
+        (filterMode === "video" && isVid)
+      ) {
+        items.push({ path: out.path, jobId: job.id });
+      }
+    }
+  };
+
+  if (activeFilter === "queue") {
+    const activeJobs = jobs.filter((j) => j.status === "queued" || j.status === "running");
+    const historyJobs = jobs.filter((j) => j.status !== "queued" && j.status !== "running");
+    for (const job of activeJobs) pushJobOutputs(job, "queue");
+    for (const job of historyJobs) pushJobOutputs(job, "queue");
+  } else {
+    for (const job of jobs) pushJobOutputs(job, activeFilter);
+  }
+  return items;
+}
+
+function closeLightbox() {
+  lightboxMedia = null;
+  renderLightbox();
+  const prev = lightboxReturnFocusEl;
+  lightboxReturnFocusEl = null;
+  restoreFocusEl(prev);
 }
 
 function computeFilterCounts() {
@@ -1330,7 +1435,9 @@ function renderTopbar() {
   if (!slot) return;
 
   const authInfo = authBadgeInfo(state.auth?.status);
-  const accountLabel = state.account?.email || state.auth?.accountHint || "未连接";
+  const rawAccountLabel = state.account?.email || state.auth?.accountHint || "";
+  const accountLabel =
+    rawAccountLabel || (state.auth?.status === "logged_in" ? "已登录账号" : "未登录账号");
   const creditsLabel = formatCredits(state.account?.credits);
   const sidebarActive = isNarrowViewport() ? sidebarOpenNarrow : !sidebarCollapsedWide;
 
@@ -1355,19 +1462,20 @@ function renderTopbar() {
           <span class="badge ${authInfo.cls}">${authInfo.label}</span>
         </div>
         <div class="credits-pill" id="credits-pill">
-          <span>⚡ ${escapeHtml(creditsLabel)}</span>
+          <span class="credits-pill-val">${ICON_SPARK}<span>${escapeHtml(creditsLabel)}</span></span>
           <button
-            class="credits-refresh-btn"
+            class="credits-refresh-btn ${busyCredits ? "is-spinning" : ""}"
             id="btn-refresh-credits"
             type="button"
-            title="刷新实时账号与积分"
+            title="同步 Flow 实时账号与积分"
+            aria-label="同步 Flow 实时账号与积分"
             ${busyCredits ? "disabled" : ""}
-          >${busyCredits ? "…" : "↻"}</button>
+          >${ICON_REFRESH}</button>
         </div>
         <div class="topbar-actions">
           <button class="btn btn-xs ${showAuthDrawer ? "active-toggle" : ""}" id="btn-toggle-auth-drawer" type="button">账号/Cookie</button>
           <button class="btn btn-xs ${showSettingsDrawer ? "active-toggle" : ""}" id="btn-toggle-settings-drawer" type="button">设置</button>
-          <button class="btn btn-xs" id="btn-refresh-state" type="button">刷新</button>
+          <button class="btn btn-xs" id="btn-refresh-state" type="button" title="刷新本地任务队列与画廊状态">${ICON_REFRESH}<span>刷新</span></button>
         </div>
       </div>
     </header>
@@ -1386,7 +1494,12 @@ function renderTopbar() {
   document.getElementById("btn-toggle-auth-drawer")?.addEventListener("click", () => {
     authDrawerToggledByUser = true;
     showAuthDrawer = !showAuthDrawer;
-    if (showAuthDrawer) showSettingsDrawer = false;
+    if (showAuthDrawer) {
+      authReturnFocusEl = document.activeElement;
+      showSettingsDrawer = false;
+    } else {
+      authReturnFocusEl = null;
+    }
     renderTopbar();
     renderAuthDrawer();
     renderSettingsDrawer();
@@ -1395,8 +1508,11 @@ function renderTopbar() {
   document.getElementById("btn-toggle-settings-drawer")?.addEventListener("click", () => {
     showSettingsDrawer = !showSettingsDrawer;
     if (showSettingsDrawer) {
+      settingsReturnFocusEl = document.activeElement;
       showAuthDrawer = false;
       syncDraftSettingsFromState();
+    } else {
+      settingsReturnFocusEl = null;
     }
     renderTopbar();
     renderSettingsDrawer();
@@ -1420,17 +1536,24 @@ function renderSidebar() {
   const sidebarClasses = ["studio-sidebar"];
   if (!narrow && sidebarCollapsedWide) sidebarClasses.push("collapsed-wide");
   if (narrow && sidebarOpenNarrow) sidebarClasses.push("open-narrow");
+  const isHidden = narrow ? !sidebarOpenNarrow : sidebarCollapsedWide;
 
   const outDirSummary = state.outputDir || state.settings?.outputDir || "默认目录";
   const projectSummary = state.account?.activeProjectId || "";
 
   slot.innerHTML = `
     ${narrow && sidebarOpenNarrow ? `<div class="sidebar-backdrop" id="sidebar-backdrop"></div>` : ""}
-    <aside id="studio-sidebar" class="${sidebarClasses.join(" ")}" aria-label="视图筛选">
+    <aside
+      id="studio-sidebar"
+      class="${sidebarClasses.join(" ")}"
+      aria-label="视图筛选"
+      aria-hidden="${isHidden ? "true" : "false"}"
+      ${isHidden ? "inert" : ""}
+    >
       <div class="sidebar-section">
         <div class="sidebar-section-header">
           <span class="sidebar-label">工作区视图</span>
-          <button class="btn btn-xs sidebar-close-btn" id="btn-close-sidebar" type="button">关闭</button>
+          <button class="sidebar-close-btn" id="btn-close-sidebar" type="button" title="关闭导航栏" aria-label="关闭导航栏">×</button>
         </div>
         <nav class="sidebar-nav">
           <button class="sidebar-nav-item ${activeFilter === "all" ? "active" : ""}" id="sidebar-filter-all" data-filter="all" type="button">
@@ -1471,7 +1594,7 @@ function renderSidebar() {
           <span class="sidebar-meta-val" title="${escapeHtml(outDirSummary)}">${escapeHtml(outDirSummary)}</span>
         </div>
         <div class="sidebar-quick-actions">
-          <button class="btn btn-xs" id="btn-sidebar-settings" type="button">设置</button>
+          <button class="btn btn-xs" id="btn-sidebar-settings" type="button">工作台设置</button>
         </div>
       </div>
     </aside>
@@ -1506,6 +1629,7 @@ function renderSidebar() {
   });
 
   document.getElementById("btn-sidebar-settings")?.addEventListener("click", () => {
+    settingsReturnFocusEl = document.activeElement;
     showSettingsDrawer = true;
     showAuthDrawer = false;
     syncDraftSettingsFromState();
@@ -1517,30 +1641,55 @@ function renderSidebar() {
   });
 }
 
-function renderAlert() {
-  const slot = document.getElementById("alert-slot");
-  if (!slot) return;
-  const activeAlert = resolveActiveAlert();
-  if (!activeAlert) {
-    slot.innerHTML = "";
-    if (activePopover) clampComposerPopoverHeight();
-    return;
-  }
-  slot.innerHTML = `
-    <div class="alert-banner ${activeAlert.level}" role="status">
-      <div class="alert-banner-text">${escapeHtml(activeAlert.text)}</div>
-      <button class="alert-dismiss" id="btn-dismiss-alert" type="button" aria-label="关闭提示">×</button>
+function renderInlineModalAlertHtml(activeAlert) {
+  if (!activeAlert) return "";
+  return `
+    <div class="modal-inline-alert ${activeAlert.level}" role="status">
+      <div class="modal-inline-alert-text">${escapeHtml(activeAlert.text)}</div>
+      <button class="modal-inline-alert-dismiss" type="button" aria-label="关闭提示">×</button>
     </div>
   `;
-  document.getElementById("btn-dismiss-alert")?.addEventListener("click", () => {
-    if (activeAlert.kind === "notice") {
-      dismissedNoticeText = activeAlert.text;
-    } else if (activeAlert.kind === "state") {
-      dismissedStateSignature = activeAlert.sig || "";
-    }
-    bannerMessage = null;
-    renderAlert();
+}
+
+function dismissActiveAlert(activeAlert) {
+  if (!activeAlert) return;
+  if (activeAlert.kind === "notice") {
+    dismissedNoticeText = activeAlert.text;
+  } else if (activeAlert.kind === "state") {
+    dismissedStateSignature = activeAlert.sig || "";
+  }
+  bannerMessage = null;
+  renderAlert();
+}
+
+function bindInlineModalAlert(container, activeAlert) {
+  if (!container) return;
+  container.innerHTML = renderInlineModalAlertHtml(activeAlert);
+  container.querySelector(".modal-inline-alert-dismiss")?.addEventListener("click", () => {
+    dismissActiveAlert(activeAlert);
   });
+}
+
+function renderAlert() {
+  const slot = document.getElementById("alert-slot");
+  const activeAlert = resolveActiveAlert();
+  if (slot) {
+    if (!activeAlert) {
+      slot.innerHTML = "";
+    } else {
+      slot.innerHTML = `
+        <div class="alert-banner ${activeAlert.level}" role="status">
+          <div class="alert-banner-text">${escapeHtml(activeAlert.text)}</div>
+          <button class="alert-dismiss" id="btn-dismiss-alert" type="button" aria-label="关闭提示">×</button>
+        </div>
+      `;
+      document.getElementById("btn-dismiss-alert")?.addEventListener("click", () => {
+        dismissActiveAlert(activeAlert);
+      });
+    }
+  }
+  bindInlineModalAlert(document.getElementById("auth-inline-alert-slot"), activeAlert);
+  bindInlineModalAlert(document.getElementById("settings-inline-alert-slot"), activeAlert);
   if (activePopover) clampComposerPopoverHeight();
 }
 
@@ -1550,10 +1699,14 @@ function renderMediaThumbMarkup(out, job) {
   const cached = previewCache.get(out.path);
 
   if (out.exists === false) {
+    const filename = out.filename || fileBaseName(out.path);
     return `
       <div class="media-placeholder missing-file">
+        <span class="media-placeholder-title" title="${escapeHtml(filename)}">
+          ${ICON_ALERT}
+          <span class="media-placeholder-filename">${escapeHtml(filename)}</span>
+        </span>
         <span>文件不存在/已移除</span>
-        <span class="muted-text">${escapeHtml(out.filename || fileBaseName(out.path))}</span>
       </div>
     `;
   }
@@ -1567,8 +1720,9 @@ function renderMediaThumbMarkup(out, job) {
       `;
     }
     return `
-      <button class="media-thumb-btn" data-lightbox-path="${escapeHtml(out.path)}" data-lightbox-job="${escapeHtml(job.id)}" type="button">
+      <button class="media-thumb-btn" data-lightbox-path="${escapeHtml(out.path)}" data-lightbox-job="${escapeHtml(job.id)}" type="button" title="点击查看详情">
         <div class="media-placeholder">
+          ${ICON_IMAGE}
           <span>${cached?.loading ? "正在加载缩略图…" : "点击查看详情"}</span>
         </div>
       </button>
@@ -1579,15 +1733,13 @@ function renderMediaThumbMarkup(out, job) {
     if (cached?.previewable && isSafeDataUrl(cached.dataUrl)) {
       return `<video class="media-video-player" controls playsinline preload="metadata" src="${escapeHtml(cached.dataUrl)}"></video>`;
     }
+    const filename = out.filename || "Veo 视频";
     return `
       <button class="media-thumb-btn" data-lightbox-path="${escapeHtml(out.path)}" data-lightbox-job="${escapeHtml(job.id)}" type="button" title="点击查看详情">
         <div class="media-placeholder">
-          <span style="display:inline-flex;align-items:center;gap:5px;font-weight:600;">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <rect x="2" y="4" width="20" height="16" rx="2.5"></rect>
-              <polygon points="10 9 16 12 10 15 10 9" fill="currentColor" stroke="none"></polygon>
-            </svg>
-            <span>${escapeHtml(out.filename || "Veo 视频")}</span>
+          <span class="media-placeholder-title" title="${escapeHtml(filename)}">
+            ${ICON_VIDEO}
+            <span class="media-placeholder-filename">${escapeHtml(filename)}</span>
           </span>
           <span>${cached?.loading ? "正在读取视频…" : "支持内联或侧边栏播放"}</span>
         </div>
@@ -1595,7 +1747,7 @@ function renderMediaThumbMarkup(out, job) {
     `;
   }
 
-  return `<div class="media-placeholder">文件已保存</div>`;
+  return `<div class="media-placeholder">${ICON_IMAGE}<span>文件已保存</span></div>`;
 }
 
 function renderGalleryMediaCard(out, job) {
@@ -1623,21 +1775,19 @@ function renderGalleryMediaCard(out, job) {
           ${
             !isMissing
               ? `
-                <button class="btn btn-xs" data-lightbox-path="${escapeHtml(out.path)}" data-lightbox-job="${escapeHtml(job.id)}" type="button">详情</button>
+                <button class="btn btn-xs" data-lightbox-path="${escapeHtml(out.path)}" data-lightbox-job="${escapeHtml(job.id)}" type="button" title="查看详情与元信息">详情</button>
                 ${
                   isVideo && !(cached?.previewable && isSafeDataUrl(cached?.dataUrl))
-                    ? `<button class="btn btn-xs" data-preview-video="${escapeHtml(out.path)}" type="button" ${cached?.loading ? "disabled" : ""}>内联预览</button>`
+                    ? `<button class="btn btn-xs" data-preview-video="${escapeHtml(out.path)}" type="button" ${cached?.loading ? "disabled" : ""} title="内联加载并播放视频">内联预览</button>`
                     : ""
                 }
-                <button class="btn btn-xs" data-open-path="${escapeHtml(out.path)}" type="button">
-                  ${isVideo ? "在侧边栏播放" : "侧边栏打开"}
-                </button>
-                <button class="btn btn-xs" data-toggle-save-copy="${escapeHtml(out.path)}" type="button">另存副本</button>
+                <button class="btn btn-xs" data-open-path="${escapeHtml(out.path)}" type="button" title="${isVideo ? "在侧边栏播放" : "在侧边栏打开"}">侧边栏</button>
+                <button class="btn btn-xs" data-toggle-save-copy="${escapeHtml(out.path)}" type="button" title="另存副本">另存</button>
               `
               : ""
           }
-          <button class="btn btn-xs" data-reuse-job="${escapeHtml(job.id)}" type="button">复用参数</button>
-          <button class="btn btn-xs btn-danger" data-delete-media="${escapeHtml(out.path)}" data-media-job-id="${escapeHtml(job.id)}" type="button">删除</button>
+          <button class="btn btn-xs" data-reuse-job="${escapeHtml(job.id)}" type="button" title="复用任务参数">复用</button>
+          <button class="btn btn-xs btn-danger" data-delete-media="${escapeHtml(out.path)}" data-media-job-id="${escapeHtml(job.id)}" type="button" title="删除文件及记录">删除</button>
         </div>
         ${
           isSaveOpen && !isMissing
@@ -1676,8 +1826,8 @@ function renderGalleryStatusCard(job) {
             }</div>`
       }
       <div class="media-actions">
-        <button class="btn btn-xs" data-reuse-job="${escapeHtml(job.id)}" type="button">复用参数</button>
-        <button class="btn btn-xs btn-danger" data-delete-job="${escapeHtml(job.id)}" type="button">删除</button>
+        <button class="btn btn-xs" data-reuse-job="${escapeHtml(job.id)}" type="button" title="复用任务参数">复用</button>
+        <button class="btn btn-xs btn-danger" data-delete-job="${escapeHtml(job.id)}" type="button" title="删除任务记录">删除</button>
       </div>
     </article>
   `;
@@ -1695,8 +1845,11 @@ function renderJobCard(job) {
       : "";
   const creditsHtml =
     typeof job.creditsCost === "number" && job.creditsCost > 0
-      ? `<span class="badge badge-muted">⚡ ${escapeHtml(String(job.creditsCost))} 积分</span>`
+      ? `<span class="badge badge-muted">${ICON_SPARK}<span>${escapeHtml(String(job.creditsCost))} 积分</span></span>`
       : "";
+  const optimizedHtml = job.optimizedPrompt
+    ? `<span class="badge badge-accent" title="已包含润色或翻译后的执行提示词">已润色</span>`
+    : "";
 
   const progressPct = Math.max(0, Math.min(100, Number(job.progress?.percent ?? (job.status === "running" ? 25 : 0))));
   const progressHtml = isActive
@@ -1736,13 +1889,13 @@ function renderJobCard(job) {
               if (isImg) {
                 return `
                   <button class="job-thumb-item job-thumb-placeholder" type="button" data-lightbox-path="${escapeHtml(out.path)}" data-lightbox-job="${escapeHtml(job.id)}" title="${escapeHtml(out.filename || "图片")}">
-                    IMG
+                    ${ICON_IMAGE}
                   </button>
                 `;
               }
               return `
                 <button class="job-thumb-item job-thumb-video" type="button" data-lightbox-path="${escapeHtml(out.path)}" data-lightbox-job="${escapeHtml(job.id)}" title="查看视频：${escapeHtml(out.filename || fileBaseName(out.path))}">
-                  ▶
+                  ${ICON_PLAY}
                 </button>
               `;
             })
@@ -1754,25 +1907,26 @@ function renderJobCard(job) {
 
   return `
     <article class="job-card ${isFocus ? "highlight" : ""} ${isActive ? "active-job" : ""}" data-job-id="${escapeHtml(job.id)}">
+      <div class="job-card-header row-between">
+        <div class="job-card-badges">
+          <span class="badge badge-muted">${modeLabel}</span>
+          <span class="badge ${badge.cls}">${badge.label}</span>
+          ${creditsHtml}
+          ${optimizedHtml}
+        </div>
+        <div class="job-card-actions">
+          <button class="btn btn-xs" data-view-prompt="${escapeHtml(job.id)}" type="button">查看提示词</button>
+          ${
+            isActive
+              ? `<button class="btn btn-xs btn-danger" data-cancel-job="${escapeHtml(job.id)}" type="button">取消</button>`
+              : `<button class="btn btn-xs" data-reuse-job="${escapeHtml(job.id)}" type="button">复用</button>`
+          }
+          <button class="btn btn-xs btn-danger" data-delete-job="${escapeHtml(job.id)}" type="button">删除</button>
+        </div>
+      </div>
       <div class="job-card-layout">
         ${thumbsHtml}
         <div class="job-card-main">
-          <div class="row-between">
-            <div class="row">
-              <span class="badge badge-muted">${modeLabel}</span>
-              <span class="badge ${badge.cls}">${badge.label}</span>
-              ${creditsHtml}
-            </div>
-            <div class="row">
-              <button class="btn btn-xs" data-view-prompt="${escapeHtml(job.id)}" type="button">查看提示词</button>
-              ${
-                isActive
-                  ? `<button class="btn btn-xs btn-danger" data-cancel-job="${escapeHtml(job.id)}" type="button">取消</button>`
-                  : `<button class="btn btn-xs" data-reuse-job="${escapeHtml(job.id)}" type="button">复用</button>`
-              }
-              <button class="btn btn-xs" data-delete-job="${escapeHtml(job.id)}" type="button">删除</button>
-            </div>
-          </div>
           <div class="muted-text">
             ${escapeHtml(job.aspectRatio || "16:9")} · x${escapeHtml(String(job.count || 1))}${escapeHtml(modelText)}${escapeHtml(extraVideo)} · ${escapeHtml(formatTime(job.createdAt))}
           </div>
@@ -1840,7 +1994,7 @@ function renderMainStage({ force = false } = {}) {
 
   if (activeFilter === "queue") {
     const historyJobs = jobs.filter((j) => j.status !== "queued" && j.status !== "running");
-    galleryTitle = "任务队列与历史";
+    galleryTitle = "历史任务";
     galleryCount = historyJobs.length;
     galleryBodyHtml =
       historyJobs.length === 0
@@ -1897,7 +2051,7 @@ function renderMainStage({ force = false } = {}) {
       <button class="narrow-filter-chip ${activeFilter === "all" ? "active" : ""}" id="chip-filter-all" data-narrow-filter="all" type="button">全部 ${counts.all}</button>
       <button class="narrow-filter-chip ${activeFilter === "image" ? "active" : ""}" id="chip-filter-image" data-narrow-filter="image" type="button">图片 ${counts.image}</button>
       <button class="narrow-filter-chip ${activeFilter === "video" ? "active" : ""}" id="chip-filter-video" data-narrow-filter="video" type="button">视频 ${counts.video}</button>
-      <button class="narrow-filter-chip ${activeFilter === "queue" ? "active" : ""}" id="chip-filter-queue" data-narrow-filter="queue" type="button">队列 ${counts.queue}</button>
+      <button class="narrow-filter-chip ${activeFilter === "queue" ? "active" : ""}" id="chip-filter-queue" data-narrow-filter="queue" type="button">任务 ${counts.queue}</button>
     </div>
 
     ${queueHtml}
@@ -1922,6 +2076,7 @@ function renderMainStage({ force = false } = {}) {
   // Bind queue & gallery actions
   slot.querySelectorAll("[data-view-prompt]").forEach((el) => {
     el.addEventListener("click", () => {
+      promptReturnFocusEl = document.activeElement;
       promptModalJobId = el.getAttribute("data-view-prompt");
       renderPromptModal();
     });
@@ -1970,10 +2125,19 @@ function renderMainStage({ force = false } = {}) {
       renderMainStage();
     });
   });
-  document.getElementById("save-copy-input")?.addEventListener("input", (e) => {
+  const saveCopyInputEl = document.getElementById("save-copy-input");
+  saveCopyInputEl?.addEventListener("input", (e) => {
     saveCopyTargetDraft = e.target.value;
   });
-  document.getElementById("save-copy-input")?.addEventListener("blur", () => {
+  saveCopyInputEl?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      if (activeSaveCopyPath) {
+        handleSaveMediaCopy(activeSaveCopyPath, saveCopyTargetDraft);
+      }
+    }
+  });
+  saveCopyInputEl?.addEventListener("blur", () => {
     if (!pendingMainStageRender) return;
     setTimeout(() => {
       if (pendingMainStageRender && document.activeElement?.id !== "save-copy-input") {
@@ -2000,7 +2164,22 @@ function ratioIconSvg(ratio) {
 }
 
 function modelIconText(mode) {
-  return mode === "video" ? "🎬" : "🍌";
+  return mode === "video" ? ICON_VIDEO : ICON_IMAGE;
+}
+
+function resizePromptTextarea() {
+  const el = document.getElementById("prompt-input");
+  if (!el) return;
+  el.style.height = "auto";
+  const nextHeight = Math.min(110, Math.max(36, el.scrollHeight || 36));
+  el.style.height = `${nextHeight}px`;
+}
+
+function syncClearPromptButton() {
+  const btn = document.getElementById("btn-clear-prompt");
+  if (btn) {
+    btn.disabled = !draft.prompt;
+  }
 }
 
 function estimateCreditsHint() {
@@ -2018,6 +2197,10 @@ function renderPopoverContent(models, ratios) {
   if (activePopover === "params") {
     return `
       <div class="composer-popover flow-params-popover" id="composer-popover" role="dialog" aria-label="生成参数设置">
+        <div class="popover-header">
+          <h3 class="popover-title">生成参数</h3>
+          <button class="popover-close-btn" id="btn-close-popover" type="button" title="关闭参数面板" aria-label="关闭参数面板">×</button>
+        </div>
         <div class="flow-mode-tabs" role="tablist" aria-label="生成模式">
           <button
             class="flow-mode-tab ${draft.mode === "image" ? "active" : ""}"
@@ -2026,7 +2209,7 @@ function renderPopoverContent(models, ratios) {
             type="button"
             aria-selected="${draft.mode === "image"}"
           >
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>
+            ${ICON_IMAGE}
             <span>Image</span>
           </button>
           <button
@@ -2036,7 +2219,7 @@ function renderPopoverContent(models, ratios) {
             type="button"
             aria-selected="${draft.mode === "video"}"
           >
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="2" y="5" width="15" height="14" rx="2"/><polygon points="23 7 17 12 23 17 23 7"/></svg>
+            ${ICON_VIDEO}
             <span>Video</span>
           </button>
         </div>
@@ -2121,7 +2304,7 @@ function renderPopoverContent(models, ratios) {
       <div class="composer-popover" id="composer-popover" role="dialog" aria-label="参考图与首尾帧">
         <div class="popover-header">
           <h3 class="popover-title">${draft.mode === "video" ? "首尾帧 / 参考素材" : "参考图管理"}</h3>
-          <button class="btn btn-xs" id="btn-close-popover" type="button">完成</button>
+          <button class="popover-close-btn" id="btn-close-popover" type="button" title="关闭面板" aria-label="关闭参考图面板">×</button>
         </div>
         <div class="ref-manager">
           ${
@@ -2280,12 +2463,20 @@ function renderComposer() {
             .join("")}
           ${
             hasEndFrame
-              ? `
-                <span class="chip" title="${escapeHtml(draft.endFramePath)}">
-                  <span class="chip-text">尾帧: ${escapeHtml(fileBaseName(draft.endFramePath))}</span>
-                  <button class="chip-remove" id="btn-chip-clear-end-frame" type="button" aria-label="清除尾帧">×</button>
-                </span>
-              `
+              ? (() => {
+                  const endCached = previewCache.get(draft.endFramePath);
+                  return `
+                    <span class="chip" title="${escapeHtml(draft.endFramePath)}">
+                      ${
+                        endCached?.previewable && isSafeDataUrl(endCached.dataUrl)
+                          ? `<img class="chip-thumb" src="${escapeHtml(endCached.dataUrl)}" alt="${escapeHtml(fileBaseName(draft.endFramePath))}" />`
+                          : ""
+                      }
+                      <span class="chip-text">尾帧: ${escapeHtml(fileBaseName(draft.endFramePath))}</span>
+                      <button class="chip-remove" id="btn-chip-clear-end-frame" type="button" aria-label="清除尾帧">×</button>
+                    </span>
+                  `;
+                })()
               : ""
           }
         </div>
@@ -2311,11 +2502,11 @@ function renderComposer() {
 
         <textarea
           id="prompt-input"
-          rows="2"
+          rows="1"
           placeholder="${
             draft.mode === "video"
-              ? "What do you want to create? 描述动态画面与运镜（Ctrl+Enter 提交）"
-              : "What do you want to create? 描述你想生成的画面（Ctrl+Enter 提交）"
+              ? "描述动态画面与运镜…（Ctrl+Enter 提交）"
+              : "描述你想生成的画面…（Ctrl+Enter 提交）"
           }"
         >${escapeHtml(draft.prompt)}</textarea>
 
@@ -2351,16 +2542,16 @@ function renderComposer() {
 
       <div class="composer-footer">
         <div class="row">
-          <label class="checkbox-row">
-            <input type="checkbox" id="translate-check" ${draft.autoTranslatePrompt ? "checked" : ""} />
+          <label class="checkbox-row" title="直接提交生成时，由服务端自动将中文提示词翻译并优化为英文">
+            <input type="checkbox" id="translate-check" ${draft.autoTranslatePrompt ? "checked" : ""} title="直接提交生成时，由服务端自动将中文提示词翻译并优化为英文" />
             自动中译英与润色
           </label>
-          <button class="btn btn-xs" id="btn-clear-prompt" type="button">清空</button>
+          <button class="btn btn-xs" id="btn-clear-prompt" type="button" ${!draft.prompt ? "disabled" : ""}>清空</button>
         </div>
         <div class="composer-footer-actions">
           ${
             canMessage
-              ? `<button class="btn btn-secondary btn-xs" id="btn-ai-generate" type="button" ${busyGenerate ? "disabled" : ""}>AI 润色并生成</button>`
+              ? `<button class="btn btn-secondary btn-xs" id="btn-ai-generate" type="button" title="将提示词发送给 AI 助手进行深度润色、翻译并代为调用生成" ${busyGenerate ? "disabled" : ""}>AI 润色并生成</button>`
               : ""
           }
         </div>
@@ -2489,9 +2680,13 @@ function renderComposer() {
   promptEl?.addEventListener("compositionend", (e) => {
     isPromptComposing = false;
     draft.prompt = e.target.value;
+    syncClearPromptButton();
+    resizePromptTextarea();
   });
   promptEl?.addEventListener("input", (e) => {
     draft.prompt = e.target.value;
+    syncClearPromptButton();
+    resizePromptTextarea();
   });
   promptEl?.addEventListener("keydown", (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
@@ -2499,6 +2694,8 @@ function renderComposer() {
       handleDirectGenerate();
     }
   });
+
+  resizePromptTextarea();
 
   document.getElementById("btn-clear-prompt")?.addEventListener("click", () => {
     draft.prompt = "";
@@ -2521,6 +2718,16 @@ function renderComposer() {
   }
 }
 
+function closeAuthDrawer({ restoreFocus = false } = {}) {
+  authDrawerToggledByUser = true;
+  showAuthDrawer = false;
+  renderTopbar();
+  renderAuthDrawer();
+  const prev = authReturnFocusEl;
+  authReturnFocusEl = null;
+  if (restoreFocus) restoreFocusEl(prev);
+}
+
 function renderAuthDrawer() {
   const slot = document.getElementById("auth-drawer-slot");
   if (!slot) return;
@@ -2536,9 +2743,10 @@ function renderAuthDrawer() {
       <section class="modal-dialog" id="auth-drawer" role="dialog" aria-modal="true" aria-label="账号与 Cookie 会话管理">
         <div class="modal-header">
           <h2 class="modal-title">账号与 Cookie 会话管理</h2>
-          <button class="btn btn-xs" id="btn-close-auth-drawer" type="button">关闭</button>
+          <button class="modal-close-btn" id="btn-close-auth-drawer" type="button" title="关闭" aria-label="关闭账号与 Cookie 管理">×</button>
         </div>
         <div class="modal-body">
+          <div id="auth-inline-alert-slot"></div>
           <div class="muted-text">${
             state.auth?.lastVerifiedAt
               ? `上次验证：${escapeHtml(formatTime(state.auth.lastVerifiedAt))}`
@@ -2565,24 +2773,29 @@ function renderAuthDrawer() {
     </div>
   `;
 
+  bindInlineModalAlert(document.getElementById("auth-inline-alert-slot"), resolveActiveAlert());
+
   document.getElementById("auth-modal-backdrop")?.addEventListener("click", (e) => {
     if (e.target?.id === "auth-modal-backdrop") {
-      authDrawerToggledByUser = true;
-      showAuthDrawer = false;
-      renderTopbar();
-      renderAuthDrawer();
+      closeAuthDrawer({ restoreFocus: true });
     }
   });
   document.getElementById("btn-close-auth-drawer")?.addEventListener("click", () => {
-    authDrawerToggledByUser = true;
-    showAuthDrawer = false;
-    renderTopbar();
-    renderAuthDrawer();
+    closeAuthDrawer({ restoreFocus: true });
   });
   document.getElementById("btn-import-cookies")?.addEventListener("click", handleImportCookies);
   document.getElementById("btn-check-auth")?.addEventListener("click", handleCheckAuth);
   document.getElementById("btn-open-flow")?.addEventListener("click", handleOpenExternalFlow);
   document.getElementById("btn-clear-auth")?.addEventListener("click", handleClearAuth);
+}
+
+function closeSettingsDrawer({ restoreFocus = false } = {}) {
+  showSettingsDrawer = false;
+  renderTopbar();
+  renderSettingsDrawer();
+  const prev = settingsReturnFocusEl;
+  settingsReturnFocusEl = null;
+  if (restoreFocus) restoreFocusEl(prev);
 }
 
 function renderSettingsDrawer() {
@@ -2601,9 +2814,10 @@ function renderSettingsDrawer() {
       <section class="modal-dialog" id="settings-drawer" role="dialog" aria-modal="true" aria-label="工作台与运行设置">
         <div class="modal-header">
           <h2 class="modal-title">工作台与运行设置</h2>
-          <button class="btn btn-xs" id="btn-close-settings-drawer" type="button">关闭</button>
+          <button class="modal-close-btn" id="btn-close-settings-drawer" type="button" title="关闭" aria-label="关闭设置">×</button>
         </div>
         <div class="modal-body">
+          <div id="settings-inline-alert-slot"></div>
           <div class="param-grid">
             <div class="field param-span-2">
               <label for="cfg-proxy">Proxy Server（可选，用于访问 Flow 与 reCAPTCHA）</label>
@@ -2621,10 +2835,6 @@ function renderSettingsDrawer() {
               </div>
             </div>
             <div class="field">
-              <label for="cfg-max-credits">单次积分上限 (Max Credits)</label>
-              <input id="cfg-max-credits" type="number" min="0" value="${escapeHtml(draftSettings.maxCreditsPerJob)}" />
-            </div>
-            <div class="field">
               <label for="cfg-default-image-model">默认图片模型</label>
               <select id="cfg-default-image-model">
                 ${allImageModels
@@ -2635,7 +2845,7 @@ function renderSettingsDrawer() {
                   .join("")}
               </select>
             </div>
-            <div class="field param-span-2">
+            <div class="field">
               <label for="cfg-default-video-model">默认视频模型</label>
               <select id="cfg-default-video-model">
                 ${allVideoModels
@@ -2645,6 +2855,10 @@ function renderSettingsDrawer() {
                   )
                   .join("")}
               </select>
+            </div>
+            <div class="field param-span-2">
+              <label for="cfg-max-credits">单次积分上限 (Max Credits)</label>
+              <input id="cfg-max-credits" type="number" min="0" value="${escapeHtml(draftSettings.maxCreditsPerJob)}" />
             </div>
           </div>
         </div>
@@ -2658,17 +2872,15 @@ function renderSettingsDrawer() {
     </div>
   `;
 
+  bindInlineModalAlert(document.getElementById("settings-inline-alert-slot"), resolveActiveAlert());
+
   document.getElementById("settings-modal-backdrop")?.addEventListener("click", (e) => {
     if (e.target?.id === "settings-modal-backdrop") {
-      showSettingsDrawer = false;
-      renderTopbar();
-      renderSettingsDrawer();
+      closeSettingsDrawer({ restoreFocus: true });
     }
   });
   document.getElementById("btn-close-settings-drawer")?.addEventListener("click", () => {
-    showSettingsDrawer = false;
-    renderTopbar();
-    renderSettingsDrawer();
+    closeSettingsDrawer({ restoreFocus: true });
   });
   document.getElementById("cfg-proxy")?.addEventListener("input", (e) => {
     draftSettings.proxyServer = e.target.value;
@@ -2694,7 +2906,49 @@ function renderSettingsDrawer() {
   document.getElementById("btn-save-settings")?.addEventListener("click", handleSaveSettings);
 }
 
+function buildDirBreadcrumbs(dirPath) {
+  const raw = String(dirPath || "").trim();
+  if (!raw) return [];
+  if (raw === "/") return [{ label: "/", path: "/" }];
+
+  const winMatch = raw.match(/^([A-Za-z]:)([\\/].*)?$/);
+  if (winMatch) {
+    const drive = winMatch[1];
+    const rest = (winMatch[2] || "").replace(/^[\\/]+/, "");
+    const sep = raw.includes("\\") ? "\\" : "/";
+    const crumbs = [{ label: `${drive}${sep}`, path: `${drive}${sep}` }];
+    if (rest) {
+      const parts = rest.split(/[\\/]+/).filter(Boolean);
+      let acc = drive;
+      for (const part of parts) {
+        acc += `${sep}${part}`;
+        crumbs.push({ label: part, path: acc });
+      }
+    }
+    return crumbs;
+  }
+
+  const isAbs = raw.startsWith("/");
+  const parts = raw.split("/").filter(Boolean);
+  const crumbs = isAbs ? [{ label: "/", path: "/" }] : [];
+  let acc = "";
+  for (const part of parts) {
+    acc = isAbs ? `${acc}/${part}` : acc ? `${acc}/${part}` : part;
+    crumbs.push({ label: part, path: acc });
+  }
+  return crumbs;
+}
+
+function closeDirBrowser({ restoreFocus = false } = {}) {
+  dirBrowser.open = false;
+  renderDirBrowserModal();
+  const prev = dirBrowserReturnFocusEl;
+  dirBrowserReturnFocusEl = null;
+  if (restoreFocus) restoreFocusEl(prev);
+}
+
 async function openDirBrowser(startPath, { autoSave = false } = {}) {
+  dirBrowserReturnFocusEl = document.activeElement;
   dirBrowser.open = true;
   dirBrowser.loading = true;
   dirBrowser.autoSave = Boolean(autoSave);
@@ -2742,10 +2996,12 @@ async function confirmDirBrowserSelection() {
   draftSettings.outputDir = chosen;
   const shouldAutoSave = dirBrowser.autoSave;
   dirBrowser.open = false;
+  dirBrowserReturnFocusEl = null;
   renderDirBrowserModal();
 
   if (showSettingsDrawer) {
     renderSettingsDrawer();
+    document.getElementById("btn-browse-outdir")?.focus();
   }
 
   if (shouldAutoSave) {
@@ -2774,12 +3030,14 @@ function renderDirBrowserModal() {
     return;
   }
 
+  const crumbs = buildDirBreadcrumbs(dirBrowser.currentPath);
+
   slot.innerHTML = `
     <div class="modal-backdrop" id="dir-browser-backdrop">
       <section class="modal-dialog dir-browser-dialog" id="dir-browser-modal" role="dialog" aria-modal="true" aria-label="选择输出目录">
         <div class="modal-header">
           <h2 class="modal-title">选择输出目录</h2>
-          <button class="btn btn-xs" id="btn-close-dir-browser" type="button">取消</button>
+          <button class="modal-close-btn" id="btn-close-dir-browser" type="button" title="取消并关闭" aria-label="关闭目录选择">×</button>
         </div>
         <div class="modal-body">
           ${
@@ -2800,6 +3058,21 @@ function renderDirBrowserModal() {
             <button class="btn btn-xs" id="btn-dir-up" type="button" ${!dirBrowser.parentPath || dirBrowser.loading ? "disabled" : ""}>上一级</button>
             <span class="dir-current-path" title="${escapeHtml(dirBrowser.currentPath)}">${escapeHtml(dirBrowser.currentPath || "加载中…")}</span>
           </div>
+          ${
+            crumbs.length > 0
+              ? `
+                <nav class="dir-breadcrumbs" aria-label="目录路径导航">
+                  ${crumbs
+                    .map((c, idx) => {
+                      const isLast = idx === crumbs.length - 1;
+                      const showSep = idx > 0 && crumbs[idx - 1].label !== "/";
+                      return `${showSep ? `<span class="dir-crumb-sep" aria-hidden="true">/</span>` : ""}<button class="dir-crumb-btn ${isLast ? "active" : ""}" data-dir-nav="${escapeHtml(c.path)}" type="button" title="${escapeHtml(c.path)}" ${dirBrowser.loading ? "disabled" : ""}>${escapeHtml(c.label)}</button>`;
+                    })
+                    .join("")}
+                </nav>
+              `
+              : ""
+          }
           ${dirBrowser.error ? `<div class="job-error">${escapeHtml(dirBrowser.error)}</div>` : ""}
           <div class="dir-list">
             ${
@@ -2810,7 +3083,7 @@ function renderDirBrowserModal() {
                   : dirBrowser.directories
                       .map(
                         (d) =>
-                          `<button class="dir-item" data-dir-nav="${escapeHtml(d.path)}" type="button"><span>📁</span><span class="dir-item-name">${escapeHtml(d.name)}</span></button>`
+                          `<button class="dir-item" data-dir-nav="${escapeHtml(d.path)}" type="button">${ICON_FOLDER}<span class="dir-item-name">${escapeHtml(d.name)}</span></button>`
                       )
                       .join("")
             }
@@ -2828,15 +3101,18 @@ function renderDirBrowserModal() {
     </div>
   `;
 
+  const pathEl = slot.querySelector(".dir-current-path");
+  if (pathEl) {
+    pathEl.scrollLeft = pathEl.scrollWidth;
+  }
+
   document.getElementById("dir-browser-backdrop")?.addEventListener("click", (e) => {
     if (e.target?.id === "dir-browser-backdrop") {
-      dirBrowser.open = false;
-      renderDirBrowserModal();
+      closeDirBrowser({ restoreFocus: true });
     }
   });
   document.getElementById("btn-close-dir-browser")?.addEventListener("click", () => {
-    dirBrowser.open = false;
-    renderDirBrowserModal();
+    closeDirBrowser({ restoreFocus: true });
   });
   document.getElementById("btn-dir-up")?.addEventListener("click", () => {
     if (dirBrowser.parentPath) loadDirectoryListing(dirBrowser.parentPath);
@@ -2847,8 +3123,17 @@ function renderDirBrowserModal() {
       if (target) loadDirectoryListing(target);
     });
   });
-  document.getElementById("dir-new-folder-input")?.addEventListener("input", (e) => {
+  const newFolderEl = document.getElementById("dir-new-folder-input");
+  newFolderEl?.addEventListener("input", (e) => {
     dirBrowser.newFolderName = e.target.value;
+  });
+  newFolderEl?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      const name = (dirBrowser.newFolderName || "").trim();
+      if (!name || dirBrowser.loading) return;
+      loadDirectoryListing(dirBrowser.currentPath, name);
+    }
   });
   document.getElementById("btn-dir-create-folder")?.addEventListener("click", () => {
     const name = (dirBrowser.newFolderName || "").trim();
@@ -2856,6 +3141,14 @@ function renderDirBrowserModal() {
     loadDirectoryListing(dirBrowser.currentPath, name);
   });
   document.getElementById("btn-dir-confirm")?.addEventListener("click", confirmDirBrowserSelection);
+}
+
+function closePromptModal({ restoreFocus = false } = {}) {
+  promptModalJobId = null;
+  renderPromptModal();
+  const prev = promptReturnFocusEl;
+  promptReturnFocusEl = null;
+  if (restoreFocus) restoreFocusEl(prev);
 }
 
 function renderPromptModal() {
@@ -2877,7 +3170,7 @@ function renderPromptModal() {
       <section class="modal-dialog" id="prompt-modal" role="dialog" aria-modal="true" aria-label="完整提示词">
         <div class="modal-header">
           <h2 class="modal-title">完整提示词</h2>
-          <button class="btn btn-xs" id="btn-close-prompt-modal" type="button">关闭</button>
+          <button class="modal-close-btn" id="btn-close-prompt-modal" type="button" title="关闭" aria-label="关闭完整提示词">×</button>
         </div>
         <div class="modal-body">
           <div class="field">
@@ -2905,18 +3198,15 @@ function renderPromptModal() {
 
   document.getElementById("prompt-modal-backdrop")?.addEventListener("click", (e) => {
     if (e.target?.id === "prompt-modal-backdrop") {
-      promptModalJobId = null;
-      renderPromptModal();
+      closePromptModal({ restoreFocus: true });
     }
   });
   document.getElementById("btn-close-prompt-modal")?.addEventListener("click", () => {
-    promptModalJobId = null;
-    renderPromptModal();
+    closePromptModal({ restoreFocus: true });
   });
   document.getElementById("btn-prompt-reuse")?.addEventListener("click", () => {
     const id = job.id;
-    promptModalJobId = null;
-    renderPromptModal();
+    closePromptModal({ restoreFocus: false });
     handleReuseJob(id);
   });
   document.getElementById("btn-prompt-copy")?.addEventListener("click", async () => {
@@ -2990,23 +3280,53 @@ function renderLightbox({ force = false } = {}) {
   const isImage = Boolean(lightboxMedia.mimeType?.startsWith("image/"));
   const stageHtml = getLightboxStageHtml();
 
-  const paramTags = [];
-  if (job?.mode) paramTags.push(job.mode === "video" ? "Veo 视频" : "图片");
-  if (job?.model) paramTags.push(job.model);
-  if (job?.aspectRatio) paramTags.push(job.aspectRatio);
-  if (job?.mode === "video" && job?.resolution) paramTags.push(job.resolution);
-  if (job?.mode === "video" && job?.duration) paramTags.push(`${job.duration}s`);
-  if (typeof job?.creditsCost === "number" && job.creditsCost > 0) {
-    paramTags.push(`⚡ ${job.creditsCost} 积分`);
+  const navSequence = getGalleryMediaSequence();
+  const currentNavIndex = navSequence.findIndex((item) => item.path === lightboxMedia.path);
+  const hasPrev = currentNavIndex > 0;
+  const hasNext = currentNavIndex >= 0 && currentNavIndex < navSequence.length - 1;
+
+  const paramTagsHtml = [];
+  if (job?.mode) {
+    paramTagsHtml.push(`<span class="badge badge-muted">${escapeHtml(job.mode === "video" ? "Veo 视频" : "图片")}</span>`);
   }
-  if (job?.createdAt) paramTags.push(formatTime(job.createdAt));
+  if (job?.model) {
+    paramTagsHtml.push(`<span class="badge badge-muted">${escapeHtml(job.model)}</span>`);
+  }
+  if (job?.aspectRatio) {
+    paramTagsHtml.push(`<span class="badge badge-muted">${escapeHtml(job.aspectRatio)}</span>`);
+  }
+  if (job?.mode === "video" && job?.resolution) {
+    paramTagsHtml.push(`<span class="badge badge-muted">${escapeHtml(job.resolution)}</span>`);
+  }
+  if (job?.mode === "video" && job?.duration) {
+    paramTagsHtml.push(`<span class="badge badge-muted">${escapeHtml(`${job.duration}s`)}</span>`);
+  }
+  if (typeof job?.creditsCost === "number" && job.creditsCost > 0) {
+    paramTagsHtml.push(`<span class="badge badge-muted">${ICON_SPARK}<span>${escapeHtml(String(job.creditsCost))} 积分</span></span>`);
+  }
+  if (job?.createdAt) {
+    paramTagsHtml.push(`<span class="badge badge-muted">${escapeHtml(formatTime(job.createdAt))}</span>`);
+  }
 
   slot.innerHTML = `
     <div class="lightbox-backdrop" id="lightbox-modal" data-lightbox-modal-path="${escapeHtml(lightboxMedia.path)}" role="dialog" aria-modal="true" aria-label="作品详情预览">
       <div class="lightbox-dialog">
         <div class="lightbox-header">
-          <span class="lightbox-title">${escapeHtml(lightboxMedia.filename)}</span>
-          <button class="btn btn-xs" id="btn-close-lightbox" type="button">关闭</button>
+          <div class="lightbox-header-left">
+            <span class="lightbox-title" title="${escapeHtml(lightboxMedia.filename)}">${escapeHtml(lightboxMedia.filename)}</span>
+            ${
+              navSequence.length > 0 && currentNavIndex >= 0
+                ? `
+                  <div class="lightbox-nav" aria-label="切换作品">
+                    <button class="btn btn-xs" id="btn-lightbox-prev" type="button" title="上一个 (←)" aria-label="上一个作品" ${!hasPrev ? "disabled" : ""}>‹</button>
+                    <span class="lightbox-counter">${currentNavIndex + 1} / ${navSequence.length}</span>
+                    <button class="btn btn-xs" id="btn-lightbox-next" type="button" title="下一个 (→)" aria-label="下一个作品" ${!hasNext ? "disabled" : ""}>›</button>
+                  </div>
+                `
+                : ""
+            }
+          </div>
+          <button class="modal-close-btn" id="btn-close-lightbox" type="button" title="关闭" aria-label="关闭作品详情">×</button>
         </div>
         <div class="lightbox-body">
           <div class="lightbox-stage" id="lightbox-stage">
@@ -3016,58 +3336,85 @@ function renderLightbox({ force = false } = {}) {
             ${job?.prompt ? `<div class="lightbox-prompt-text">${escapeHtml(job.prompt)}</div>` : ""}
             ${job?.optimizedPrompt ? `<div class="job-subprompt">执行提示词：${escapeHtml(job.optimizedPrompt)}</div>` : ""}
             ${
-              paramTags.length > 0
-                ? `<div class="lightbox-param-tags">${paramTags.map((t) => `<span class="badge badge-muted">${escapeHtml(t)}</span>`).join("")}</div>`
+              paramTagsHtml.length > 0
+                ? `<div class="lightbox-param-tags">${paramTagsHtml.join("")}</div>`
                 : ""
             }
             <div class="muted-text" style="font-family:var(--mono);">${escapeHtml(lightboxMedia.path)}</div>
-            <div class="save-copy-box">
-              <input type="text" id="lightbox-save-copy-input" placeholder="另存副本路径（留空存到 ~/Downloads）" value="${escapeHtml(lightboxSaveCopyDraft)}" />
+            <div class="lightbox-save-field">
+              <label class="lightbox-save-label" for="lightbox-save-copy-input">另存副本路径（可选，留空保存到 ~/Downloads）</label>
+              <div class="save-copy-box">
+                <input type="text" id="lightbox-save-copy-input" placeholder="另存副本路径（留空存到 ~/Downloads）" value="${escapeHtml(lightboxSaveCopyDraft)}" />
+              </div>
             </div>
           </div>
         </div>
         <div class="lightbox-footer">
-          ${
-            job
-              ? `<button class="btn btn-sm" id="btn-lightbox-reuse" type="button">复用参数</button>`
-              : ""
-          }
-          ${
-            isImage && lightboxMedia.exists !== false
-              ? `
-                <button class="btn btn-sm" id="btn-lightbox-set-ref" type="button">设为参考图</button>
-                <button class="btn btn-sm" id="btn-lightbox-set-end-frame" type="button">设为尾帧</button>
-              `
-              : ""
-          }
-          <button class="btn btn-sm" data-open-path="${escapeHtml(lightboxMedia.path)}" type="button">侧边栏打开</button>
-          <button class="btn btn-sm btn-primary" id="btn-lightbox-save-copy" type="button">另存副本</button>
           <button class="btn btn-sm btn-danger" id="btn-lightbox-delete" type="button">删除</button>
+          <div class="lightbox-footer-actions">
+            ${
+              job
+                ? `<button class="btn btn-sm" id="btn-lightbox-reuse" type="button">复用参数</button>`
+                : ""
+            }
+            ${
+              isImage && lightboxMedia.exists !== false
+                ? `
+                  <button class="btn btn-sm" id="btn-lightbox-set-ref" type="button">设为参考图</button>
+                  <button class="btn btn-sm" id="btn-lightbox-set-end-frame" type="button">设为尾帧</button>
+                `
+                : ""
+            }
+            <button class="btn btn-sm" data-open-path="${escapeHtml(lightboxMedia.path)}" type="button">侧边栏打开</button>
+            <button class="btn btn-sm btn-primary" id="btn-lightbox-save-copy" type="button">另存副本</button>
+          </div>
         </div>
       </div>
     </div>
   `;
 
+  document.getElementById("btn-lightbox-prev")?.addEventListener("click", () => {
+    if (hasPrev) {
+      const target = navSequence[currentNavIndex - 1];
+      openLightboxForMedia(target.path, target.jobId);
+    }
+  });
+
+  document.getElementById("btn-lightbox-next")?.addEventListener("click", () => {
+    if (hasNext) {
+      const target = navSequence[currentNavIndex + 1];
+      openLightboxForMedia(target.path, target.jobId);
+    }
+  });
+
   document.getElementById("btn-close-lightbox")?.addEventListener("click", () => {
-    lightboxMedia = null;
-    renderLightbox();
+    closeLightbox();
   });
 
   document.getElementById("lightbox-modal")?.addEventListener("click", (e) => {
     if (e.target?.id === "lightbox-modal") {
-      lightboxMedia = null;
-      renderLightbox();
+      closeLightbox();
     }
   });
 
-  document.getElementById("lightbox-save-copy-input")?.addEventListener("input", (e) => {
+  const lightboxSaveInputEl = document.getElementById("lightbox-save-copy-input");
+  lightboxSaveInputEl?.addEventListener("input", (e) => {
     lightboxSaveCopyDraft = e.target.value;
+  });
+  lightboxSaveInputEl?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      if (lightboxMedia?.path) {
+        handleSaveMediaCopy(lightboxMedia.path, lightboxSaveCopyDraft);
+      }
+    }
   });
 
   document.getElementById("btn-lightbox-reuse")?.addEventListener("click", () => {
     if (lightboxMedia?.jobId) {
       const targetJobId = lightboxMedia.jobId;
       lightboxMedia = null;
+      lightboxReturnFocusEl = null;
       renderLightbox();
       handleReuseJob(targetJobId);
     }
@@ -3081,8 +3428,7 @@ function renderLightbox({ force = false } = {}) {
     } else if (!draft.referenceImagePaths.includes(p)) {
       draft.referenceImagePaths = [...draft.referenceImagePaths, p];
     }
-    lightboxMedia = null;
-    renderLightbox();
+    closeLightbox();
     renderComposer();
     setBanner("已设为创作参考图。", "info");
   });
@@ -3097,8 +3443,7 @@ function renderLightbox({ force = false } = {}) {
     if (draft.referenceImagePaths.length > 1) {
       draft.referenceImagePaths = [draft.referenceImagePaths[0]];
     }
-    lightboxMedia = null;
-    renderLightbox();
+    closeLightbox();
     renderComposer();
     setBanner("已切换为 Veo 视频并将该图设为尾帧。", "info");
   });
@@ -3134,12 +3479,44 @@ function applyHostContext(ctx) {
   }
 }
 
-// Global Escape & click-outside handlers for popovers / drawers / modals
+// Global Escape, Lightbox Arrow navigation & click-outside handlers
 document.addEventListener("keydown", (e) => {
+  if (lightboxMedia && (e.key === "ArrowLeft" || e.key === "ArrowRight") && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    const activeEl = document.activeElement;
+    const tag = activeEl?.tagName?.toLowerCase() || "";
+    if (
+      tag !== "input" &&
+      tag !== "textarea" &&
+      tag !== "select" &&
+      tag !== "video" &&
+      !activeEl?.isContentEditable
+    ) {
+      const seq = getGalleryMediaSequence();
+      const idx = seq.findIndex((item) => item.path === lightboxMedia.path);
+      if (e.key === "ArrowLeft" && idx > 0) {
+        e.preventDefault();
+        openLightboxForMedia(seq[idx - 1].path, seq[idx - 1].jobId);
+        return;
+      }
+      if (e.key === "ArrowRight" && idx >= 0 && idx < seq.length - 1) {
+        e.preventDefault();
+        openLightboxForMedia(seq[idx + 1].path, seq[idx + 1].jobId);
+        return;
+      }
+    }
+  }
+
   if (e.key !== "Escape") return;
   if (lightboxMedia) {
-    lightboxMedia = null;
-    renderLightbox();
+    closeLightbox();
+    return;
+  }
+  if (dirBrowser.open) {
+    closeDirBrowser({ restoreFocus: true });
+    return;
+  }
+  if (promptModalJobId) {
+    closePromptModal({ restoreFocus: true });
     return;
   }
   if (activePopover) {
@@ -3148,26 +3525,11 @@ document.addEventListener("keydown", (e) => {
     return;
   }
   if (showSettingsDrawer) {
-    showSettingsDrawer = false;
-    renderTopbar();
-    renderSettingsDrawer();
-    return;
-  }
-  if (dirBrowser.open) {
-    dirBrowser.open = false;
-    renderDirBrowserModal();
-    return;
-  }
-  if (promptModalJobId) {
-    promptModalJobId = null;
-    renderPromptModal();
+    closeSettingsDrawer({ restoreFocus: true });
     return;
   }
   if (showAuthDrawer) {
-    authDrawerToggledByUser = true;
-    showAuthDrawer = false;
-    renderTopbar();
-    renderAuthDrawer();
+    closeAuthDrawer({ restoreFocus: true });
     return;
   }
   if (sidebarOpenNarrow) {
