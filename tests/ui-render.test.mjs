@@ -344,7 +344,7 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
 
     const previewRequestedPaths = new Set();
 
-    await page.exposeFunction("__handleToolCall", (name, args) => {
+    await page.exposeFunction("__handleToolCall", async (name, args) => {
       if (name === "get_state") {
         return {
           content: [{ type: "text", text: "ok" }],
@@ -437,9 +437,14 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
     await frame.locator(".composer-dock").waitFor({ state: "visible" });
     await frame.locator("#credits-pill").getByText("1,050 积分").waitFor({ state: "visible" });
 
-    // Wait for thumbnail #14 (beyond 12 items!) to finish loading
+    // Wait for thumbnail #14 (beyond 12 items!) AND auto-loaded video preview
     await frame.locator("img[alt='img_14.png']").waitFor({ state: "visible", timeout: 8000 });
-    assert.equal(previewRequestedPaths.size, 14, "All 14 image thumbnails must load beyond the old 12-item slice");
+    await frame.locator("video.media-video-player").waitFor({ state: "visible", timeout: 8000 });
+    assert.equal(
+      previewRequestedPaths.size,
+      15,
+      "All 14 image thumbnails plus 1 auto-loaded video preview must load"
+    );
 
     // Verify wide sidebar is visible and not collapsed
     const sidebarBox = await frame.locator("#studio-sidebar").boundingBox();
@@ -533,7 +538,7 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
       page.on("pageerror", (err) => errors.push(`pageerror: ${err.message}`));
 
       await page.goto(server.url);
-      await page.exposeFunction("__handleToolCall", (name, args) => {
+      await page.exposeFunction("__handleToolCall", async (name, args) => {
         if (name === "get_state") {
           return {
             content: [{ type: "text", text: "ok" }],
@@ -645,11 +650,13 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
       const frameHandle = await page.$("#studio-frame");
       const contentFrame = await frameHandle.contentFrame();
 
-      // Auth drawer opens automatically as a modal when needs_attention
+      // Auth drawer opens automatically as a modal when needs_attention, defaulting to Standalone Login tab first
       await frame.locator("#auth-drawer").waitFor({ state: "visible" });
+      assert.equal(await frame.locator("#auth-tab-window").getAttribute("aria-selected"), "true", "Standalone Login tab must be active by default");
       assert.equal(await frame.locator(".alert-banner").count(), 1);
 
-      // Import cookies (clears input & closes auth modal), then dismiss alert banner
+      // Switch to Cookie Import tab, import cookies (clears input & closes auth modal), then dismiss alert banner
+      await frame.locator("#auth-tab-cookie").click();
       await frame.locator("#cookie-input").fill('[{"name":"SID","value":"secret_val","domain":".google.com"}]');
       await frame.locator("#btn-import-cookies").click();
       await frame.locator("#credits-pill").getByText("1,050 积分").waitFor({ state: "visible" });
@@ -659,12 +666,13 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
       await frame.locator("#btn-dismiss-alert").click();
       await frame.locator(".alert-banner").waitFor({ state: "detached" });
 
-      // Re-open auth drawer -> check auth -> clear auth -> re-import
+      // Re-open auth drawer -> check auth -> clear auth -> switch to cookie tab & re-import
       await frame.locator("#btn-toggle-auth-drawer").click();
       await frame.locator("#auth-drawer").waitFor({ state: "visible" });
       await frame.locator("#btn-check-auth").click();
       await frame.locator("#btn-clear-auth").click();
       await frame.locator("#credits-pill").getByText("-- 积分").waitFor({ state: "visible" });
+      await frame.locator("#auth-tab-cookie").click();
       await frame.locator("#cookie-input").fill("SID=abc; HSID=xyz");
       await frame.locator("#btn-import-cookies").click();
       await frame.locator("#credits-pill").getByText("1,050 积分").waitFor({ state: "visible" });
@@ -708,10 +716,12 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
       );
       await frame.locator("#chip-filter-all").click();
 
-      // Confirm no duplicate 账号/Cookie button in sidebar
+      // Confirm no duplicate 账号/Cookie or output-dir button in sidebar, and Settings button label is "设置"
       assert.equal(await frame.locator("#btn-sidebar-auth").count(), 0, "Sidebar must NOT duplicate 账号/Cookie button");
+      assert.equal(await frame.locator("#btn-sidebar-browse-outdir").count(), 0, "Sidebar must NOT duplicate save directory picker");
+      assert.equal((await frame.locator("#btn-sidebar-settings").textContent()).trim(), "设置");
 
-      // Open and inspect Flow-style unified params popover & refs popover at narrow viewport
+      // Open and inspect Flow-style unified params popover & upward-floating dropdown menus at narrow viewport
       await frame.locator("#btn-popover-params").click();
       await frame.locator("#composer-popover").waitFor({ state: "visible" });
       {
@@ -722,6 +732,17 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
 
       // Image models capability switching: Nano Banana 3 (1k/2k + thinking) vs 2.1 (thinking only) vs 2 Lite (count only)
       await frame.locator("#model-picker-trigger").click();
+      // Verify upward-floating standalone model menu sits above its trigger without clipping viewport top
+      {
+        const modelMenuBounds = await contentFrame.evaluate(() => {
+          const trigger = document.getElementById("model-picker-trigger")?.getBoundingClientRect();
+          const menu = document.getElementById("model-picker-menu")?.getBoundingClientRect();
+          return trigger && menu ? { triggerTop: trigger.top, menuBottom: menu.bottom, menuTop: menu.top } : null;
+        });
+        assert.ok(modelMenuBounds, "Model menu must render");
+        assert.ok(modelMenuBounds.menuBottom <= modelMenuBounds.triggerTop + 2, `Model menu must float upward above trigger (${JSON.stringify(modelMenuBounds)})`);
+        assert.ok(modelMenuBounds.menuTop >= 0, `Model menu must not clip top edge (${JSON.stringify(modelMenuBounds)})`);
+      }
       await frame.locator("[data-select-model='Nano Banana 3']").click();
       await frame.locator("[data-select-resolution='2k']").waitFor({ state: "visible" });
       await frame.locator("[data-select-thinking='medium']").waitFor({ state: "visible" });
@@ -733,8 +754,18 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
       await frame.locator("[data-select-model='Nano Banana 2 Lite']").click();
       assert.equal(await frame.locator("[data-select-thinking='medium']").count(), 0, "Nano Banana 2 Lite must not show thinking level");
 
-      // Image 14-ratio 2-column grid menu
+      // Image 14-ratio 2-column upward-floating standalone grid menu
       await frame.locator("#ratio-picker-trigger").click();
+      {
+        const ratioMenuBounds = await contentFrame.evaluate(() => {
+          const trigger = document.getElementById("ratio-picker-trigger")?.getBoundingClientRect();
+          const menu = document.getElementById("ratio-picker-menu")?.getBoundingClientRect();
+          return trigger && menu ? { triggerTop: trigger.top, menuBottom: menu.bottom, menuTop: menu.top } : null;
+        });
+        assert.ok(ratioMenuBounds, "Ratio menu must render");
+        assert.ok(ratioMenuBounds.menuBottom <= ratioMenuBounds.triggerTop + 2, `Ratio menu must float upward above trigger (${JSON.stringify(ratioMenuBounds)})`);
+        assert.ok(ratioMenuBounds.menuTop >= 0, `Ratio menu must not clip top edge (${JSON.stringify(ratioMenuBounds)})`);
+      }
       assert.equal(await frame.locator("#ratio-picker-menu [data-select-ratio]").count(), 14, "Image ratio picker must render all 14 aspect ratios");
       await frame.locator("[data-select-ratio='21:9']").click();
 
@@ -800,7 +831,7 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
     page.on("pageerror", (err) => errors.push(`pageerror: ${err.message}`));
 
     await page.goto(server.url);
-    await page.exposeFunction("__handleToolCall", (name, args) => {
+    await page.exposeFunction("__handleToolCall", async (name, args) => {
       if (name === "get_state") {
         return {
           content: [{ type: "text", text: "ok" }],
@@ -932,7 +963,7 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
     page.on("pageerror", (err) => errors.push(`pageerror: ${err.message}`));
 
     await page.goto(server.url);
-    await page.exposeFunction("__handleToolCall", (name, args) => {
+    await page.exposeFunction("__handleToolCall", async (name, args) => {
       if (name === "get_state") {
         return {
           content: [{ type: "text", text: "ok" }],
@@ -1096,7 +1127,7 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
     await page.goto(server.url);
     let getStateCount = 0;
 
-    await page.exposeFunction("__handleToolCall", (name, args) => {
+    await page.exposeFunction("__handleToolCall", async (name, args) => {
       if (name === "get_state") {
         getStateCount += 1;
         const pct = getStateCount === 1 ? 55 : getStateCount === 2 ? 85 : 100;
@@ -1255,7 +1286,7 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
       },
     ];
 
-    await page.exposeFunction("__handleToolCall", (name, args) => {
+    await page.exposeFunction("__handleToolCall", async (name, args) => {
       if (name === "get_state") {
         return {
           content: [{ type: "text", text: "ok" }],
@@ -1389,12 +1420,16 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
     await frame.locator("#lightbox-modal").waitFor({ state: "detached" });
     await frame.locator("[data-media-path='/tmp/flow-outputs/g_1.png']").waitFor({ state: "detached" });
 
-    // Card inline video preview -> renders video.media-video-player via get_media_preview({ includeVideoDataUrl: true })
-    await frame.locator("[data-preview-video='/tmp/flow-outputs/g_v1.mp4']").click();
+    // Card inline video preview auto-loads video.media-video-player via get_media_preview({ includeVideoDataUrl: true }) without manual click
     await frame.locator("video.media-video-player").waitFor({ state: "visible" });
+    assert.equal(
+      await frame.locator("video.media-video-player").getAttribute("preload"),
+      "metadata"
+    );
 
-    // Open video lightbox -> displays <video controls>, NO 设为参考图/设为尾帧 buttons!
-    await frame.locator("[data-lightbox-path='/tmp/flow-outputs/g_v1.mp4']").first().click();
+    // Open video lightbox via Flow hover caption -> displays <video controls>, NO 设为参考图/设为尾帧 buttons!
+    await frame.locator("[data-media-path='/tmp/flow-outputs/g_v1.mp4']").hover();
+    await frame.locator("[data-media-path='/tmp/flow-outputs/g_v1.mp4'] [data-lightbox-path='/tmp/flow-outputs/g_v1.mp4']").first().click();
     await frame.locator("#lightbox-modal video").waitFor({ state: "visible" });
     assert.equal(await frame.locator("#btn-lightbox-set-ref").count(), 0, "设为参考图 must NOT appear on video outputs");
     assert.equal(await frame.locator("#btn-lightbox-set-end-frame").count(), 0, "设为尾帧 must NOT appear on video outputs");
@@ -1425,7 +1460,7 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
       page.on("pageerror", (err) => errors.push(`pageerror: ${err.message}`));
 
       await page.goto(server.url);
-      await page.exposeFunction("__handleToolCall", (name, args) => {
+      await page.exposeFunction("__handleToolCall", async (name, args) => {
         if (name === "get_state") {
           return {
             content: [{ type: "text", text: "ok" }],
@@ -1674,12 +1709,14 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
       const contentFrame = await frameHandle.contentFrame();
 
       await frame.locator("#active-queue-section").getByText("50%", { exact: true }).waitFor({ state: "visible" });
-      // Verify download button exists on card and poll tick progresses cleanly
+      // Verify Flow-style hover pill exposes download button on hover and poll tick progresses cleanly
+      await frame.locator("[data-media-path='/tmp/flow-outputs/poll_img.png']").hover();
       await frame.locator("[data-download-media='/tmp/flow-outputs/poll_img.png']").waitFor({ state: "visible" });
       await frame.locator("#active-queue-section").getByText("70%", { exact: true }).waitFor({ state: "visible", timeout: 4500 });
 
-      // Open video lightbox (async 600ms video preview), immediately focus #lightbox-save-copy-input
-      await frame.locator("[data-lightbox-path='/tmp/flow-outputs/poll_vid.mp4']").first().click();
+      // Open video lightbox via Flow hover caption (async 600ms video preview), immediately focus #lightbox-save-copy-input
+      await frame.locator("[data-media-path='/tmp/flow-outputs/poll_vid.mp4']").hover();
+      await frame.locator("[data-media-path='/tmp/flow-outputs/poll_vid.mp4'] [data-lightbox-path='/tmp/flow-outputs/poll_vid.mp4']").first().click();
       await frame.locator("#lightbox-save-copy-input").waitFor({ state: "visible" });
       await frame.locator("#lightbox-save-copy-input").focus();
       await frame.locator("#lightbox-save-copy-input").fill("/tmp/my-vid-copy.mp4");
@@ -1785,7 +1822,7 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
       page.on("pageerror", (err) => errors.push(`pageerror: ${err.message}`));
 
       await page.goto(server.url);
-      await page.exposeFunction("__handleToolCall", (name, args) => {
+      await page.exposeFunction("__handleToolCall", async (name, args) => {
         if (name === "get_state") {
           return {
             content: [{ type: "text", text: "ok" }],
@@ -1845,7 +1882,7 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
       const contentFrame = await frameHandle.contentFrame();
 
       await frame.locator(".sidebar-label").waitFor({ state: "visible" });
-      await frame.locator(".gallery-meta-line").first().waitFor({ state: "visible" });
+      await frame.locator(".gallery-card").first().waitFor({ state: "visible" });
       await frame.locator("#active-queue-section .badge-accent").first().waitFor({ state: "visible" });
       assert.equal(await frame.locator("#btn-refresh-state").count(), 0, "Redundant topbar refresh button should be removed");
 
@@ -1916,7 +1953,7 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
 
           const selectors = [
             ".sidebar-label",
-            ".gallery-meta-line",
+            ".sidebar-meta-title",
             ".credits-pill",
             ".badge-accent",
             ".btn-tinted",
@@ -1964,7 +2001,7 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
       page.on("pageerror", (err) => errors.push(`pageerror: ${err.message}`));
 
       await page.goto(server.url);
-      await page.exposeFunction("__handleToolCall", (name, args) => {
+      await page.exposeFunction("__handleToolCall", async (name, args) => {
         if (name === "get_state") {
           return {
             content: [{ type: "text", text: "ok" }],
@@ -2091,7 +2128,8 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
       await page.keyboard.press("Escape");
       await frame.locator("#settings-drawer").waitFor({ state: "detached" });
 
-      // Download button opens directory browser modal for choosing local save folder
+      // Hover card -> download button opens directory browser modal for choosing local save folder
+      await frame.locator("[data-media-path='/tmp/flow-outputs/m3_1.png']").hover();
       await frame.locator("[data-download-media='/tmp/flow-outputs/m3_1.png']").click();
       await frame.locator("#dir-browser-modal").waitFor({ state: "visible" });
       await frame.locator("#btn-dir-confirm").click();
@@ -2185,7 +2223,7 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
         page.on("pageerror", (err) => errors.push(`pageerror: ${err.message}`));
 
         await page.goto(server.url);
-        await page.exposeFunction("__handleToolCall", (name, args) => {
+        await page.exposeFunction("__handleToolCall", async (name, args) => {
           if (name === "get_state") {
             return {
               content: [{ type: "text", text: "ok" }],
@@ -2407,8 +2445,9 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
             structuredContent: {
               path: args.path,
               mimeType: "video/mp4",
-              previewable: Boolean(args.includeVideoDataUrl),
-              dataUrl: args.includeVideoDataUrl ? TINY_VIDEO_DATA_URL : null,
+              previewable: false,
+              dataUrl: null,
+              reason: "Video larger than 8 MiB; open in side pane instead",
             },
           };
         }
@@ -2436,17 +2475,17 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
       const cardMetrics360 = await contentFrame360.evaluate(() => {
         const wrap = document.querySelector(".gallery-media-wrap");
         const title = document.querySelector(".gallery-media-wrap .media-placeholder-title");
-        const aspectPill = document.querySelector(".gallery-overlay-badges .overlay-pill:last-child");
+        const caption = document.querySelector(".gallery-media-wrap .gallery-hover-caption");
         const wr = wrap.getBoundingClientRect();
         const tr = title.getBoundingClientRect();
+        const cr = caption.getBoundingClientRect();
         return {
           wrapLeft: wr.left,
           wrapRight: wr.right,
           titleLeft: tr.left,
           titleRight: tr.right,
-          aspectText: aspectPill.innerText.trim(),
-          aspectScrollWidth: aspectPill.scrollWidth,
-          aspectClientWidth: aspectPill.clientWidth,
+          captionLeft: cr.left,
+          captionRight: cr.right,
         };
       });
       assert.ok(
@@ -2454,10 +2493,10 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
           cardMetrics360.titleRight <= cardMetrics360.wrapRight + 1,
         `360x780: .media-placeholder-title (${cardMetrics360.titleLeft}..${cardMetrics360.titleRight}) must sit within .gallery-media-wrap (${cardMetrics360.wrapLeft}..${cardMetrics360.wrapRight})`
       );
-      assert.equal(cardMetrics360.aspectText, "16:9");
       assert.ok(
-        cardMetrics360.aspectScrollWidth <= cardMetrics360.aspectClientWidth + 1,
-        `360x780: .overlay-pill:last-child scrollWidth (${cardMetrics360.aspectScrollWidth}) must be <= clientWidth + 1 (${cardMetrics360.aspectClientWidth + 1})`
+        cardMetrics360.captionLeft >= cardMetrics360.wrapLeft - 1 &&
+          cardMetrics360.captionRight <= cardMetrics360.wrapRight + 1,
+        `360x780: .gallery-hover-caption (${cardMetrics360.captionLeft}..${cardMetrics360.captionRight}) must sit within .gallery-media-wrap (${cardMetrics360.wrapLeft}..${cardMetrics360.wrapRight})`
       );
 
       // #dir-browser-modal breadcrumb check for currentPath: "/home/hycer"
@@ -2603,8 +2642,8 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
           ".studio-topbar",
           "#studio-sidebar",
           ".sidebar-label",
+          ".sidebar-meta-title",
           ".gallery-card",
-          ".gallery-meta-line",
           ".credits-pill",
           ".badge-accent",
           ".btn-tinted",
@@ -2635,7 +2674,7 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
     page.on("pageerror", (err) => errors.push(`pageerror: ${err.message}`));
 
     await page.goto(server.url);
-    await page.exposeFunction("__handleToolCall", (name, args) => {
+    await page.exposeFunction("__handleToolCall", async (name, args) => {
       if (name === "get_state") {
         return { content: [{ type: "text", text: "ok" }], structuredContent: makeMockState() };
       }
@@ -2816,7 +2855,7 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
       projects: projectsState,
     });
 
-    await page.exposeFunction("__handleToolCall", (name, args) => {
+    await page.exposeFunction("__handleToolCall", async (name, args) => {
       if (name === "get_state") {
         return {
           content: [{ type: "text", text: "ok" }],
@@ -2898,7 +2937,14 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
           },
         };
       }
+      if (name === "update_settings") {
+        return {
+          content: [{ type: "text", text: "ok" }],
+          structuredContent: { ok: true, settings: args },
+        };
+      }
       if (name === "flow_sync_project_media") {
+        await new Promise((r) => setTimeout(r, 320));
         jobsState = [
           {
             id: "sync_media_1",
@@ -2949,6 +2995,7 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
         };
       }
       if (name === "delete_media") {
+        await new Promise((r) => setTimeout(r, 90));
         jobsState = jobsState
           .map((j) =>
             j.id === args.jobId || !args.jobId
@@ -2973,26 +3020,48 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
     const frame = page.frameLocator("#studio-frame");
 
     await frame.locator("img[alt='batch_1.png']").waitFor({ state: "visible" });
-    assert.equal(await frame.locator("#project-select").inputValue(), "proj_1");
+    assert.equal(await frame.locator("#project-select").getAttribute("data-current-project-id"), "proj_1");
 
-    // 1. Refresh projects -> select proj_2 -> create proj_3 -> sync project media
+    // 1. Refresh projects -> open custom themed project dropdown -> select proj_2 -> create proj_3 -> sync project media
     await frame.locator("#btn-sidebar-refresh-projects").click();
-    await frame.locator("#project-select option[value='proj_2']").waitFor({ state: "attached" });
-
-    await frame.locator("#project-select").selectOption("proj_2");
+    await frame.locator("#project-select").click();
+    await frame.locator("#project-select-menu [data-select-project='proj_2']").waitFor({ state: "visible" });
+    await frame.locator("#project-select-menu [data-select-project='proj_2']").click();
     await frame.locator(".alert-banner").getByText("Project Two").waitFor({ state: "visible" });
-    assert.equal(await frame.locator("#project-select").inputValue(), "proj_2");
+    assert.equal(await frame.locator("#project-select").getAttribute("data-current-project-id"), "proj_2");
 
     await frame.locator("#btn-sidebar-new-project").click();
     await frame.locator("#create-project-modal").waitFor({ state: "visible" });
     await frame.locator("#new-project-title-input").fill("Autumn Campaign");
     await frame.locator("#btn-confirm-create-project").click();
     await frame.locator("#create-project-modal").waitFor({ state: "detached" });
-    assert.equal(await frame.locator("#project-select").inputValue(), "proj_3");
+    assert.equal(await frame.locator("#project-select").getAttribute("data-current-project-id"), "proj_3");
 
     await frame.locator("#btn-sidebar-sync-media").click();
+    await frame.locator("#sync-progress-bar").waitFor({ state: "visible" });
     await frame.locator("img[alt='synced_1.png']").waitFor({ state: "visible" });
+    await frame.locator("#sync-progress-bar").waitFor({ state: "detached" });
     assert.equal(await frame.locator(".gallery-card").count(), 4);
+
+    // 1b. Verify Flow-style more menu (⋮) opens unclipped with Details, Reuse prompt, Add to prompt, Download, Open in side pane, Delete
+    await frame.locator("[data-media-path='/tmp/flow-outputs/batch_1.png']").hover();
+    await frame.locator("[data-more-menu='/tmp/flow-outputs/batch_1.png']").click();
+    await frame.locator(".gallery-more-menu [data-set-ref='/tmp/flow-outputs/batch_1.png']").waitFor({ state: "visible" });
+    await frame.locator(".gallery-more-menu [data-delete-media='/tmp/flow-outputs/batch_1.png']").waitFor({ state: "visible" });
+    await page.keyboard.press("Escape");
+    await frame.locator(".gallery-more-menu").waitFor({ state: "detached" });
+
+    // 1c. Verify Language switching (简体中文 -> English -> 简体中文)
+    await frame.locator("#btn-sidebar-settings").click();
+    await frame.locator("#cfg-language").selectOption("en");
+    await frame.locator("#btn-save-settings").click();
+    await frame.locator("#settings-drawer").waitFor({ state: "detached" });
+    assert.equal((await frame.locator("#btn-sidebar-settings").innerText()).trim(), "Settings");
+    await frame.locator("#btn-sidebar-settings").click();
+    await frame.locator("#cfg-language").selectOption("zh-CN");
+    await frame.locator("#btn-save-settings").click();
+    await frame.locator("#settings-drawer").waitFor({ state: "detached" });
+    assert.equal((await frame.locator("#btn-sidebar-settings").innerText()).trim(), "设置");
 
     // 2. Multi-select: select all -> clear -> select all -> batch download -> batch delete
     await frame.locator("#btn-toggle-multiselect").click();
@@ -3015,6 +3084,13 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
     await frame.locator("#confirm-modal").waitFor({ state: "visible" });
     await frame.locator("#btn-confirm-ok").click();
     await frame.locator("#confirm-modal").waitFor({ state: "detached" });
+    // Only batch-delete button shows loading text; batch-download must NOT show "下载中…"
+    await frame.locator("#btn-batch-delete").getByText("删除中…").waitFor({ state: "visible" });
+    const batchDownloadDuringDelete = (await frame.locator("#btn-batch-download").innerText()).trim();
+    assert.ok(
+      !batchDownloadDuringDelete.includes("下载中"),
+      `Batch download button must NOT enter loading state during batch delete (got "${batchDownloadDuringDelete}")`
+    );
     await frame.locator(".empty-state").waitFor({ state: "visible" });
     assert.equal(await frame.locator(".gallery-card").count(), 0);
     assert.equal(await frame.locator("#btn-select-all-media").count(), 0);

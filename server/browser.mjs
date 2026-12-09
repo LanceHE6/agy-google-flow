@@ -369,20 +369,41 @@ export function extractProjectsFromUpteDb(data) {
   const projects = [];
   const seen = new Set();
 
+  const findTitleCandidate = (arr, depth = 0) => {
+    if (!Array.isArray(arr) || depth > 3) return "";
+    for (let idx = 0; idx < arr.length; idx += 1) {
+      const item = arr[idx];
+      if (depth === 0 && idx === 0) continue;
+      if (typeof item === "string") {
+        const s = item.trim();
+        if (
+          s &&
+          s.length <= 120 &&
+          !UUID_RE.test(s) &&
+          !/^https?:\/\//i.test(s) &&
+          !/^(image|video)\//i.test(s) &&
+          !/^\d{4}-\d{2}-\d{2}T/.test(s)
+        ) {
+          return s;
+        }
+      }
+    }
+    for (let idx = 1; idx < arr.length; idx += 1) {
+      if (Array.isArray(arr[idx])) {
+        const nested = findTitleCandidate(arr[idx], depth + 1);
+        if (nested) return nested;
+      }
+    }
+    return "";
+  };
+
   const walk = (node) => {
     if (!Array.isArray(node)) return;
     if (typeof node[0] === "string" && UUID_RE.test(node[0])) {
       const id = node[0];
       if (!seen.has(id)) {
         seen.add(id);
-        const titleCandidate = node.find(
-          (item, idx) =>
-            idx > 0 &&
-            typeof item === "string" &&
-            item.trim() &&
-            !UUID_RE.test(item) &&
-            !/^https?:\/\//i.test(item.trim())
-        );
+        const titleCandidate = findTitleCandidate(node, 0);
         projects.push({
           id,
           title: titleCandidate ? titleCandidate.trim() : "",
@@ -887,6 +908,75 @@ export class FlowBrowserManager {
     this._mutex = Promise.resolve();
     this._idleTimer = null;
     this._busyCount = 0;
+    this._syncProgress = {
+      active: false,
+      stage: "idle",
+      current: 0,
+      total: 0,
+      syncedCount: 0,
+      skippedCount: 0,
+      failedCount: 0,
+      percent: 0,
+      message: "",
+    };
+  }
+
+  getSyncProgress() {
+    return { ...this._syncProgress };
+  }
+
+  _setSyncProgress(patch = {}) {
+    this._syncProgress = {
+      ...this._syncProgress,
+      ...patch,
+    };
+  }
+
+  async _scrapeDomProjects(page) {
+    return page
+      .evaluate(() => {
+        const links = Array.from(document.querySelectorAll('a[href*="/project/"]'));
+        const out = [];
+        const seen = new Set();
+        for (const a of links) {
+          const href = a.getAttribute("href") || "";
+          const m = href.match(/\/project\/([0-9a-f-]{16,})/i);
+          if (!m || seen.has(m[1])) continue;
+          seen.add(m[1]);
+          const card = a.closest("article, [role='listitem'], li, div") || a.parentElement;
+          const aria = (a.getAttribute("aria-label") || "").trim();
+          const titleFromAria = aria && !/^(open project|project)$/i.test(aria) ? aria : "";
+          const titleFromText = (card?.innerText || "")
+            .split("\n")
+            .map((s) => s.trim())
+            .find((s) => s && !/^(edit|delete|more_vert|open|share|\d+\s*(items?|assets?))$/i.test(s));
+          const titleText = titleFromAria || titleFromText || "";
+          out.push({ id: m[1], title: titleText.slice(0, 80) });
+        }
+        return out;
+      })
+      .catch(() => []);
+  }
+
+  _mergeProjectLists(rpcProjects, domProjects) {
+    const domTitleById = new Map();
+    for (const p of domProjects || []) {
+      if (p?.id && p?.title) domTitleById.set(p.id, p.title);
+    }
+    const merged = [];
+    const seen = new Set();
+    for (const p of rpcProjects || []) {
+      if (!p?.id || seen.has(p.id)) continue;
+      seen.add(p.id);
+      const title = (p.title && p.title.trim()) || domTitleById.get(p.id) || "";
+      merged.push({ id: p.id, title });
+    }
+    for (const p of domProjects || []) {
+      if (!p?.id || seen.has(p.id)) continue;
+      seen.add(p.id);
+      merged.push({ id: p.id, title: p.title || "" });
+    }
+    return merged;
   }
 
   isRunning() {
@@ -1410,6 +1500,12 @@ export class FlowBrowserManager {
       } catch {
         // non-fatal
       }
+      if (projects.length === 0 || projects.some((p) => !p.title)) {
+        const domProjects = await this._scrapeDomProjects(page);
+        if (domProjects.length > 0) {
+          projects = this._mergeProjectLists(projects, domProjects);
+        }
+      }
 
       try {
         const modelsRes = await this.callBatchExecute(page, "HTrJv", []);
@@ -1812,29 +1908,11 @@ export class FlowBrowserManager {
         // fallback to DOM
       }
 
-      if (projects.length === 0) {
-        projects = await page
-          .evaluate(() => {
-            const links = Array.from(document.querySelectorAll('a[href*="/project/"]'));
-            const out = [];
-            const seen = new Set();
-            for (const a of links) {
-              const href = a.getAttribute("href") || "";
-              const m = href.match(/\/project\/([0-9a-f-]{16,})/i);
-              if (!m || seen.has(m[1])) continue;
-              seen.add(m[1]);
-              const card = a.closest("article, div, li") || a.parentElement;
-              const titleText =
-                (a.getAttribute("aria-label") && a.getAttribute("aria-label") !== "Open project"
-                  ? a.getAttribute("aria-label")
-                  : "") ||
-                (card?.innerText || "").split("\n").map((s) => s.trim()).find((s) => s && !/^(edit|delete|more_vert)$/i.test(s)) ||
-                "";
-              out.push({ id: m[1], title: titleText.slice(0, 80) });
-            }
-            return out;
-          })
-          .catch(() => []);
+      if (projects.length === 0 || projects.some((p) => !p.title)) {
+        const domProjects = await this._scrapeDomProjects(page);
+        if (domProjects.length > 0) {
+          projects = this._mergeProjectLists(projects, domProjects);
+        }
       }
 
       const cur = this.store.getAccount();
@@ -2025,6 +2103,17 @@ export class FlowBrowserManager {
       page.on("response", onSyncResponse);
 
       try {
+        this._setSyncProgress({
+          active: true,
+          stage: "loading",
+          current: 0,
+          total: 0,
+          syncedCount: 0,
+          skippedCount: 0,
+          failedCount: 0,
+          percent: 8,
+          message: "正在打开项目页面…",
+        });
         await this._gotoTarget(page, projectUrl, 30000);
         await page.waitForTimeout(3500);
 
@@ -2042,6 +2131,12 @@ export class FlowBrowserManager {
             this.store.selectProject(targetProjectId, liveTitle);
           }
         }
+
+        this._setSyncProgress({
+          stage: "scanning",
+          percent: 20,
+          message: "正在扫描项目中的图片与视频…",
+        });
 
         // Scroll slightly to trigger lazy loading of tiles
         for (let s = 0; s < 3; s++) {
@@ -2269,6 +2364,26 @@ export class FlowBrowserManager {
         }
 
         // Reuse ONE proxy/cookie-aware Playwright RequestContext and download with bounded concurrency (4)
+        const totalFound = mediaItems.length;
+        let processedCount = skippedCount;
+        const updateDownloadProgress = () => {
+          const pct =
+            totalFound > 0
+              ? Math.min(96, 28 + Math.round((processedCount / totalFound) * 68))
+              : 96;
+          this._setSyncProgress({
+            stage: "downloading",
+            current: processedCount,
+            total: totalFound,
+            syncedCount,
+            skippedCount,
+            failedCount,
+            percent: pct,
+            message: `正在同步素材 (${processedCount}/${totalFound})…`,
+          });
+        };
+        updateDownloadProgress();
+
         if (pendingDownloads.length > 0) {
           const SYNC_DOWNLOAD_CONCURRENCY = 4;
           const sharedReqCtx = await this._createMediaRequestContext(page);
@@ -2354,6 +2469,9 @@ export class FlowBrowserManager {
                 syncedCount += 1;
               } catch {
                 failedCount += 1;
+              } finally {
+                processedCount += 1;
+                updateDownloadProgress();
               }
             }
           };
@@ -2369,6 +2487,18 @@ export class FlowBrowserManager {
         // Release heavy project page media decoders after sync completes
         await page.goto("about:blank", { waitUntil: "domcontentloaded", timeout: 5000 }).catch(() => {});
 
+        this._setSyncProgress({
+          active: false,
+          stage: "done",
+          current: totalFound,
+          total: totalFound,
+          syncedCount,
+          skippedCount,
+          failedCount,
+          percent: 100,
+          message: "",
+        });
+
         return {
           projectId: targetProjectId,
           totalFound: mediaItems.length,
@@ -2379,6 +2509,7 @@ export class FlowBrowserManager {
         };
       } finally {
         page.off("response", onSyncResponse);
+        this._setSyncProgress({ active: false });
       }
     });
   }

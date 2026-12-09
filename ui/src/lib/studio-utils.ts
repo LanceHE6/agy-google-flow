@@ -31,6 +31,7 @@ export interface AspectRatioOption {
   value: string;
   label: string;
   shortDesc: string;
+  shortDescEn?: string;
 }
 
 /**
@@ -38,25 +39,25 @@ export interface AspectRatioOption {
  * Left = Landscape/Wide, Right = Portrait/Square).
  */
 export const IMAGE_RATIOS: ReadonlyArray<AspectRatioOption> = [
-  { value: "8:1", label: "8:1 超宽横幅", shortDesc: "超宽横幅" },
-  { value: "1:8", label: "1:8 超长竖幅", shortDesc: "超长竖幅" },
-  { value: "4:1", label: "4:1 全景横幅", shortDesc: "全景横幅" },
-  { value: "1:4", label: "1:4 长竖横幅", shortDesc: "长竖横幅" },
-  { value: "21:9", label: "21:9 电影宽屏", shortDesc: "电影宽屏" },
-  { value: "9:16", label: "9:16 竖屏故事", shortDesc: "竖屏故事" },
-  { value: "16:9", label: "16:9 标准宽屏", shortDesc: "标准宽屏" },
-  { value: "2:3", label: "2:3 海报竖版", shortDesc: "海报竖版" },
-  { value: "3:2", label: "3:2 摄影横图", shortDesc: "摄影横图" },
-  { value: "3:4", label: "3:4 人像竖版", shortDesc: "人像竖版" },
-  { value: "4:3", label: "4:3 经典横版", shortDesc: "经典横版" },
-  { value: "4:5", label: "4:5 社交竖图", shortDesc: "社交竖图" },
-  { value: "5:4", label: "5:4 印刷横版", shortDesc: "印刷横版" },
-  { value: "1:1", label: "1:1 正方形", shortDesc: "正方形" },
+  { value: "8:1", label: "8:1 超宽横幅", shortDesc: "超宽横幅", shortDescEn: "Wide banner" },
+  { value: "1:8", label: "1:8 超长竖幅", shortDesc: "超长竖幅", shortDescEn: "Skyscraper" },
+  { value: "4:1", label: "4:1 全景横幅", shortDesc: "全景横幅", shortDescEn: "Panoramic" },
+  { value: "1:4", label: "1:4 长竖横幅", shortDesc: "长竖横幅", shortDescEn: "Tall banner" },
+  { value: "21:9", label: "21:9 电影宽屏", shortDesc: "电影宽屏", shortDescEn: "Cinematic" },
+  { value: "9:16", label: "9:16 竖屏故事", shortDesc: "竖屏故事", shortDescEn: "Stories" },
+  { value: "16:9", label: "16:9 标准宽屏", shortDesc: "标准宽屏", shortDescEn: "Widescreen" },
+  { value: "2:3", label: "2:3 海报竖版", shortDesc: "海报竖版", shortDescEn: "Poster" },
+  { value: "3:2", label: "3:2 摄影横图", shortDesc: "摄影横图", shortDescEn: "Photo" },
+  { value: "3:4", label: "3:4 人像竖版", shortDesc: "人像竖版", shortDescEn: "Portrait" },
+  { value: "4:3", label: "4:3 经典横版", shortDesc: "经典横版", shortDescEn: "TV" },
+  { value: "4:5", label: "4:5 社交竖图", shortDesc: "社交竖图", shortDescEn: "Social" },
+  { value: "5:4", label: "5:4 印刷横版", shortDesc: "印刷横版", shortDescEn: "Print" },
+  { value: "1:1", label: "1:1 正方形", shortDesc: "正方形", shortDescEn: "Profile" },
 ];
 
 export const VIDEO_RATIOS: ReadonlyArray<AspectRatioOption> = [
-  { value: "16:9", label: "16:9 横屏", shortDesc: "横屏" },
-  { value: "9:16", label: "9:16 竖屏", shortDesc: "竖屏" },
+  { value: "16:9", label: "16:9 横屏", shortDesc: "横屏", shortDescEn: "Landscape" },
+  { value: "9:16", label: "9:16 竖屏", shortDesc: "竖屏", shortDescEn: "Portrait" },
 ];
 
 export const THINKING_LEVEL_OPTIONS: ReadonlyArray<{
@@ -128,6 +129,7 @@ export const DEFAULT_STUDIO_STATE: StudioState = {
     defaultCount: 1,
     maxCreditsPerJob: null,
     autoTranslatePrompt: true,
+    language: "zh-CN",
     outputDir: "",
   },
   jobs: [],
@@ -186,20 +188,24 @@ export function formatCredits(credits?: number | null): string {
   return "-- 积分";
 }
 
-export function authBadgeInfo(status?: string): {
+export function authBadgeInfo(
+  status?: string,
+  lang: "zh-CN" | "en" = "zh-CN"
+): {
   label: string;
   cls: string;
   variant: "success" | "danger" | "warn" | "default";
 } {
+  const isEn = lang === "en";
   switch (status) {
     case "logged_in":
-      return { label: "已连接", cls: "badge-ok", variant: "success" };
+      return { label: isEn ? "Connected" : "已连接", cls: "badge-ok", variant: "success" };
     case "logged_out":
-      return { label: "未登录", cls: "badge-err", variant: "danger" };
+      return { label: isEn ? "Signed out" : "未登录", cls: "badge-err", variant: "danger" };
     case "needs_attention":
-      return { label: "需验证", cls: "badge-warn", variant: "warn" };
+      return { label: isEn ? "Attention" : "需验证", cls: "badge-warn", variant: "warn" };
     default:
-      return { label: "未检测", cls: "badge-muted", variant: "default" };
+      return { label: isEn ? "Unchecked" : "未检测", cls: "badge-muted", variant: "default" };
   }
 }
 
@@ -342,19 +348,24 @@ export function formatDurationLabel(seconds: string | number): string {
   return `${num}s`;
 }
 
-export function getModelCapabilityTags(mode: JobMode, modelName: string): string[] {
+export function getModelCapabilityTags(
+  mode: JobMode,
+  modelName: string,
+  lang: "zh-CN" | "en" = "zh-CN"
+): string[] {
   const m = String(modelName || "");
+  const isEn = lang === "en";
   if (mode === "image") {
-    if (/nano\s*banana\s*3/i.test(m)) return ["2K", "思考"];
-    if (/nano\s*banana\s*2\.1/i.test(m)) return ["思考"];
-    if (/lite/i.test(m)) return ["轻量"];
+    if (/nano\s*banana\s*3/i.test(m)) return ["2K", isEn ? "Thinking" : "思考"];
+    if (/nano\s*banana\s*2\.1/i.test(m)) return [isEn ? "Thinking" : "思考"];
+    if (/lite/i.test(m)) return [isEn ? "Lite" : "轻量"];
     return [];
   }
   if (/omni\s*1\.2/i.test(m)) return ["3-15s", "720p"];
   if (/omni\s*1\.1/i.test(m)) return ["4-10s", "720p"];
-  if (/quality/i.test(m)) return ["高清"];
-  if (/fast/i.test(m)) return ["快速"];
-  if (/lite/i.test(m)) return ["轻量"];
+  if (/quality/i.test(m)) return [isEn ? "HD" : "高清"];
+  if (/fast/i.test(m)) return [isEn ? "Fast" : "快速"];
+  if (/lite/i.test(m)) return [isEn ? "Lite" : "轻量"];
   return [];
 }
 
@@ -588,12 +599,19 @@ export function buildDirBreadcrumbs(
   if (!raw) return [];
   if (raw === "/") return [{ label: "/", path: "/" }];
 
+  if (raw === "__DRIVES__") {
+    return [{ label: "全部磁盘", path: "__DRIVES__" }];
+  }
+
   const winMatch = raw.match(/^([A-Za-z]:)([\\/].*)?$/);
   if (winMatch) {
     const drive = winMatch[1];
     const rest = (winMatch[2] || "").replace(/^[\\/]+/, "");
     const sep = raw.includes("\\") ? "\\" : "/";
-    const crumbs = [{ label: `${drive}${sep}`, path: `${drive}${sep}` }];
+    const crumbs = [
+      { label: "全部磁盘", path: "__DRIVES__" },
+      { label: `${drive}${sep}`, path: `${drive}${sep}` },
+    ];
     if (rest) {
       const parts = rest.split(/[\\/]+/).filter(Boolean);
       let acc = drive;

@@ -13,6 +13,7 @@ import {
   X,
 } from "lucide-react";
 import { cn } from "../../lib/cn";
+import { useI18n } from "../../lib/i18n";
 import {
   estimateCreditsAmount,
   findRatioMeta,
@@ -69,6 +70,7 @@ export const ParamsPopover: React.FC<ParamsPopoverProps> = ({
   onChangeDuration,
   onChangeCount,
 }) => {
+  const { t, lang } = useI18n();
   const [openMenu, setOpenMenu] = React.useState<"ratio" | "model" | null>(null);
   const [show360pHint, setShow360pHint] = React.useState(false);
 
@@ -76,6 +78,19 @@ export const ParamsPopover: React.FC<ParamsPopoverProps> = ({
   React.useEffect(() => {
     setOpenMenu(null);
   }, [draft.mode]);
+
+  // Close floating upward submenu when clicking outside its picker
+  React.useEffect(() => {
+    if (!openMenu) return;
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (!target?.closest(".flow-picker-wrap")) {
+        setOpenMenu(null);
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    return () => document.removeEventListener("mousedown", onPointerDown);
+  }, [openMenu]);
 
   const isVideo = draft.mode === "video";
   const showImageRes = !isVideo && supportsImageResolution(draft.model);
@@ -107,13 +122,13 @@ export const ParamsPopover: React.FC<ParamsPopoverProps> = ({
       transition={{ duration: 0.15, ease: "easeOut" }}
     >
       <div className="popover-header">
-        <h3 className="popover-title">生成参数</h3>
+        <h3 className="popover-title">{t("genParams")}</h3>
         <button
           className="popover-close-btn"
           id="btn-close-popover"
           type="button"
-          title="关闭参数面板"
-          aria-label="关闭参数面板"
+          title={t("closeParams")}
+          aria-label={t("closeParams")}
           onClick={onClose}
         >
           <X size={13} strokeWidth={1.75} aria-hidden="true" />
@@ -121,7 +136,7 @@ export const ParamsPopover: React.FC<ParamsPopoverProps> = ({
       </div>
 
       {/* Row 1: Image / Video mode switch */}
-      <div className="flow-mode-tabs" role="tablist" aria-label="生成类型">
+      <div className="flow-mode-tabs" role="tablist" aria-label={t("genType")}>
         <button
           className={cn("flow-mode-tab", !isVideo && "active")}
           id="mode-image"
@@ -131,7 +146,7 @@ export const ParamsPopover: React.FC<ParamsPopoverProps> = ({
           onClick={() => onSwitchMode("image")}
         >
           <ImageIcon size={14} strokeWidth={1.75} aria-hidden="true" />
-          <span>图片</span>
+          <span>{t("modeImage")}</span>
         </button>
         <button
           className={cn("flow-mode-tab", isVideo && "active")}
@@ -142,13 +157,13 @@ export const ParamsPopover: React.FC<ParamsPopoverProps> = ({
           onClick={() => onSwitchMode("video")}
         >
           <Film size={14} strokeWidth={1.75} aria-hidden="true" />
-          <span>视频</span>
+          <span>{t("modeVideo")}</span>
         </button>
       </div>
 
       {/* Row 2 (Video only): Frames / Ingredients sub-mode */}
       {isVideo ? (
-        <div className="flow-mode-tabs" role="tablist" aria-label="视频参考方式">
+        <div className="flow-mode-tabs" role="tablist" aria-label={t("videoRefMode")}>
           <button
             className={cn("flow-mode-tab", draft.videoMode === "frames" && "active")}
             id="video-mode-frames"
@@ -159,7 +174,7 @@ export const ParamsPopover: React.FC<ParamsPopoverProps> = ({
             onClick={() => onChangeVideoMode("frames")}
           >
             <Frame size={14} strokeWidth={1.75} aria-hidden="true" />
-            <span>首尾帧</span>
+            <span>{t("videoFrames")}</span>
           </button>
           <button
             className={cn("flow-mode-tab", draft.videoMode === "ingredients" && "active")}
@@ -171,7 +186,7 @@ export const ParamsPopover: React.FC<ParamsPopoverProps> = ({
             onClick={() => onChangeVideoMode("ingredients")}
           >
             <Puzzle size={14} strokeWidth={1.75} aria-hidden="true" />
-            <span>参考素材</span>
+            <span>{t("videoIngredients")}</span>
           </button>
         </div>
       ) : null}
@@ -220,7 +235,9 @@ export const ParamsPopover: React.FC<ParamsPopoverProps> = ({
               </span>
               {activeRatioMeta.shortDesc ? (
                 <span className="flow-dropdown-trigger-meta">
-                  {activeRatioMeta.shortDesc}
+                  {lang === "en"
+                    ? activeRatioMeta.shortDescEn || activeRatioMeta.shortDesc
+                    : activeRatioMeta.shortDesc}
                 </span>
               ) : null}
             </span>
@@ -259,7 +276,9 @@ export const ParamsPopover: React.FC<ParamsPopoverProps> = ({
                     </span>
                     <span className="flow-ratio-option-text">
                       <span className="flow-ratio-option-val">{r.value}</span>
-                      <span className="flow-ratio-option-desc">{r.shortDesc}</span>
+                      <span className="flow-ratio-option-desc">
+                        {lang === "en" ? r.shortDescEn || r.shortDesc : r.shortDesc}
+                      </span>
                     </span>
                   </button>
                 );
@@ -309,7 +328,7 @@ export const ParamsPopover: React.FC<ParamsPopoverProps> = ({
           >
             {models.map((m) => {
               const active = draft.model === m.id;
-              const tags = getModelCapabilityTags(draft.mode, m.id);
+              const tags = getModelCapabilityTags(draft.mode, m.id, lang);
               return (
                 <button
                   key={m.id}
@@ -372,10 +391,16 @@ export const ParamsPopover: React.FC<ParamsPopoverProps> = ({
       {/* Row 5b: Image thinking level (Nano Banana 3 & 2.1 only: Low / Medium / High) */}
       {showThinking ? (
         <div className="flow-sub-section">
-          <div className="flow-sub-label">思考深度</div>
-          <div className="flow-seg-bar" role="group" aria-label="思考深度">
+          <div className="flow-sub-label">{t("thinkingLevel")}</div>
+          <div className="flow-seg-bar" role="group" aria-label={t("thinkingLevel")}>
             {THINKING_LEVEL_OPTIONS.map((opt) => {
               const active = draft.thinkingLevel === opt.value;
+              const optLabel =
+                opt.value === "low"
+                  ? t("thinkingLow")
+                  : opt.value === "high"
+                    ? t("thinkingHigh")
+                    : t("thinkingMed");
               return (
                 <button
                   key={opt.value}
@@ -385,13 +410,17 @@ export const ParamsPopover: React.FC<ParamsPopoverProps> = ({
                   aria-pressed={active}
                   onClick={() => onChangeThinkingLevel(opt.value)}
                 >
-                  {opt.label}
+                  {optLabel}
                 </button>
               );
             })}
           </div>
           <div className="flow-thinking-caption" id="thinking-level-caption">
-            {getThinkingLevelCaption(draft.thinkingLevel)}
+            {draft.thinkingLevel === "low"
+              ? t("thinkingLowDesc")
+              : draft.thinkingLevel === "high"
+                ? t("thinkingHighDesc")
+                : t("thinkingMedDesc") || getThinkingLevelCaption(draft.thinkingLevel)}
           </div>
         </div>
       ) : null}
@@ -427,9 +456,7 @@ export const ParamsPopover: React.FC<ParamsPopoverProps> = ({
             })}
           </div>
           {show360pHint || draft.resolution === "360p" ? (
-            <div className="flow-res-hint">
-              360p 适合快速构思与运镜预览，积分消耗仅为 720p 的一半。
-            </div>
+            <div className="flow-res-hint">{t("res360pHint")}</div>
           ) : null}
         </div>
       ) : null}
@@ -438,9 +465,9 @@ export const ParamsPopover: React.FC<ParamsPopoverProps> = ({
       {durKind === "slider" ? (
         <div className="flow-sub-section">
           <div className="flow-slider-header">
-            <span className="flow-sub-label">视频时长</span>
+            <span className="flow-sub-label">{t("videoDuration")}</span>
             <span className="flow-slider-value" id="duration-slider-value">
-              {draft.duration} 秒
+              {draft.duration} {t("secondsUnit")}
             </span>
           </div>
           <div className="flow-slider-wrap">
@@ -509,8 +536,10 @@ export const ParamsPopover: React.FC<ParamsPopoverProps> = ({
 
       {/* Footer: Live credits quote */}
       <div className="flow-popover-foot tabular-nums" id="params-credits-estimate">
-        本次预计消耗{" "}
-        <span className="flow-credits-underline">{estimatedCredits} 积分</span>
+        {t("estimatedCreditsPrefix")}{" "}
+        <span className="flow-credits-underline">
+          {estimatedCredits} {lang === "en" ? "credits" : "积分"}
+        </span>
       </div>
     </motion.div>
   );

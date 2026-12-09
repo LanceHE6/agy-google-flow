@@ -1,7 +1,8 @@
 import * as React from "react";
 import {
+  Check,
+  ChevronDown,
   Film,
-  FolderOpen,
   FolderSync,
   Image as ImageIcon,
   Layers,
@@ -12,7 +13,8 @@ import {
   X,
 } from "lucide-react";
 import { cn } from "../../lib/cn";
-import type { FilterView, StudioState } from "../../lib/studio-types";
+import { useI18n, type I18nKey } from "../../lib/i18n";
+import type { FilterView, StudioState, SyncProgress } from "../../lib/studio-types";
 
 export interface SidebarProps {
   state: StudioState;
@@ -23,25 +25,25 @@ export interface SidebarProps {
   sidebarOpenNarrow: boolean;
   busyProject: boolean;
   busySyncMedia: boolean;
+  syncProgress?: SyncProgress | null;
   onCloseNarrow: () => void;
   onSelectFilter: (filter: FilterView) => void;
   onRefreshProjects: () => void;
   onOpenCreateProject: () => void;
   onSelectProject: (projectId: string) => void;
   onSyncProjectMedia: () => void;
-  onBrowseOutputDir: () => void;
   onOpenSettings: () => void;
 }
 
 const NAV_ITEMS: Array<{
   id: FilterView;
-  label: string;
+  labelKey: I18nKey;
   Icon: React.FC<{ size?: number; strokeWidth?: number }>;
 }> = [
-  { id: "all", label: "全部作品", Icon: Layers },
-  { id: "image", label: "图片", Icon: ImageIcon },
-  { id: "video", label: "视频", Icon: Film },
-  { id: "queue", label: "任务队列", Icon: ListChecks },
+  { id: "all", labelKey: "filterAll", Icon: Layers },
+  { id: "image", labelKey: "filterImage", Icon: ImageIcon },
+  { id: "video", labelKey: "filterVideo", Icon: Film },
+  { id: "queue", labelKey: "filterQueue", Icon: ListChecks },
 ];
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -53,16 +55,19 @@ export const Sidebar: React.FC<SidebarProps> = ({
   sidebarOpenNarrow,
   busyProject,
   busySyncMedia,
+  syncProgress,
   onCloseNarrow,
   onSelectFilter,
   onRefreshProjects,
   onOpenCreateProject,
   onSelectProject,
   onSyncProjectMedia,
-  onBrowseOutputDir,
   onOpenSettings,
 }) => {
+  const { t } = useI18n();
   const asideRef = React.useRef<HTMLElement | null>(null);
+  const projectMenuWrapRef = React.useRef<HTMLDivElement | null>(null);
+  const [projectMenuOpen, setProjectMenuOpen] = React.useState(false);
   const isHidden = isNarrow ? !sidebarOpenNarrow : sidebarCollapsedWide;
 
   React.useEffect(() => {
@@ -75,7 +80,30 @@ export const Sidebar: React.FC<SidebarProps> = ({
     }
   }, [isHidden]);
 
-  const outDirSummary = state.outputDir || state.settings?.outputDir || "默认保存目录";
+  React.useEffect(() => {
+    if (!projectMenuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (
+        projectMenuWrapRef.current &&
+        !projectMenuWrapRef.current.contains(e.target as Node)
+      ) {
+        setProjectMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setProjectMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [projectMenuOpen]);
+
   const projectId = state.account?.activeProjectId || "";
   const projectTitle = state.account?.activeProjectTitle || "";
   const projectList = Array.isArray(state.account?.projects) ? state.account.projects : [];
@@ -87,10 +115,22 @@ export const Sidebar: React.FC<SidebarProps> = ({
     return list;
   }, [projectList, projectId, projectTitle]);
 
+  const activeProjectObj = projectOptions.find((p) => p.id === projectId);
+  const activeProjectLabel = activeProjectObj
+    ? activeProjectObj.title || `${t("unnamedProject")} ${activeProjectObj.id.slice(0, 8)}`
+    : projectTitle || (projectId ? `${t("unnamedProject")} ${projectId.slice(0, 8)}` : "");
+
   const projectTooltip =
-    projectTitle && projectId
-      ? `${projectTitle} (${projectId})`
-      : projectTitle || projectId;
+    activeProjectLabel && projectId
+      ? `${activeProjectLabel} (${projectId})`
+      : activeProjectLabel || projectId;
+
+  const showSyncProgress = busySyncMedia || Boolean(syncProgress?.active);
+  const syncPct = Math.max(4, Math.min(100, Math.round(syncProgress?.percent ?? 10)));
+  const syncLabel =
+    syncProgress?.total && syncProgress.total > 0
+      ? `${syncProgress.current}/${syncProgress.total} · ${syncPct}%`
+      : syncProgress?.message || t("syncingMedia");
 
   return (
     <div id="sidebar-slot">
@@ -109,25 +149,25 @@ export const Sidebar: React.FC<SidebarProps> = ({
           !isNarrow && sidebarCollapsedWide && "collapsed-wide",
           isNarrow && sidebarOpenNarrow && "open-narrow"
         )}
-        aria-label="素材库导航"
+        aria-label={t("navLabel")}
         aria-hidden={isHidden ? "true" : "false"}
       >
         <div className="sidebar-section">
           <div className="sidebar-section-header">
-            <span className="sidebar-label">素材库</span>
+            <span className="sidebar-label">{t("library")}</span>
             <button
               className="sidebar-close-btn"
               id="btn-close-sidebar"
               type="button"
-              title="收起导航栏"
-              aria-label="收起导航栏"
+              title={t("collapseSidebar")}
+              aria-label={t("collapseSidebar")}
               onClick={onCloseNarrow}
             >
-              <X size={14} strokeWidth={1.75} aria-hidden="true" />
+              <X size={15} strokeWidth={1.75} aria-hidden="true" />
             </button>
           </div>
-          <nav className="sidebar-nav" aria-label="媒体分类">
-            {NAV_ITEMS.map(({ id, label, Icon }) => {
+          <nav className="sidebar-nav" aria-label={t("mediaCategories")}>
+            {NAV_ITEMS.map(({ id, labelKey, Icon }) => {
               const isActive = activeFilter === id;
               return (
                 <button
@@ -140,8 +180,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   onClick={() => onSelectFilter(id)}
                 >
                   <span className="sidebar-nav-left">
-                    <Icon size={14} strokeWidth={1.75} aria-hidden="true" />
-                    <span>{label}</span>
+                    <Icon size={15} strokeWidth={1.75} aria-hidden="true" />
+                    <span>{t(labelKey)}</span>
                   </span>
                   <span className="sidebar-count">{counts[id]}</span>
                 </button>
@@ -153,23 +193,23 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <div className="sidebar-footer">
           <div className="sidebar-meta-box">
             <div className="row-between">
-              <span className="sidebar-meta-title">当前项目</span>
+              <span className="sidebar-meta-title">{t("currentProject")}</span>
               <div className="row" style={{ gap: 4 }}>
                 <button
                   className="btn btn-xs"
                   id="btn-sidebar-refresh-projects"
                   type="button"
                   disabled={busyProject}
-                  title="从 Google Flow 同步项目列表"
+                  title={t("syncProjectsTitle")}
                   onClick={onRefreshProjects}
                 >
                   <RefreshCw
-                    size={11}
+                    size={12}
                     strokeWidth={1.75}
                     className={busyProject ? "is-spinning" : undefined}
                     aria-hidden="true"
                   />
-                  <span>{busyProject ? "…" : "同步"}</span>
+                  <span>{busyProject ? "…" : t("sync")}</span>
                 </button>
                 <button
                   className="btn btn-xs btn-tinted"
@@ -178,43 +218,79 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   disabled={busyProject}
                   onClick={onOpenCreateProject}
                 >
-                  <Plus size={11} strokeWidth={1.75} aria-hidden="true" />
-                  <span>新建</span>
+                  <Plus size={12} strokeWidth={1.75} aria-hidden="true" />
+                  <span>{t("newProject")}</span>
                 </button>
               </div>
             </div>
 
             {projectOptions.length > 0 ? (
-              <select
-                id="project-select"
-                className="sidebar-project-select"
-                aria-label="切换当前项目"
-                title={projectTooltip}
-                value={projectId}
-                disabled={busyProject}
-                onChange={(e) => {
-                  const nextId = e.target.value;
-                  if (nextId) onSelectProject(nextId);
-                }}
-              >
-                {projectOptions.map((p) => {
-                  const label = p.title ? p.title : `未命名项目 ${p.id.slice(0, 8)}`;
-                  return (
-                    <option key={p.id} value={p.id}>
-                      {label}
-                    </option>
-                  );
-                })}
-              </select>
-            ) : (
-              <span className="sidebar-meta-val">暂无项目，点击「同步」或「新建」</span>
-            )}
+              <div className="sidebar-project-dropdown" ref={projectMenuWrapRef}>
+                <button
+                  id="project-select"
+                  className="sidebar-project-trigger"
+                  type="button"
+                  data-current-project-id={projectId}
+                  aria-haspopup="listbox"
+                  aria-expanded={projectMenuOpen}
+                  aria-label={t("switchProjectLabel")}
+                  title={projectTooltip}
+                  disabled={busyProject}
+                  onClick={() => setProjectMenuOpen((prev) => !prev)}
+                >
+                  <span className="sidebar-project-trigger-text">
+                    {activeProjectLabel}
+                  </span>
+                  <ChevronDown
+                    size={14}
+                    strokeWidth={1.75}
+                    className={cn(
+                      "sidebar-project-chevron",
+                      projectMenuOpen && "is-open"
+                    )}
+                    aria-hidden="true"
+                  />
+                </button>
 
-            {projectId ? (
-              <span className="sidebar-meta-val" title={projectTooltip}>
-                {projectId}
-              </span>
-            ) : null}
+                {projectMenuOpen ? (
+                  <div
+                    id="project-select-menu"
+                    className="sidebar-project-menu"
+                    role="listbox"
+                    aria-label={t("switchProjectLabel")}
+                  >
+                    {projectOptions.map((p) => {
+                      const label = p.title || `${t("unnamedProject")} ${p.id.slice(0, 8)}`;
+                      const isActive = p.id === projectId;
+                      return (
+                        <button
+                          key={p.id}
+                          className={cn("sidebar-project-option", isActive && "active")}
+                          data-select-project={p.id}
+                          type="button"
+                          role="option"
+                          aria-selected={isActive}
+                          title={`${label} (${p.id})`}
+                          onClick={() => {
+                            setProjectMenuOpen(false);
+                            if (p.id && p.id !== projectId) {
+                              onSelectProject(p.id);
+                            }
+                          }}
+                        >
+                          <span className="sidebar-project-option-label">{label}</span>
+                          {isActive ? (
+                            <Check size={13} strokeWidth={2} aria-hidden="true" />
+                          ) : null}
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : null}
+              </div>
+            ) : (
+              <span className="sidebar-meta-val">{t("noProjectsHint")}</span>
+            )}
 
             <button
               className="btn btn-xs btn-tinted sidebar-full-btn"
@@ -223,38 +299,32 @@ export const Sidebar: React.FC<SidebarProps> = ({
               disabled={busySyncMedia || !projectId}
               onClick={onSyncProjectMedia}
             >
-              <FolderSync size={12} strokeWidth={1.75} aria-hidden="true" />
-              <span>{busySyncMedia ? "正在同步素材…" : "同步项目素材"}</span>
+              <FolderSync size={13} strokeWidth={1.75} aria-hidden="true" />
+              <span>{busySyncMedia ? t("syncingMedia") : t("syncProjectMedia")}</span>
             </button>
-          </div>
 
-          <div className="sidebar-meta-box">
-            <div className="row-between">
-              <span className="sidebar-meta-title">保存目录</span>
-              <button
-                className="btn btn-xs btn-tinted"
-                id="btn-sidebar-browse-outdir"
-                type="button"
-                onClick={onBrowseOutputDir}
-              >
-                <FolderOpen size={11} strokeWidth={1.75} aria-hidden="true" />
-                <span>更改</span>
-              </button>
-            </div>
-            <span className="sidebar-meta-val" title={outDirSummary}>
-              {outDirSummary}
-            </span>
+            {showSyncProgress ? (
+              <div className="sync-progress-wrap" id="sync-progress-bar" role="progressbar" aria-valuenow={syncPct} aria-valuemin={0} aria-valuemax={100}>
+                <div className="sync-progress-meta tabular-nums">
+                  <span>{syncProgress?.message || t("syncingMedia")}</span>
+                  <span>{syncLabel}</span>
+                </div>
+                <div className="sync-progress-track">
+                  <div className="sync-progress-fill" style={{ width: `${syncPct}%` }} />
+                </div>
+              </div>
+            ) : null}
           </div>
 
           <div className="sidebar-quick-actions">
             <button
-              className="btn btn-xs btn-tinted"
+              className="btn btn-sm btn-tinted"
               id="btn-sidebar-settings"
               type="button"
               onClick={onOpenSettings}
             >
-              <Settings2 size={12} strokeWidth={1.75} aria-hidden="true" />
-              <span>偏好设置</span>
+              <Settings2 size={14} strokeWidth={1.75} aria-hidden="true" />
+              <span>{t("settings")}</span>
             </button>
           </div>
         </div>

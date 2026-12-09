@@ -10,6 +10,7 @@ import {
   supportsVideoResolution,
 } from "../../lib/studio-utils";
 import type { Job, LightboxMedia, MediaPreviewEntry } from "../../lib/studio-types";
+import { useI18n } from "../../lib/i18n";
 
 export interface LightboxModalProps {
   media: LightboxMedia | null;
@@ -49,6 +50,7 @@ export const LightboxModal: React.FC<LightboxModalProps> = ({
   onSetEndFrame,
   onRequestDelete,
 }) => {
+  const { t, lang } = useI18n();
   const dialogRef = React.useRef<HTMLDivElement | null>(null);
   const returnFocusRef = React.useRef<HTMLElement | null>(null);
   const wasOpenRef = React.useRef(false);
@@ -109,7 +111,15 @@ export const LightboxModal: React.FC<LightboxModalProps> = ({
   const currentNavIndex = navSequence.findIndex((item) => item.path === media.path);
   const hasPrev = currentNavIndex > 0;
   const hasNext = currentNavIndex >= 0 && currentNavIndex < navSequence.length - 1;
-  const thinkingLabel = getThinkingLevelLabel(job?.thinkingLevel);
+  const thinkingLabel = job?.thinkingLevel
+    ? lang === "en"
+      ? job.thinkingLevel === "low"
+        ? t("thinkingLow")
+        : job.thinkingLevel === "high"
+          ? t("thinkingHigh")
+          : t("thinkingMed")
+      : getThinkingLevelLabel(job.thinkingLevel)
+    : "";
 
   return (
     <div
@@ -118,7 +128,7 @@ export const LightboxModal: React.FC<LightboxModalProps> = ({
       data-lightbox-modal-path={media.path}
       role="dialog"
       aria-modal="true"
-      aria-label="作品详情预览"
+      aria-label={t("mediaDetailsPreview")}
       onClick={(e) => {
         if (e.target === e.currentTarget) {
           onClose();
@@ -140,13 +150,13 @@ export const LightboxModal: React.FC<LightboxModalProps> = ({
               {media.filename}
             </span>
             {navSequence.length > 0 && currentNavIndex >= 0 ? (
-              <div className="lightbox-nav" aria-label="切换作品">
+              <div className="lightbox-nav" aria-label={t("switchMedia")}>
                 <button
                   className="btn btn-xs"
                   id="btn-lightbox-prev"
                   type="button"
-                  title="上一项 (←)"
-                  aria-label="上一个作品"
+                  title={t("prevItem")}
+                  aria-label={t("prevItem")}
                   disabled={!hasPrev}
                   onClick={() => {
                     if (hasPrev) {
@@ -164,8 +174,8 @@ export const LightboxModal: React.FC<LightboxModalProps> = ({
                   className="btn btn-xs"
                   id="btn-lightbox-next"
                   type="button"
-                  title="下一项 (→)"
-                  aria-label="下一个作品"
+                  title={t("nextItem")}
+                  aria-label={t("nextItem")}
                   disabled={!hasNext}
                   onClick={() => {
                     if (hasNext) {
@@ -184,8 +194,8 @@ export const LightboxModal: React.FC<LightboxModalProps> = ({
             className="modal-close-btn"
             id="btn-close-lightbox"
             type="button"
-            title="关闭"
-            aria-label="关闭作品详情"
+            title={t("close")}
+            aria-label={t("closeDetails")}
             onClick={onClose}
           >
             <X size={14} strokeWidth={1.75} aria-hidden="true" />
@@ -195,29 +205,29 @@ export const LightboxModal: React.FC<LightboxModalProps> = ({
         <div className="lightbox-body">
           <div className="lightbox-stage" id="lightbox-stage">
             {media.exists === false ? (
-              <div className="muted-text">文件不存在/已移除</div>
+              <div className="muted-text">{t("missingFile")}</div>
             ) : isImage ? (
               cachedPreview?.previewable && isSafeDataUrl(cachedPreview.dataUrl) ? (
                 <img src={cachedPreview.dataUrl} alt={media.filename} />
               ) : (
                 <div className="muted-text">
-                  {cachedPreview?.loading ? "正在加载高清预览…" : "正在准备图片预览…"}
+                  {cachedPreview?.loading ? t("loadingHdPreview") : t("preparingImagePreview")}
                 </div>
               )
             ) : isVideo ? (
               cachedPreview?.previewable && isSafeDataUrl(cachedPreview.dataUrl) ? (
-                <video controls playsInline src={cachedPreview.dataUrl} />
+                <video controls playsInline preload="metadata" src={cachedPreview.dataUrl} />
               ) : (
                 <div className="muted-text">
                   {cachedPreview?.loading
-                    ? "正在加载视频预览…"
+                    ? t("loadingVideoPreview")
                     : cachedPreview?.reason ||
                       cachedPreview?.error ||
-                      "视频体积超出内联预览上限，请点击「侧边栏打开」播放"}
+                      t("videoTooLargeHint")}
                 </div>
               )
             ) : (
-              <div className="muted-text">暂不支持预览该文件格式</div>
+              <div className="muted-text">{t("unsupportedPreview")}</div>
             )}
           </div>
 
@@ -226,13 +236,16 @@ export const LightboxModal: React.FC<LightboxModalProps> = ({
               <div className="lightbox-prompt-text">{job.prompt}</div>
             ) : null}
             {job?.optimizedPrompt ? (
-              <div className="job-subprompt">执行提示词：{job.optimizedPrompt}</div>
+              <div className="job-subprompt">
+                {t("executedPromptPrefix")}
+                {job.optimizedPrompt}
+              </div>
             ) : null}
             {job ? (
               <div className="lightbox-param-tags">
                 {job.mode ? (
                   <span className="badge badge-muted">
-                    {job.mode === "video" ? "视频" : "图片"}
+                    {job.mode === "video" ? t("modeVideo") : t("modeImage")}
                   </span>
                 ) : null}
                 {job.model ? (
@@ -249,11 +262,14 @@ export const LightboxModal: React.FC<LightboxModalProps> = ({
                   </span>
                 ) : null}
                 {job.mode === "image" && thinkingLabel ? (
-                  <span className="badge badge-muted">思考：{thinkingLabel}</span>
+                  <span className="badge badge-muted">
+                    {t("thinkingPrefix")}
+                    {thinkingLabel}
+                  </span>
                 ) : null}
                 {job.mode === "video" && job.videoMode ? (
                   <span className="badge badge-muted">
-                    {job.videoMode === "ingredients" ? "参考素材" : "首尾帧"}
+                    {job.videoMode === "ingredients" ? t("videoIngredients") : t("videoFrames")}
                   </span>
                 ) : null}
                 {job.mode === "video" &&
@@ -269,7 +285,9 @@ export const LightboxModal: React.FC<LightboxModalProps> = ({
                 {typeof job.creditsCost === "number" && job.creditsCost > 0 ? (
                   <span className="badge badge-muted tabular-nums">
                     <Sparkles size={11} strokeWidth={1.75} aria-hidden="true" />
-                    <span>{job.creditsCost} 积分</span>
+                    <span>
+                      {job.creditsCost} {t("creditsUnit")}
+                    </span>
                   </span>
                 ) : null}
                 {job.createdAt ? (
@@ -286,13 +304,13 @@ export const LightboxModal: React.FC<LightboxModalProps> = ({
 
             <div className="lightbox-save-field">
               <label className="lightbox-save-label" htmlFor="lightbox-save-copy-input">
-                另存路径（可选，留空点击下载可选择目录）
+                {t("saveCopyLabel")}
               </label>
               <div className="save-copy-box">
                 <input
                   type="text"
                   id="lightbox-save-copy-input"
-                  placeholder="输入目标路径，留空则选择目录保存"
+                  placeholder={t("saveCopyPlaceholder")}
                   value={saveCopyDraft}
                   onChange={(e) => onChangeSaveCopyDraft(e.target.value)}
                   onKeyDown={(e) => {
@@ -314,7 +332,7 @@ export const LightboxModal: React.FC<LightboxModalProps> = ({
             type="button"
             onClick={() => onRequestDelete(media.path, media.jobId)}
           >
-            删除
+            {t("delete")}
           </button>
 
           <div className="lightbox-footer-actions">
@@ -328,7 +346,7 @@ export const LightboxModal: React.FC<LightboxModalProps> = ({
                   onReuseJob(job.id);
                 }}
               >
-                复用参数
+                {t("reuseParams")}
               </button>
             ) : null}
 
@@ -343,7 +361,7 @@ export const LightboxModal: React.FC<LightboxModalProps> = ({
                     onSetRef(media.path);
                   }}
                 >
-                  设为参考图
+                  {t("addToPrompt")}
                 </button>
                 <button
                   className="btn btn-sm"
@@ -354,7 +372,7 @@ export const LightboxModal: React.FC<LightboxModalProps> = ({
                     onSetEndFrame(media.path);
                   }}
                 >
-                  设为尾帧
+                  {t("setAsEndFrame")}
                 </button>
               </>
             ) : null}
@@ -365,7 +383,7 @@ export const LightboxModal: React.FC<LightboxModalProps> = ({
               type="button"
               onClick={() => onOpenInSidePane(media.path)}
             >
-              侧边栏打开
+              {t("openInSidePane")}
             </button>
 
             <button
@@ -380,7 +398,7 @@ export const LightboxModal: React.FC<LightboxModalProps> = ({
                 }
               }}
             >
-              下载
+              {t("download")}
             </button>
           </div>
         </div>

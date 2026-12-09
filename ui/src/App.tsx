@@ -31,8 +31,15 @@ import {
   supportsThinkingLevel,
   supportsVideoResolution,
 } from "./lib/studio-utils";
+import {
+  I18nProvider,
+  loadInitialLanguage,
+  normalizeLanguage,
+  persistLanguage,
+} from "./lib/i18n";
 import type {
   AlertLevel,
+  BatchActionKind,
   ConfirmModalConfig,
   DirBrowserState,
   DraftSettingsState,
@@ -49,7 +56,9 @@ import type {
   ResolvedAlert,
   SelectedMediaItem,
   StudioState,
+  SyncProgress,
   ThinkingLevel,
+  UiLanguage,
   VideoMode,
 } from "./lib/studio-types";
 import {
@@ -107,6 +116,9 @@ function mergeStudioState(prev: StudioState, incoming: Record<string, unknown>):
   const incomingPluginInfo =
     (incoming.pluginInfo as PluginInfo | null | undefined) ||
     (data.pluginInfo as PluginInfo | null | undefined);
+  const incomingSyncProgress =
+    (incoming.syncProgress as SyncProgress | null | undefined) ||
+    (data.syncProgress as SyncProgress | null | undefined);
 
   return {
     ...prev,
@@ -117,6 +129,7 @@ function mergeStudioState(prev: StudioState, incoming: Record<string, unknown>):
     jobs: Array.isArray(data.jobs) ? data.jobs : prev.jobs,
     models: (data.models as ModelsState | null | undefined) || prev.models,
     pluginInfo: incomingPluginInfo || prev.pluginInfo || null,
+    syncProgress: incomingSyncProgress !== undefined ? incomingSyncProgress : prev.syncProgress || null,
   };
 }
 
@@ -156,7 +169,9 @@ export const App: React.FC = () => {
   const [busyUpload, setBusyUpload] = React.useState(false);
   const [busyProject, setBusyProject] = React.useState(false);
   const [busySyncMedia, setBusySyncMedia] = React.useState(false);
-  const [busyBatch, setBusyBatch] = React.useState(false);
+  const [syncProgress, setSyncProgress] = React.useState<SyncProgress | null>(null);
+  const [busyBatchAction, setBusyBatchAction] = React.useState<BatchActionKind>(null);
+  const [language, setLanguage] = React.useState<UiLanguage>(() => loadInitialLanguage());
 
   const [bannerMessage, setBannerMessage] = React.useState<{
     text: string;
@@ -172,6 +187,7 @@ export const App: React.FC = () => {
     outputDir: "",
     defaultImageModel: "Nano Banana 3",
     defaultVideoModel: "Omni 1.2 Flash",
+    language: loadInitialLanguage(),
   }));
 
   const [previewCache, setPreviewCache] = React.useState<
@@ -196,6 +212,8 @@ export const App: React.FC = () => {
   const busyAuthRef = React.useRef(busyAuth);
   busyAuthRef.current = busyAuth;
   const knownJobStatusesRef = React.useRef<Map<string, string>>(new Map());
+  const autoProjectSyncDoneRef = React.useRef(false);
+  const syncPollTimerRef = React.useRef<ReturnType<typeof setInterval> | null>(null);
   const toastTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const pollTimerRef = React.useRef<ReturnType<typeof setInterval> | null>(null);
   const promptInputRef = React.useRef<HTMLTextAreaElement | null>(null);
@@ -203,7 +221,7 @@ export const App: React.FC = () => {
   const previewCacheRef = React.useRef(previewCache);
   previewCacheRef.current = previewCache;
   const pendingPreviewPathsRef = React.useRef<Set<string>>(new Set());
-  const previewQueueRef = React.useRef<string[]>([]);
+  const previewQueueRef = React.useRef<Array<{ path: string; isVideo: boolean }>>([]);
   const activePreviewWorkersRef = React.useRef(0);
 
   const setBanner = React.useCallback((text: string | null, level: AlertLevel = "info") => {
@@ -240,18 +258,23 @@ export const App: React.FC = () => {
     const app = appRef.current;
     if (!app) return;
     while (previewQueueRef.current.length > 0) {
-      const filePath = previewQueueRef.current.shift();
-      if (!filePath) continue;
+      const nextItem = previewQueueRef.current.shift();
+      if (!nextItem?.path) continue;
+      const { path: filePath, isVideo } = nextItem;
       setPreviewCache((prev) => ({
         ...prev,
         [filePath]: { loading: true, previewable: false, dataUrl: null },
       }));
       try {
-        const res = await callServerTool<MediaPreviewEntry>(app, "get_media_preview", {
-          path: filePath,
-        });
+        const args: Record<string, unknown> = { path: filePath };
+        if (isVideo) args.includeVideoDataUrl = true;
+        const res = await callServerTool<MediaPreviewEntry>(app, "get_media_preview", args);
         const entry: MediaPreviewEntry = res.isError
-          ? { previewable: false, dataUrl: null }
+          ? {
+              previewable: false,
+              dataUrl: null,
+              error: extractToolError(res.raw, ""),
+            }
           : res.data || { previewable: false, dataUrl: null };
         setPreviewCache((prev) => ({ ...prev, [filePath]: entry }));
       } catch {
@@ -283,7 +306,7 @@ export const App: React.FC = () => {
     }
   }, [runPreviewWorker]);
 
-  const enqueuePreviewPath = React.useCallback((filePath: string) => {
+  const enqueuePreviewPath = React.useCallback((filePath: string, isVideo = false) => {
     if (
       !filePath ||
       previewCacheRef.current[filePath] ||
@@ -292,22 +315,33 @@ export const App: React.FC = () => {
       return;
     }
     pendingPreviewPathsRef.current.add(filePath);
-    previewQueueRef.current.push(filePath);
+    previewQueueRef.current.push({ path: filePath, isVideo });
   }, []);
 
   const loadMissingImagePreviews = React.useCallback(
     (jobs: Job[]) => {
+      const videoPaths: string[] = [];
       for (const job of jobs || []) {
         for (const out of job.outputs || []) {
-          if (
-            out?.exists !== false &&
-            out?.mimeType?.startsWith("image/") &&
-            out.path &&
-            !previewCacheRef.current[out.path]
-          ) {
-            enqueuePreviewPath(out.path);
+          if (out?.exists === false || !out?.path || previewCacheRef.current[out.path]) {
+            continue;
+          }
+          const isImg =
+            Boolean(out.mimeType?.startsWith("image/")) ||
+            (!out.mimeType && job.mode === "image");
+          const isVid =
+            Boolean(out.mimeType?.startsWith("video/")) ||
+            (!out.mimeType && job.mode === "video");
+          if (isImg) {
+            enqueuePreviewPath(out.path, false);
+          } else if (isVid) {
+            videoPaths.push(out.path);
           }
         }
+      }
+      // Enqueue videos after images so lightweight image thumbnails render immediately first
+      for (const vp of videoPaths) {
+        enqueuePreviewPath(vp, true);
       }
       pumpPreviewWorkers();
     },
@@ -326,6 +360,14 @@ export const App: React.FC = () => {
       const nextState = mergeStudioState(stateRef.current, raw);
       stateRef.current = nextState;
       setState(nextState);
+      if (nextState.syncProgress) {
+        setSyncProgress(nextState.syncProgress);
+      }
+      if (nextState.settings?.language) {
+        const nextLang = normalizeLanguage(nextState.settings.language);
+        setLanguage(nextLang);
+        persistLanguage(nextLang);
+      }
 
       // Detect active job completion/failure/cancel transitions
       const prevStatusSnapshot = knownJobStatusesRef.current;
@@ -414,6 +456,7 @@ export const App: React.FC = () => {
             nextState.settings.defaultImageModel || "Nano Banana 3",
           defaultVideoModel:
             nextState.settings.defaultVideoModel || "Omni 1.2 Flash",
+          language: normalizeLanguage(nextState.settings.language),
         });
       }
 
@@ -849,7 +892,7 @@ export const App: React.FC = () => {
     async (items: SelectedMediaItem[], deleteRemote = false) => {
       const app = appRef.current;
       if (!app || items.length === 0) return;
-      setBusyBatch(true);
+      setBusyBatchAction("delete");
       let okCount = 0;
       let failCount = 0;
       let remoteOkCount = 0;
@@ -915,7 +958,7 @@ export const App: React.FC = () => {
           failCount || remoteFailCount || remoteSkippedCount ? "warn" : "ok"
         );
       } finally {
-        setBusyBatch(false);
+        setBusyBatchAction(null);
       }
     },
     [refreshState, setBanner]
@@ -1640,6 +1683,7 @@ export const App: React.FC = () => {
         outputDir: draftSettings.outputDir.trim(),
         defaultImageModel: draftSettings.defaultImageModel.trim() || undefined,
         defaultVideoModel: draftSettings.defaultVideoModel.trim() || undefined,
+        language: draftSettings.language || "zh-CN",
       };
       const res = await callServerTool<Record<string, unknown>>(
         app,
@@ -1655,9 +1699,12 @@ export const App: React.FC = () => {
         return;
       }
       if (res.data) {
+        const nextLang = normalizeLanguage(draftSettings.language);
+        setLanguage(nextLang);
+        persistLanguage(nextLang);
         applyIncomingState(res.data);
         setShowSettingsDrawer(false);
-        setBanner("设置已保存。", "info");
+        setBanner(nextLang === "en" ? "Settings saved." : "设置已保存。", "info");
       }
     } catch (err) {
       setBusySettings(false);
@@ -1772,11 +1819,78 @@ export const App: React.FC = () => {
     }
   }, [applyIncomingState, busyProject, newProjectTitleDraft, setBanner]);
 
+  // Automatically sync real Flow project titles once when logged in and title/list is missing
+  React.useEffect(() => {
+    if (autoProjectSyncDoneRef.current) return;
+    if (state.auth?.status !== "logged_in") return;
+    const app = appRef.current;
+    if (!app) return;
+    const projects = state.account?.projects || [];
+    const activeTitle = String(state.account?.activeProjectTitle || "").trim();
+    const needsTitleSync =
+      projects.length === 0 ||
+      !activeTitle ||
+      /^Project\s+[0-9a-f]{8}$/i.test(activeTitle) ||
+      projects.some((p) => !p.title || /^Project\s+[0-9a-f]{8}$/i.test(p.title));
+    if (!needsTitleSync) {
+      autoProjectSyncDoneRef.current = true;
+      return;
+    }
+    autoProjectSyncDoneRef.current = true;
+    callServerTool<{ state?: Record<string, unknown> }>(app, "flow_list_projects", {
+      refresh: true,
+    })
+      .then((res) => {
+        if (res.ok && res.data?.state) {
+          applyIncomingState(res.data);
+        }
+      })
+      .catch(() => {
+        // silent background title sync
+      });
+  }, [
+    state.auth?.status,
+    state.account?.projects,
+    state.account?.activeProjectTitle,
+    applyIncomingState,
+  ]);
+
   const handleSyncProjectMedia = React.useCallback(async () => {
     const app = appRef.current;
     if (!app || busySyncMedia) return;
     setBusySyncMedia(true);
-    setBanner("正在从当前 Google Flow 项目同步媒体到本地画廊…", "info");
+    setSyncProgress({
+      active: true,
+      stage: "loading",
+      current: 0,
+      total: 0,
+      syncedCount: 0,
+      skippedCount: 0,
+      failedCount: 0,
+      percent: 8,
+      message: language === "en" ? "Opening project page…" : "正在打开项目页面…",
+    });
+    setBanner(
+      language === "en"
+        ? "Syncing media from Google Flow project…"
+        : "正在从当前 Google Flow 项目同步媒体到本地画廊…",
+      "info"
+    );
+
+    if (syncPollTimerRef.current) {
+      clearInterval(syncPollTimerRef.current);
+      syncPollTimerRef.current = null;
+    }
+    syncPollTimerRef.current = setInterval(() => {
+      callServerTool<{ syncProgress?: SyncProgress }>(app, "get_state", {})
+        .then((r) => {
+          if (r.ok && r.data?.syncProgress) {
+            setSyncProgress(r.data.syncProgress);
+          }
+        })
+        .catch(() => {});
+    }, 900);
+
     try {
       const res = await callServerTool<{
         syncedCount?: number;
@@ -1792,7 +1906,6 @@ export const App: React.FC = () => {
         },
         { timeout: 300000 }
       );
-      setBusySyncMedia(false);
       if (!res.ok) {
         setBanner(
           `同步项目媒体失败：${extractToolError(res.raw, "请检查登录状态与代理")}`,
@@ -1805,13 +1918,12 @@ export const App: React.FC = () => {
         applyIncomingState(sc);
       }
       setBanner(
-        `媒体同步完成：新增 ${sc.syncedCount || 0} 项，已存在 ${sc.skippedCount || 0} 项${
-          sc.failedCount ? `，失败 ${sc.failedCount} 项` : ""
-        }。`,
+        language === "en"
+          ? `Sync complete: ${sc.syncedCount || 0} new, ${sc.skippedCount || 0} existing${sc.failedCount ? `, ${sc.failedCount} failed` : ""}.`
+          : `媒体同步完成：新增 ${sc.syncedCount || 0} 项，已存在 ${sc.skippedCount || 0} 项${sc.failedCount ? `，失败 ${sc.failedCount} 项` : ""}。`,
         "ok"
       );
     } catch (err) {
-      setBusySyncMedia(false);
       const errMsg = err instanceof Error ? err.message : String(err);
       if (/timed?\s*out|-32001/i.test(errMsg)) {
         await refreshState({ silent: true }).catch(() => {});
@@ -1822,8 +1934,15 @@ export const App: React.FC = () => {
       } else {
         setBanner(`同步项目媒体失败：${errMsg}`, "err");
       }
+    } finally {
+      if (syncPollTimerRef.current) {
+        clearInterval(syncPollTimerRef.current);
+        syncPollTimerRef.current = null;
+      }
+      setBusySyncMedia(false);
+      setSyncProgress(null);
     }
-  }, [applyIncomingState, busySyncMedia, refreshState, setBanner]);
+  }, [applyIncomingState, busySyncMedia, language, refreshState, setBanner]);
 
   // Directory browser handlers
   const loadDirectoryListing = React.useCallback(
@@ -1901,7 +2020,7 @@ export const App: React.FC = () => {
     const app = appRef.current;
     if (!app) return;
     const chosen = dirBrowser.currentPath.trim();
-    if (!chosen) return;
+    if (!chosen || chosen === "__DRIVES__") return;
     const mode = dirBrowser.mode;
     const downloadPaths = [...dirBrowser.downloadPaths];
     const shouldAutoSave = dirBrowser.autoSave;
@@ -1913,10 +2032,15 @@ export const App: React.FC = () => {
     }));
 
     if (mode === "download" && downloadPaths.length > 0) {
-      setBusyBatch(true);
+      setBusyBatchAction("download");
       let okCount = 0;
       let failCount = 0;
-      const sep = chosen.endsWith("/") ? "" : "/";
+      const sep =
+        chosen.endsWith("/") || chosen.endsWith("\\")
+          ? ""
+          : chosen.includes("\\")
+            ? "\\"
+            : "/";
       try {
         for (const srcPath of downloadPaths) {
           const targetPath = `${chosen}${sep}${basenameOf(srcPath)}`;
@@ -1940,7 +2064,7 @@ export const App: React.FC = () => {
           setBanner(`下载失败（${failCount} 个文件未保存成功）。`, "err");
         }
       } finally {
-        setBusyBatch(false);
+        setBusyBatchAction(null);
       }
       return;
     }
@@ -2087,8 +2211,9 @@ export const App: React.FC = () => {
   const sidebarActive = isNarrow ? sidebarOpenNarrow : !sidebarCollapsedWide;
 
   return (
-    <MotionConfig reducedMotion="user">
-      <div className="studio-app">
+    <I18nProvider lang={language}>
+      <MotionConfig reducedMotion="user">
+        <div className="studio-app">
         <AmbientShader theme={theme} />
 
         <Topbar
@@ -2128,6 +2253,7 @@ export const App: React.FC = () => {
             sidebarOpenNarrow={sidebarOpenNarrow}
             busyProject={busyProject}
             busySyncMedia={busySyncMedia}
+            syncProgress={syncProgress}
             onCloseNarrow={() => setSidebarOpenNarrow(false)}
             onSelectFilter={handleSelectFilter}
             onRefreshProjects={handleRefreshProjects}
@@ -2137,12 +2263,6 @@ export const App: React.FC = () => {
             }}
             onSelectProject={handleSelectProject}
             onSyncProjectMedia={handleSyncProjectMedia}
-            onBrowseOutputDir={() => {
-              if (isNarrow) setSidebarOpenNarrow(false);
-              openDirBrowser(state.outputDir || state.settings?.outputDir || "", {
-                autoSave: true,
-              });
-            }}
             onOpenSettings={() => {
               setShowSettingsDrawer(true);
               setShowAuthDrawer(false);
@@ -2154,6 +2274,7 @@ export const App: React.FC = () => {
                   state.settings.defaultImageModel || "Nano Banana 3",
                 defaultVideoModel:
                   state.settings.defaultVideoModel || "Omni 1.2 Flash",
+                language: normalizeLanguage(state.settings.language || language),
               });
               if (isNarrow) setSidebarOpenNarrow(false);
             }}
@@ -2168,7 +2289,7 @@ export const App: React.FC = () => {
               previewCache={previewCache}
               multiSelectMode={multiSelectMode}
               selectedMediaMap={selectedMediaMap}
-              busyBatch={busyBatch}
+              busyBatchAction={busyBatchAction}
               onSelectFilter={handleSelectFilter}
               onToggleMultiselect={() => {
                 setMultiSelectMode((prev) => {
@@ -2226,6 +2347,21 @@ export const App: React.FC = () => {
               onViewPrompt={(jid) => setPromptModalJobId(jid)}
               onCancelJob={handleCancelJob}
               onReuseJob={handleReuseJob}
+              onSetRef={(p) => {
+                setDraft((prev) => {
+                  const nextRefs =
+                    prev.mode === "video" && prev.endFramePath.trim()
+                      ? [p]
+                      : prev.referenceImagePaths.includes(p)
+                        ? prev.referenceImagePaths
+                        : [...prev.referenceImagePaths, p];
+                  return { ...prev, referenceImagePaths: nextRefs };
+                });
+                setBanner(
+                  language === "en" ? "Added as reference image." : "已设为创作参考图。",
+                  "info"
+                );
+              }}
               onDeleteJob={(jid) => {
                 const targetJob = (state.jobs || []).find((j) => j.id === jid);
                 const hasRemote = Boolean(targetJob && (targetJob.outputs?.length || 0) > 0);
@@ -2552,7 +2688,8 @@ export const App: React.FC = () => {
             }
           }}
         />
-      </div>
-    </MotionConfig>
+        </div>
+      </MotionConfig>
+    </I18nProvider>
   );
 };

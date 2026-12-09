@@ -502,6 +502,7 @@ export class FlowStore {
         defaultCount: 1,
         maxCreditsPerJob: null,
         autoTranslatePrompt: true,
+        language: "zh-CN",
         outputDir: this.defaultOutputDir,
       },
       jobs: [],
@@ -728,6 +729,9 @@ export class FlowStore {
     }
     if (patch.autoTranslatePrompt !== undefined) {
       next.autoTranslatePrompt = Boolean(patch.autoTranslatePrompt);
+    }
+    if (patch.language === "zh-CN" || patch.language === "en") {
+      next.language = patch.language;
     }
     if (patch.outputDir !== undefined && String(patch.outputDir).trim()) {
       const resolved = path.resolve(String(patch.outputDir).trim());

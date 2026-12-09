@@ -12,6 +12,7 @@ import {
   supportsVideoResolution,
 } from "../../lib/studio-utils";
 import type { Job, MediaPreviewEntry } from "../../lib/studio-types";
+import { useI18n } from "../../lib/i18n";
 
 export interface JobCardProps {
   job: Job;
@@ -34,16 +35,31 @@ export const JobCard: React.FC<JobCardProps> = ({
   onReuseJob,
   onDeleteJob,
 }) => {
+  const { t, lang } = useI18n();
   const badge = jobBadgeInfo(job.status);
+  const badgeLabel =
+    lang === "en"
+      ? job.status === "queued"
+        ? t("statusQueued")
+        : job.status === "running"
+          ? t("statusRunning")
+          : job.status === "completed"
+            ? t("statusSucceeded")
+            : job.status === "failed"
+              ? t("statusFailed")
+              : job.status === "cancelled"
+                ? t("statusCancelled")
+                : badge.label
+      : badge.label;
   const isActive = job.status === "queued" || job.status === "running";
-  const modeLabel = job.mode === "video" ? "视频" : "图片";
+  const modeLabel = job.mode === "video" ? t("modeVideo") : t("modeImage");
   const modelText = job.model ? ` · ${job.model}` : "";
 
   const extraParams = React.useMemo(() => {
     const parts: string[] = [];
     if (job.mode === "video") {
-      if (job.videoMode === "ingredients") parts.push("参考素材");
-      else if (job.videoMode === "frames") parts.push("首尾帧");
+      if (job.videoMode === "ingredients") parts.push(t("videoIngredients"));
+      else if (job.videoMode === "frames") parts.push(t("videoFrames"));
       if (supportsVideoResolution(job.model || "") && job.resolution) {
         parts.push(job.resolution);
       }
@@ -54,13 +70,21 @@ export const JobCard: React.FC<JobCardProps> = ({
       if (supportsImageResolution(job.model || "") && job.resolution) {
         parts.push(job.resolution.toUpperCase());
       }
-      const thinkingLabel = getThinkingLevelLabel(job.thinkingLevel);
+      const thinkingLabel = job.thinkingLevel
+        ? lang === "en"
+          ? job.thinkingLevel === "low"
+            ? t("thinkingLow")
+            : job.thinkingLevel === "high"
+              ? t("thinkingHigh")
+              : t("thinkingMed")
+          : getThinkingLevelLabel(job.thinkingLevel)
+        : "";
       if (thinkingLabel) {
-        parts.push(`思考:${thinkingLabel}`);
+        parts.push(`${t("thinkingPrefix")}${thinkingLabel}`);
       }
     }
     return parts.length > 0 ? ` · ${parts.join(" · ")}` : "";
-  }, [job]);
+  }, [job, lang, t]);
 
   const progressPct = Math.max(
     0,
@@ -76,19 +100,18 @@ export const JobCard: React.FC<JobCardProps> = ({
       <div className="job-card-header row-between">
         <div className="job-card-badges">
           <span className="badge badge-muted">{modeLabel}</span>
-          <span className={cn("badge", badge.cls)}>{badge.label}</span>
+          <span className={cn("badge", badge.cls)}>{badgeLabel}</span>
           {typeof job.creditsCost === "number" && job.creditsCost > 0 ? (
             <span className="badge badge-muted tabular-nums">
               <Sparkles size={11} strokeWidth={1.75} aria-hidden="true" />
-              <span>{job.creditsCost} 积分</span>
+              <span>
+                {job.creditsCost} {t("creditsUnit")}
+              </span>
             </span>
           ) : null}
           {job.optimizedPrompt ? (
-            <span
-              className="badge badge-accent"
-              title="已包含润色或翻译后的执行提示词"
-            >
-              已润色
+            <span className="badge badge-accent" title={t("polishedTitle")}>
+              {t("polishedBadge")}
             </span>
           ) : null}
         </div>
@@ -100,7 +123,7 @@ export const JobCard: React.FC<JobCardProps> = ({
             type="button"
             onClick={() => onViewPrompt(job.id)}
           >
-            提示词
+            {t("promptBtn")}
           </button>
           {isActive ? (
             <button
@@ -109,7 +132,7 @@ export const JobCard: React.FC<JobCardProps> = ({
               type="button"
               onClick={() => onCancelJob(job.id)}
             >
-              取消
+              {t("cancel")}
             </button>
           ) : (
             <button
@@ -118,7 +141,7 @@ export const JobCard: React.FC<JobCardProps> = ({
               type="button"
               onClick={() => onReuseJob(job.id)}
             >
-              复用
+              {t("reuse")}
             </button>
           )}
           <button
@@ -127,7 +150,7 @@ export const JobCard: React.FC<JobCardProps> = ({
             type="button"
             onClick={() => onDeleteJob(job.id)}
           >
-            删除
+            {t("delete")}
           </button>
         </div>
       </div>
@@ -143,9 +166,9 @@ export const JobCard: React.FC<JobCardProps> = ({
                   <span
                     key={out.path}
                     className="job-thumb-item job-thumb-missing"
-                    title="文件已移除"
+                    title={t("fileRemovedTitle")}
                   >
-                    已删
+                    {t("deletedThumb")}
                   </span>
                 );
               }
@@ -219,7 +242,7 @@ export const JobCard: React.FC<JobCardProps> = ({
               <div className="progress-meta">
                 <span>
                   {job.progress?.message ||
-                    (job.status === "running" ? "正在执行生成…" : "排队等待执行…")}
+                    (job.status === "running" ? t("runningFallback") : t("queuedFallback"))}
                 </span>
                 <span className="tabular-nums">{progressPct}%</span>
               </div>

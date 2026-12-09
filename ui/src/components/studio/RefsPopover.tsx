@@ -4,6 +4,7 @@ import { Plus, Upload, X } from "lucide-react";
 import { cn } from "../../lib/cn";
 import { basenameOf, isSafeDataUrl } from "../../lib/studio-utils";
 import type { DraftState, MediaPreviewEntry } from "../../lib/studio-types";
+import { useI18n } from "../../lib/i18n";
 
 export interface RefsPopoverProps {
   draft: DraftState;
@@ -34,6 +35,7 @@ export const RefsPopover: React.FC<RefsPopoverProps> = ({
   onCommitEndFramePath,
   onClearEndFrame,
 }) => {
+  const { t } = useI18n();
   const blurTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
 
   React.useEffect(() => {
@@ -51,15 +53,15 @@ export const RefsPopover: React.FC<RefsPopoverProps> = ({
 
   const panelTitle = isVideo
     ? isFramesMode
-      ? "首尾帧设置"
-      : "参考素材管理"
-    : "参考图片管理";
+      ? t("refsTitleFrames")
+      : t("refsTitleIngredients")
+    : t("refsTitleImages");
 
   const refLabel = isVideo
     ? hasEndFrame || isFramesMode
-      ? "首帧图片（Start）"
-      : "参考素材（Ingredients，可多张）"
-    : "参考图片（支持上传或填写路径）";
+      ? t("refLabelStart")
+      : t("refLabelIngredients")
+    : t("refLabelImages");
 
   return (
     <motion.div
@@ -78,8 +80,8 @@ export const RefsPopover: React.FC<RefsPopoverProps> = ({
           className="popover-close-btn"
           id="btn-close-popover"
           type="button"
-          title="关闭面板"
-          aria-label="关闭参考图面板"
+          title={t("closePanel")}
+          aria-label={t("closePanel")}
           onClick={onClose}
         >
           <X size={13} strokeWidth={1.75} aria-hidden="true" />
@@ -87,11 +89,7 @@ export const RefsPopover: React.FC<RefsPopoverProps> = ({
       </div>
 
       <div className="ref-manager">
-        {hasEndFrame ? (
-          <div className="frames-hint">
-            当前处于首尾帧模式：第 1 张图片将作为首帧（Start），不支持叠加多张参考素材。
-          </div>
-        ) : null}
+        {hasEndFrame ? <div className="frames-hint">{t("framesLockHint")}</div> : null}
 
         <div className="field">
           <label htmlFor="ref-path-input">{refLabel}</label>
@@ -106,7 +104,7 @@ export const RefsPopover: React.FC<RefsPopoverProps> = ({
               }
             >
               <Upload size={11} strokeWidth={1.75} aria-hidden="true" />
-              <span>{busyUpload ? "上传中…" : "选择本地图片"}</span>
+              <span>{busyUpload ? t("uploading") : t("chooseLocalImage")}</span>
             </label>
             <input
               id="ref-file-input"
@@ -120,7 +118,7 @@ export const RefsPopover: React.FC<RefsPopoverProps> = ({
                 e.target.value = "";
               }}
             />
-            <span className="muted-text">支持 PNG / JPG / WEBP（单张 ≤ 10 MiB）</span>
+            <span className="muted-text">{t("supportedImageFormats")}</span>
           </div>
 
           <div className="ref-input-row">
@@ -146,7 +144,7 @@ export const RefsPopover: React.FC<RefsPopoverProps> = ({
               onClick={onAddRefPath}
             >
               <Plus size={12} strokeWidth={1.75} aria-hidden="true" />
-              <span>添加</span>
+              <span>{t("addBtn")}</span>
             </button>
           </div>
         </div>
@@ -155,7 +153,7 @@ export const RefsPopover: React.FC<RefsPopoverProps> = ({
           <div className="chip-list">
             {draft.referenceImagePaths.map((p, idx) => {
               const cached = previewCache[p];
-              const prefix = (hasEndFrame || isFramesMode) && idx === 0 ? "首帧: " : "";
+              const prefix = (hasEndFrame || isFramesMode) && idx === 0 ? t("startFramePrefix") : "";
               const name = basenameOf(p);
               return (
                 <span key={p} className="chip" title={p}>
@@ -170,7 +168,7 @@ export const RefsPopover: React.FC<RefsPopoverProps> = ({
                     className="chip-remove"
                     data-remove-ref={idx}
                     type="button"
-                    aria-label="移除参考图"
+                    aria-label={t("removeRefLabel")}
                     onClick={() => onRemoveRefPath(idx)}
                   >
                     <X size={11} strokeWidth={1.75} aria-hidden="true" />
@@ -183,7 +181,7 @@ export const RefsPopover: React.FC<RefsPopoverProps> = ({
 
         {isVideo ? (
           <div className="field">
-            <label htmlFor="end-frame-input">尾帧图片（End，可选）</label>
+            <label htmlFor="end-frame-input">{t("endFrameLabel")}</label>
             <div className="file-upload-row">
               <label
                 className={cn("btn btn-xs", busyUpload && "disabled")}
@@ -193,7 +191,7 @@ export const RefsPopover: React.FC<RefsPopoverProps> = ({
                 }
               >
                 <Upload size={11} strokeWidth={1.75} aria-hidden="true" />
-                <span>选择尾帧图片</span>
+                <span>{t("chooseEndFrame")}</span>
               </label>
               <input
                 id="end-frame-file-input"
@@ -240,7 +238,7 @@ export const RefsPopover: React.FC<RefsPopoverProps> = ({
                   type="button"
                   onClick={onClearEndFrame}
                 >
-                  清除
+                  {t("clearBtn")}
                 </button>
               ) : null}
             </div>

@@ -1,6 +1,21 @@
 import * as React from "react";
-import { AlertCircle, Check, Film, Image as ImageIcon } from "lucide-react";
+import {
+  AlertCircle,
+  Check,
+  CornerUpLeft,
+  Download,
+  Eye,
+  Film,
+  Image as ImageIcon,
+  MoreVertical,
+  PanelRightOpen,
+  Play,
+  PlayCircle,
+  Plus,
+  Trash2,
+} from "lucide-react";
 import { cn } from "../../lib/cn";
+import { useI18n } from "../../lib/i18n";
 import {
   basenameOf,
   formatTime,
@@ -22,6 +37,7 @@ export interface GalleryMediaCardProps {
   onOpenInSidePane: (path: string) => void;
   onDownloadMedia: (path: string) => void;
   onReuseJob: (jobId: string) => void;
+  onSetRef?: (path: string) => void;
   onDeleteMedia: (path: string, jobId: string) => void;
 }
 
@@ -38,14 +54,41 @@ export const GalleryMediaCard: React.FC<GalleryMediaCardProps> = ({
   onOpenInSidePane,
   onDownloadMedia,
   onReuseJob,
+  onSetRef,
   onDeleteMedia,
 }) => {
-  const isImg = Boolean(out.mimeType?.startsWith("image/")) || (!out.mimeType && job.mode === "image");
-  const isVideo = Boolean(out.mimeType?.startsWith("video/")) || (!out.mimeType && job.mode === "video");
+  const { t } = useI18n();
+  const [menuOpen, setMenuOpen] = React.useState(false);
+  const menuWrapRef = React.useRef<HTMLDivElement | null>(null);
+
+  React.useEffect(() => {
+    if (!menuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (menuWrapRef.current && !menuWrapRef.current.contains(e.target as Node)) {
+        setMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [menuOpen]);
+
+  const isImg =
+    Boolean(out.mimeType?.startsWith("image/")) || (!out.mimeType && job.mode === "image");
+  const isVideo =
+    Boolean(out.mimeType?.startsWith("video/")) || (!out.mimeType && job.mode === "video");
   const isMissing = out.exists === false;
-  const modeLabel = isVideo || job.mode === "video" ? "视频" : "图片";
-  const badgeRight = job.aspectRatio || "16:9";
   const filename = out.filename || basenameOf(out.path);
+  const displayTitle = (job.prompt && job.prompt.trim()) || filename;
   const hasInlinePreview = Boolean(
     cachedPreview?.previewable && isSafeDataUrl(cachedPreview.dataUrl)
   );
@@ -53,9 +96,11 @@ export const GalleryMediaCard: React.FC<GalleryMediaCardProps> = ({
   return (
     <article
       className={cn(
-        "gallery-card",
+        "gallery-card flow-media-tile",
         isFocus && "highlight",
-        multiSelectMode && isSelected && "is-selected"
+        multiSelectMode && isSelected && "is-selected",
+        menuOpen && "menu-open",
+        isMissing && "is-missing"
       )}
       data-media-path={out.path}
       data-job-id={job.id}
@@ -64,10 +109,10 @@ export const GalleryMediaCard: React.FC<GalleryMediaCardProps> = ({
         {isMissing ? (
           <div className="media-placeholder missing-file">
             <span className="media-placeholder-title" title={filename}>
-              <AlertCircle size={14} strokeWidth={1.75} aria-hidden="true" />
+              <AlertCircle size={15} strokeWidth={1.75} aria-hidden="true" />
               <span className="media-placeholder-filename">{filename}</span>
             </span>
-            <span>文件不存在/已移除</span>
+            <span>{t("missingFile")}</span>
           </div>
         ) : isImg ? (
           hasInlinePreview && cachedPreview?.dataUrl ? (
@@ -76,9 +121,13 @@ export const GalleryMediaCard: React.FC<GalleryMediaCardProps> = ({
               data-lightbox-path={out.path}
               data-lightbox-job={job.id}
               type="button"
-              title="点击查看大图与参数"
-              aria-label={`查看图片详情：${filename}`}
-              onClick={() => onOpenLightbox(out.path, job.id)}
+              title={displayTitle}
+              aria-label={`${t("details")}: ${filename}`}
+              onClick={() =>
+                multiSelectMode
+                  ? onToggleSelect(out.path, job.id)
+                  : onOpenLightbox(out.path, job.id)
+              }
             >
               <img src={cachedPreview.dataUrl} alt={filename} loading="lazy" />
             </button>
@@ -88,13 +137,17 @@ export const GalleryMediaCard: React.FC<GalleryMediaCardProps> = ({
               data-lightbox-path={out.path}
               data-lightbox-job={job.id}
               type="button"
-              title="点击查看大图与参数"
-              aria-label={`查看图片详情：${filename}`}
-              onClick={() => onOpenLightbox(out.path, job.id)}
+              title={displayTitle}
+              aria-label={`${t("details")}: ${filename}`}
+              onClick={() =>
+                multiSelectMode
+                  ? onToggleSelect(out.path, job.id)
+                  : onOpenLightbox(out.path, job.id)
+              }
             >
               <div className="media-placeholder">
-                <ImageIcon size={16} strokeWidth={1.75} aria-hidden="true" />
-                <span>{cachedPreview?.loading ? "正在加载缩略图…" : "点击查看详情"}</span>
+                <ImageIcon size={18} strokeWidth={1.75} aria-hidden="true" />
+                <span>{cachedPreview?.loading ? t("loadingThumb") : t("clickToView")}</span>
               </div>
             </button>
           )
@@ -104,7 +157,7 @@ export const GalleryMediaCard: React.FC<GalleryMediaCardProps> = ({
               className="media-video-player"
               controls
               playsInline
-              preload="none"
+              preload="metadata"
               src={cachedPreview.dataUrl}
             />
           ) : (
@@ -113,128 +166,275 @@ export const GalleryMediaCard: React.FC<GalleryMediaCardProps> = ({
               data-lightbox-path={out.path}
               data-lightbox-job={job.id}
               type="button"
-              title="点击查看详情或播放视频"
-              aria-label={`查看视频详情：${filename}`}
-              onClick={() => onOpenLightbox(out.path, job.id)}
+              title={displayTitle}
+              aria-label={`${t("details")}: ${filename}`}
+              onClick={() =>
+                multiSelectMode
+                  ? onToggleSelect(out.path, job.id)
+                  : onOpenLightbox(out.path, job.id)
+              }
             >
               <div className="media-placeholder">
-                <span className="media-placeholder-title" title={out.filename || "视频作品"}>
-                  <Film size={14} strokeWidth={1.75} aria-hidden="true" />
+                <span className="media-placeholder-title" title={out.filename || filename}>
+                  <Film size={15} strokeWidth={1.75} aria-hidden="true" />
                   <span className="media-placeholder-filename">
-                    {out.filename || "视频作品"}
+                    {out.filename || filename}
                   </span>
                 </span>
                 <span>
-                  {cachedPreview?.loading ? "正在加载视频…" : "点击查看详情或播放"}
+                  {cachedPreview?.loading || !cachedPreview
+                    ? t("loadingVideo")
+                    : cachedPreview.reason || t("clickToViewOrPlay")}
                 </span>
               </div>
             </button>
           )
         ) : (
           <div className="media-placeholder">
-            <ImageIcon size={16} strokeWidth={1.75} aria-hidden="true" />
-            <span>文件已保存</span>
+            <ImageIcon size={18} strokeWidth={1.75} aria-hidden="true" />
+            <span>{t("fileSaved")}</span>
           </div>
         )}
 
+        {/* Top-left indicator: multi-select checkbox OR subtle Flow video play badge */}
         {multiSelectMode && !isMissing ? (
           <button
             className={cn("gallery-select-check", isSelected && "checked")}
             type="button"
             data-toggle-select-media={out.path}
             data-select-job-id={job.id}
-            aria-label={isSelected ? "取消选中" : "选中此项"}
+            aria-label={isSelected ? t("unselectItem") : t("selectItem")}
             aria-pressed={isSelected}
             onClick={(e) => {
               e.stopPropagation();
               onToggleSelect(out.path, job.id);
             }}
           >
-            {isSelected ? <Check size={12} strokeWidth={2.5} aria-hidden="true" /> : null}
+            {isSelected ? <Check size={13} strokeWidth={2.5} aria-hidden="true" /> : null}
           </button>
+        ) : isVideo && !isMissing ? (
+          <span className="gallery-video-corner-badge" aria-hidden="true">
+            <Play size={10} fill="currentColor" strokeWidth={0} />
+          </span>
         ) : null}
 
-        <div className={cn("gallery-overlay-badges", multiSelectMode && "with-select")}>
-          <span className="overlay-pill">
-            {modeLabel}
-            {job.model ? ` · ${job.model}` : ""}
-          </span>
-          <span className="overlay-pill tabular-nums">{badgeRight}</span>
-        </div>
+        {/* Bottom inside-media hover caption overlay (matching Google Flow; clickable to open details) */}
+        {!isMissing ? (
+          <button
+            className={cn(
+              "gallery-hover-caption",
+              isVideo && hasInlinePreview && "above-video-controls"
+            )}
+            type="button"
+            data-lightbox-path={out.path}
+            data-lightbox-job={job.id}
+            title={displayTitle}
+            aria-label={`${t("details")}: ${displayTitle}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              if (multiSelectMode) {
+                onToggleSelect(out.path, job.id);
+              } else {
+                onOpenLightbox(out.path, job.id);
+              }
+            }}
+          >
+            {isVideo ? (
+              <PlayCircle size={13} strokeWidth={1.85} className="gallery-caption-icon" aria-hidden="true" />
+            ) : (
+              <ImageIcon size={13} strokeWidth={1.85} className="gallery-caption-icon" aria-hidden="true" />
+            )}
+            <span className="gallery-caption-text">{displayTitle}</span>
+          </button>
+        ) : null}
       </div>
 
-      <div className="gallery-card-body">
-        <div className="gallery-prompt-excerpt" title={job.prompt || ""}>
-          {job.prompt || filename}
-        </div>
-        <div className="gallery-meta-line tabular-nums">
-          {filename} · {formatTime(job.createdAt)}
-        </div>
-        <div className="media-actions">
+      {/* Top-right floating Flow-style action pill & unclipped context menu */}
+      <div className="gallery-hover-actions" ref={menuWrapRef}>
+        <div className="gallery-hover-pill" role="toolbar" aria-label={t("more")}>
+          <button
+            className="gallery-pill-btn"
+            data-reuse-job={job.id}
+            type="button"
+            title={t("reusePrompt")}
+            aria-label={t("reusePrompt")}
+            onClick={(e) => {
+              e.stopPropagation();
+              setMenuOpen(false);
+              onReuseJob(job.id);
+            }}
+          >
+            <CornerUpLeft size={14} strokeWidth={1.85} aria-hidden="true" />
+          </button>
           {!isMissing ? (
-            <>
+            <button
+              className="gallery-pill-btn"
+              data-download-media={out.path}
+              type="button"
+              title={t("download")}
+              aria-label={t("download")}
+              onClick={(e) => {
+                e.stopPropagation();
+                setMenuOpen(false);
+                onDownloadMedia(out.path);
+              }}
+            >
+              <Download size={14} strokeWidth={1.85} aria-hidden="true" />
+            </button>
+          ) : (
+            <button
+              className="gallery-pill-btn danger"
+              data-delete-media={out.path}
+              data-media-job-id={job.id}
+              type="button"
+              title={t("delete")}
+              aria-label={t("delete")}
+              onClick={(e) => {
+                e.stopPropagation();
+                setMenuOpen(false);
+                onDeleteMedia(out.path, job.id);
+              }}
+            >
+              <Trash2 size={14} strokeWidth={1.85} aria-hidden="true" />
+            </button>
+          )}
+          <button
+            className={cn("gallery-pill-btn", menuOpen && "active")}
+            data-more-menu={out.path}
+            type="button"
+            title={t("more")}
+            aria-label={t("more")}
+            aria-haspopup="menu"
+            aria-expanded={menuOpen}
+            onClick={(e) => {
+              e.stopPropagation();
+              setMenuOpen((prev) => !prev);
+            }}
+          >
+            <MoreVertical size={14} strokeWidth={1.85} aria-hidden="true" />
+          </button>
+        </div>
+
+        {menuOpen ? (
+          <div
+            className="gallery-more-menu"
+            role="menu"
+            aria-label={t("more")}
+            onClick={(e) => e.stopPropagation()}
+          >
+            {!isMissing ? (
               <button
-                className="btn btn-xs"
+                className="gallery-menu-item"
                 data-lightbox-path={out.path}
                 data-lightbox-job={job.id}
                 type="button"
-                title="查看作品详情与生成参数"
-                onClick={() => onOpenLightbox(out.path, job.id)}
+                role="menuitem"
+                onClick={() => {
+                  setMenuOpen(false);
+                  onOpenLightbox(out.path, job.id);
+                }}
               >
-                详情
+                <Eye size={14} strokeWidth={1.75} aria-hidden="true" />
+                <span>{t("details")}</span>
               </button>
-              {isVideo && !hasInlinePreview ? (
+            ) : null}
+
+            <button
+              className="gallery-menu-item"
+              data-reuse-job={job.id}
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setMenuOpen(false);
+                onReuseJob(job.id);
+              }}
+            >
+              <CornerUpLeft size={14} strokeWidth={1.75} aria-hidden="true" />
+              <span>{t("reusePrompt")}</span>
+            </button>
+
+            {isImg && !isMissing && onSetRef ? (
+              <button
+                className="gallery-menu-item"
+                data-set-ref={out.path}
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setMenuOpen(false);
+                  onSetRef(out.path);
+                }}
+              >
+                <Plus size={14} strokeWidth={1.75} aria-hidden="true" />
+                <span>{t("addToPrompt")}</span>
+              </button>
+            ) : null}
+
+            {isVideo && !isMissing && !hasInlinePreview ? (
+              <button
+                className="gallery-menu-item"
+                data-preview-video={out.path}
+                type="button"
+                role="menuitem"
+                disabled={Boolean(cachedPreview?.loading)}
+                onClick={() => {
+                  setMenuOpen(false);
+                  onPreviewVideo(out.path);
+                }}
+              >
+                <PlayCircle size={14} strokeWidth={1.75} aria-hidden="true" />
+                <span>{t("playVideo")}</span>
+              </button>
+            ) : null}
+
+            {!isMissing ? (
+              <>
                 <button
-                  className="btn btn-xs"
-                  data-preview-video={out.path}
+                  className="gallery-menu-item"
+                  data-download-media={out.path}
                   type="button"
-                  disabled={Boolean(cachedPreview?.loading)}
-                  title="在卡片内直接播放视频"
-                  onClick={() => onPreviewVideo(out.path)}
+                  role="menuitem"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    onDownloadMedia(out.path);
+                  }}
                 >
-                  播放
+                  <Download size={14} strokeWidth={1.75} aria-hidden="true" />
+                  <span>{t("download")}</span>
                 </button>
-              ) : null}
-              <button
-                className="btn btn-xs"
-                data-open-path={out.path}
-                type="button"
-                title={isVideo ? "在工作区侧边栏播放" : "在工作区侧边栏打开"}
-                onClick={() => onOpenInSidePane(out.path)}
-              >
-                侧边栏打开
-              </button>
-              <button
-                className="btn btn-xs btn-tinted"
-                data-download-media={out.path}
-                type="button"
-                title="选择目录并保存到本地"
-                onClick={() => onDownloadMedia(out.path)}
-              >
-                下载
-              </button>
-            </>
-          ) : null}
-          <button
-            className="btn btn-xs"
-            data-reuse-job={job.id}
-            type="button"
-            title="复用提示词与生成参数"
-            onClick={() => onReuseJob(job.id)}
-          >
-            复用
-          </button>
-          <button
-            className="btn btn-xs btn-danger"
-            data-delete-media={out.path}
-            data-media-job-id={job.id}
-            type="button"
-            title="删除文件及记录"
-            onClick={() => onDeleteMedia(out.path, job.id)}
-          >
-            删除
-          </button>
-        </div>
+                <button
+                  className="gallery-menu-item"
+                  data-open-path={out.path}
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    onOpenInSidePane(out.path);
+                  }}
+                >
+                  <PanelRightOpen size={14} strokeWidth={1.75} aria-hidden="true" />
+                  <span>{t("openInSidePane")}</span>
+                </button>
+              </>
+            ) : null}
+
+            <div className="gallery-menu-divider" />
+
+            <button
+              className="gallery-menu-item danger"
+              data-delete-media={out.path}
+              data-media-job-id={job.id}
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setMenuOpen(false);
+                onDeleteMedia(out.path, job.id);
+              }}
+            >
+              <Trash2 size={14} strokeWidth={1.75} aria-hidden="true" />
+              <span>{t("delete")}</span>
+            </button>
+          </div>
+        ) : null}
       </div>
     </article>
   );
@@ -253,8 +453,9 @@ export const GalleryStatusCard: React.FC<GalleryStatusCardProps> = ({
   onReuseJob,
   onDeleteJob,
 }) => {
+  const { t } = useI18n();
   const badge = jobBadgeInfo(job.status);
-  const modeLabel = job.mode === "video" ? "视频" : "图片";
+  const modeLabel = job.mode === "video" ? t("modeVideo") : t("modeImage");
 
   return (
     <article
@@ -268,12 +469,12 @@ export const GalleryStatusCard: React.FC<GalleryStatusCardProps> = ({
         </div>
         <span className="muted-text tabular-nums">{formatTime(job.createdAt)}</span>
       </div>
-      <div className="gallery-prompt-excerpt">{job.prompt || "（无提示词）"}</div>
+      <div className="gallery-prompt-excerpt">{job.prompt || "—"}</div>
       {job.error ? (
         <div className="job-error">{job.error}</div>
       ) : (
         <div className="muted-text">
-          {job.status === "completed" ? "任务已完成（暂无本地输出文件）" : "任务未生成输出"}
+          {job.status === "completed" ? t("completedNoLocalOutput") : "—"}
         </div>
       )}
       <div className="media-actions">
@@ -281,19 +482,17 @@ export const GalleryStatusCard: React.FC<GalleryStatusCardProps> = ({
           className="btn btn-xs"
           data-reuse-job={job.id}
           type="button"
-          title="复用提示词与生成参数"
           onClick={() => onReuseJob(job.id)}
         >
-          复用
+          {t("reuse")}
         </button>
         <button
           className="btn btn-xs btn-danger"
           data-delete-job={job.id}
           type="button"
-          title="删除任务记录"
           onClick={() => onDeleteJob(job.id)}
         >
-          删除
+          {t("delete")}
         </button>
       </div>
     </article>

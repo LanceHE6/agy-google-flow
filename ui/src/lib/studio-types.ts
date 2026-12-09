@@ -32,6 +32,20 @@ export type VideoMode = "frames" | "ingredients";
 export type ThinkingLevel = "low" | "medium" | "high";
 export type ImageResolution = "1k" | "2k";
 export type VideoResolution = "360p" | "720p";
+export type UiLanguage = "zh-CN" | "en";
+export type BatchActionKind = "download" | "delete" | null;
+
+export interface SyncProgress {
+  active: boolean;
+  stage: string;
+  current: number;
+  total: number;
+  syncedCount: number;
+  skippedCount: number;
+  failedCount: number;
+  percent: number;
+  message: string;
+}
 
 export interface StudioSettings {
   flowUrl: string;
@@ -45,6 +59,7 @@ export interface StudioSettings {
   defaultCount: number;
   maxCreditsPerJob: number | null;
   autoTranslatePrompt: boolean;
+  language?: UiLanguage;
   outputDir: string;
 }
 
@@ -169,6 +184,7 @@ export interface StudioState {
   jobs: Job[];
   models: ModelsState | null;
   pluginInfo?: PluginInfo | null;
+  syncProgress?: SyncProgress | null;
   outputDir: string;
   dataDir?: string;
   focusJobId?: string | null;
@@ -200,6 +216,7 @@ export interface DraftSettingsState {
   outputDir: string;
   defaultImageModel: string;
   defaultVideoModel: string;
+  language: UiLanguage;
 }
 
 export interface DirShortcut {

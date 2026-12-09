@@ -1,5 +1,6 @@
 import * as React from "react";
 import { X } from "lucide-react";
+import { useI18n } from "../../lib/i18n";
 import type { Job } from "../../lib/studio-types";
 import { Dialog } from "../ui/dialog";
 
@@ -16,6 +17,7 @@ export const PromptModal: React.FC<PromptModalProps> = ({
   onReuseJob,
   onCopyPrompt,
 }) => {
+  const { t } = useI18n();
   return (
     <Dialog
       open={Boolean(job)}
@@ -23,32 +25,32 @@ export const PromptModal: React.FC<PromptModalProps> = ({
       backdropId="prompt-modal-backdrop"
       modalId="prompt-modal"
       zIndex={90}
-      ariaLabel="完整提示词"
+      ariaLabel={t("promptModalTitle")}
     >
       {job ? (
         <>
           <div className="modal-header">
-            <h2 className="modal-title">完整提示词</h2>
+            <h2 className="modal-title">{t("promptModalTitle")}</h2>
             <button
               className="modal-close-btn"
               id="btn-close-prompt-modal"
               type="button"
-              title="关闭"
-              aria-label="关闭完整提示词"
+              title={t("close")}
+              aria-label={t("close")}
               onClick={onClose}
             >
-              <X size={14} strokeWidth={1.75} aria-hidden="true" />
+              <X size={15} strokeWidth={1.75} aria-hidden="true" />
             </button>
           </div>
 
           <div className="modal-body">
             <div className="field">
-              <label>原始提示词</label>
+              <label>{t("promptModalTitle")}</label>
               <div className="prompt-modal-box">{job.prompt || ""}</div>
             </div>
             {job.optimizedPrompt ? (
               <div className="field">
-                <label>润色后执行提示词</label>
+                <label>Optimized Prompt</label>
                 <div className="prompt-modal-box">{job.optimizedPrompt}</div>
               </div>
             ) : null}
@@ -61,7 +63,7 @@ export const PromptModal: React.FC<PromptModalProps> = ({
               type="button"
               onClick={() => onReuseJob(job.id)}
             >
-              复用参数
+              {t("reuseParams")}
             </button>
             <button
               className="btn btn-primary btn-sm"
@@ -69,7 +71,7 @@ export const PromptModal: React.FC<PromptModalProps> = ({
               type="button"
               onClick={() => onCopyPrompt(job.prompt || "")}
             >
-              复制提示词
+              {t("copyPrompt")}
             </button>
           </div>
         </>

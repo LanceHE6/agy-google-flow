@@ -1,5 +1,6 @@
 import * as React from "react";
 import { X } from "lucide-react";
+import { useI18n } from "../../lib/i18n";
 import { Dialog } from "../ui/dialog";
 
 export interface CreateProjectModalProps {
@@ -19,6 +20,7 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
   onClose,
   onConfirm,
 }) => {
+  const { t } = useI18n();
   const inputRef = React.useRef<HTMLInputElement | null>(null);
 
   return (
@@ -31,35 +33,33 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
       modalId="create-project-modal"
       topLayer
       zIndex={120}
-      ariaLabel="新建项目"
+      ariaLabel={t("createProjectTitle")}
       closeOnBackdropClick={!busyProject}
       initialFocusRef={inputRef}
     >
       <div className="modal-header">
-        <h2 className="modal-title">新建项目</h2>
+        <h2 className="modal-title">{t("createProjectTitle")}</h2>
         <button
           className="modal-close-btn"
           id="btn-close-project-modal"
           type="button"
-          title="关闭"
-          aria-label="关闭新建项目窗口"
+          title={t("close")}
+          aria-label={t("close")}
           disabled={busyProject}
           onClick={onClose}
         >
-          <X size={14} strokeWidth={1.75} aria-hidden="true" />
+          <X size={15} strokeWidth={1.75} aria-hidden="true" />
         </button>
       </div>
 
       <div className="modal-body">
         <div className="field">
-          <label htmlFor="new-project-title-input">
-            项目名称（可选，留空将由 Flow 自动命名）
-          </label>
+          <label htmlFor="new-project-title-input">{t("projectTitleLabel")}</label>
           <input
             ref={inputRef}
             id="new-project-title-input"
             type="text"
-            placeholder="例如：角色设定集 / 短片分镜"
+            placeholder={t("projectTitlePlaceholder")}
             value={titleDraft}
             disabled={busyProject}
             onChange={(e) => onChangeTitle(e.target.value)}
@@ -74,7 +74,7 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
       </div>
 
       <div className="modal-footer">
-        <span className="muted-text">创建后将自动切换为当前项目</span>
+        <span className="muted-text">{t("createProjectHint")}</span>
         <button
           className="btn btn-primary btn-sm"
           id="btn-confirm-create-project"
@@ -82,7 +82,7 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
           disabled={busyProject}
           onClick={onConfirm}
         >
-          {busyProject ? "创建中…" : "创建并切换"}
+          {busyProject ? t("creating") : t("createAndSwitch")}
         </button>
       </div>
     </Dialog>

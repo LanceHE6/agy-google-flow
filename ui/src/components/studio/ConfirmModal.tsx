@@ -2,6 +2,7 @@ import * as React from "react";
 import { X } from "lucide-react";
 import type { ConfirmModalConfig } from "../../lib/studio-types";
 import { Dialog } from "../ui/dialog";
+import { useI18n } from "../../lib/i18n";
 
 export interface ConfirmModalProps {
   config: ConfirmModalConfig | null;
@@ -14,6 +15,7 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
   onClose,
   onConfirm,
 }) => {
+  const { t } = useI18n();
   const [checked, setChecked] = React.useState(false);
 
   React.useEffect(() => {
@@ -29,7 +31,7 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
       topLayer
       zIndex={120}
       className="confirm-dialog"
-      ariaLabel={config?.title || "确认操作"}
+      ariaLabel={config?.title || t("confirmAction")}
     >
       {config ? (
         <>
@@ -39,7 +41,7 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
               className="modal-close-btn"
               id="btn-confirm-cancel-x"
               type="button"
-              aria-label="取消"
+              aria-label={t("cancel")}
               onClick={onClose}
             >
               <X size={14} strokeWidth={1.75} aria-hidden="true" />
@@ -72,7 +74,7 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
               type="button"
               onClick={onClose}
             >
-              取消
+              {t("cancel")}
             </button>
             <button
               className="btn btn-sm btn-danger"
@@ -80,7 +82,7 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
               type="button"
               onClick={() => onConfirm(config.checkboxLabel ? checked : undefined)}
             >
-              {config.confirmText || "确认"}
+              {config.confirmText || t("confirm")}
             </button>
           </div>
         </>

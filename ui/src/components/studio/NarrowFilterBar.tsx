@@ -1,5 +1,6 @@
 import * as React from "react";
 import { cn } from "../../lib/cn";
+import { useI18n, type I18nKey } from "../../lib/i18n";
 import type { FilterView } from "../../lib/studio-types";
 
 export interface NarrowFilterBarProps {
@@ -8,11 +9,11 @@ export interface NarrowFilterBarProps {
   onSelectFilter: (filter: FilterView) => void;
 }
 
-const CHIPS: Array<{ id: FilterView; label: string }> = [
-  { id: "all", label: "全部" },
-  { id: "image", label: "图片" },
-  { id: "video", label: "视频" },
-  { id: "queue", label: "队列" },
+const CHIPS: Array<{ id: FilterView; labelKey: I18nKey }> = [
+  { id: "all", labelKey: "filterAll" },
+  { id: "image", labelKey: "filterImage" },
+  { id: "video", labelKey: "filterVideo" },
+  { id: "queue", labelKey: "filterQueue" },
 ];
 
 export const NarrowFilterBar: React.FC<NarrowFilterBarProps> = ({
@@ -20,9 +21,10 @@ export const NarrowFilterBar: React.FC<NarrowFilterBarProps> = ({
   counts,
   onSelectFilter,
 }) => {
+  const { t } = useI18n();
   return (
-    <div className="narrow-filter-bar" id="narrow-filter-bar" aria-label="快捷筛选">
-      {CHIPS.map(({ id, label }) => {
+    <div className="narrow-filter-bar" id="narrow-filter-bar" aria-label={t("mediaCategories")}>
+      {CHIPS.map(({ id, labelKey }) => {
         const isActive = activeFilter === id;
         return (
           <button
@@ -34,7 +36,7 @@ export const NarrowFilterBar: React.FC<NarrowFilterBarProps> = ({
             aria-pressed={isActive}
             onClick={() => onSelectFilter(id)}
           >
-            <span>{label}</span>
+            <span>{t(labelKey)}</span>
             <span>{counts[id]}</span>
           </button>
         );

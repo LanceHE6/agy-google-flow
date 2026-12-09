@@ -1,6 +1,8 @@
 import * as React from "react";
+import { useI18n } from "../../lib/i18n";
 import { collectMediaItems } from "../../lib/studio-utils";
 import type {
+  BatchActionKind,
   FilterView,
   Job,
   MediaPreviewEntry,
@@ -18,7 +20,7 @@ export interface MainStageProps {
   previewCache: Record<string, MediaPreviewEntry>;
   multiSelectMode: boolean;
   selectedMediaMap: Map<string, SelectedMediaItem>;
-  busyBatch: boolean;
+  busyBatchAction: BatchActionKind;
   onSelectFilter: (filter: FilterView) => void;
   onToggleMultiselect: () => void;
   onSelectAllMedia: () => void;
@@ -33,6 +35,7 @@ export interface MainStageProps {
   onViewPrompt: (jobId: string) => void;
   onCancelJob: (jobId: string) => void;
   onReuseJob: (jobId: string) => void;
+  onSetRef: (path: string) => void;
   onDeleteJob: (jobId: string) => void;
   onDeleteMedia: (path: string, jobId: string) => void;
 }
@@ -45,7 +48,7 @@ export const MainStage: React.FC<MainStageProps> = ({
   previewCache,
   multiSelectMode,
   selectedMediaMap,
-  busyBatch,
+  busyBatchAction,
   onSelectFilter,
   onToggleMultiselect,
   onSelectAllMedia,
@@ -60,9 +63,15 @@ export const MainStage: React.FC<MainStageProps> = ({
   onViewPrompt,
   onCancelJob,
   onReuseJob,
+  onSetRef,
   onDeleteJob,
   onDeleteMedia,
 }) => {
+  const { t } = useI18n();
+  const isBusyBatch = busyBatchAction !== null;
+  const isDownloading = busyBatchAction === "download";
+  const isDeleting = busyBatchAction === "delete";
+
   const allActiveJobs = React.useMemo(
     () => (jobs || []).filter((j) => j.status === "queued" || j.status === "running"),
     [jobs]
@@ -91,12 +100,12 @@ export const MainStage: React.FC<MainStageProps> = ({
 
   const galleryTitle =
     activeFilter === "queue"
-      ? "历史记录"
+      ? t("historyTitle")
       : activeFilter === "image"
-        ? "图片画廊"
+        ? t("imageGalleryTitle")
         : activeFilter === "video"
-          ? "视频画廊"
-          : "全部作品";
+          ? t("videoGalleryTitle")
+          : t("allWorksTitle");
 
   const galleryCount = activeFilter === "queue" ? historyJobs.length : galleryItems.length;
 
@@ -112,9 +121,9 @@ export const MainStage: React.FC<MainStageProps> = ({
         <section className="queue-section-card" id="active-queue-section">
           <div className="stage-section-header">
             <h2 className="stage-section-title tabular-nums">
-              进行中任务 ({visibleActiveJobs.length})
+              {t("activeTasks")} ({visibleActiveJobs.length})
             </h2>
-            <span className="badge badge-accent">实时同步</span>
+            <span className="badge badge-accent">{t("liveSync")}</span>
           </div>
           <div className="jobs-list">
             {visibleActiveJobs.map((job) => (
@@ -145,52 +154,56 @@ export const MainStage: React.FC<MainStageProps> = ({
               {multiSelectMode ? (
                 <>
                   <span className="muted-text tabular-nums" role="status" aria-live="polite">
-                    {busyBatch ? "处理中…" : `已选 ${selectedMediaMap.size} 项`}
+                    {t("selectedCount", { n: selectedMediaMap.size })}
                   </span>
                   <button
                     className="btn btn-xs"
                     id="btn-select-all-media"
                     type="button"
-                    disabled={busyBatch}
+                    disabled={isBusyBatch}
                     onClick={onSelectAllMedia}
                   >
-                    全选
+                    {t("selectAll")}
                   </button>
                   <button
                     className="btn btn-xs"
                     id="btn-clear-selected-media"
                     type="button"
-                    disabled={busyBatch || selectedMediaMap.size === 0}
+                    disabled={isBusyBatch || selectedMediaMap.size === 0}
                     onClick={onClearSelectedMedia}
                   >
-                    取消全选
+                    {t("clearSelection")}
                   </button>
                   <button
                     className="btn btn-xs btn-tinted"
                     id="btn-batch-download"
                     type="button"
-                    disabled={busyBatch || selectedMediaMap.size === 0}
+                    disabled={isBusyBatch || selectedMediaMap.size === 0}
                     onClick={onBatchDownload}
                   >
-                    {busyBatch ? "下载中…" : `批量下载 (${selectedMediaMap.size})`}
+                    {isDownloading
+                      ? t("batchDownloading")
+                      : t("batchDownload", { n: selectedMediaMap.size })}
                   </button>
                   <button
                     className="btn btn-xs btn-danger"
                     id="btn-batch-delete"
                     type="button"
-                    disabled={busyBatch || selectedMediaMap.size === 0}
+                    disabled={isBusyBatch || selectedMediaMap.size === 0}
                     onClick={onBatchDelete}
                   >
-                    {busyBatch ? "删除中…" : `批量删除 (${selectedMediaMap.size})`}
+                    {isDeleting
+                      ? t("batchDeleting")
+                      : t("batchDelete", { n: selectedMediaMap.size })}
                   </button>
                   <button
                     className="btn btn-xs"
                     id="btn-toggle-multiselect"
                     type="button"
-                    disabled={busyBatch}
+                    disabled={isBusyBatch}
                     onClick={onToggleMultiselect}
                   >
-                    完成
+                    {t("done")}
                   </button>
                 </>
               ) : (
@@ -200,7 +213,7 @@ export const MainStage: React.FC<MainStageProps> = ({
                   type="button"
                   onClick={onToggleMultiselect}
                 >
-                  多选
+                  {t("multiSelect")}
                 </button>
               )}
             </div>
@@ -210,9 +223,7 @@ export const MainStage: React.FC<MainStageProps> = ({
         {activeFilter === "queue" ? (
           historyJobs.length === 0 ? (
             <div className="empty-state">
-              {visibleActiveJobs.length > 0
-                ? "任务正在执行中，完成后将归档至历史记录。"
-                : "暂无历史记录，在下方输入提示词即可开始创作。"}
+              {visibleActiveJobs.length > 0 ? t("emptyQueueRunning") : t("emptyQueueIdle")}
             </div>
           ) : (
             <div className="jobs-list">
@@ -233,9 +244,7 @@ export const MainStage: React.FC<MainStageProps> = ({
           )
         ) : galleryItems.length === 0 ? (
           <div className="empty-state">
-            {visibleActiveJobs.length > 0
-              ? "任务正在生成中，完成后作品将自动展示在此处。"
-              : "暂无作品，在下方输入提示词即可生成图片或视频。"}
+            {visibleActiveJobs.length > 0 ? t("emptyGalleryRunning") : t("emptyGalleryIdle")}
           </div>
         ) : (
           <div className="gallery-grid">
@@ -255,6 +264,7 @@ export const MainStage: React.FC<MainStageProps> = ({
                   onOpenInSidePane={onOpenInSidePane}
                   onDownloadMedia={onDownloadMedia}
                   onReuseJob={onReuseJob}
+                  onSetRef={onSetRef}
                   onDeleteMedia={onDeleteMedia}
                 />
               ) : (

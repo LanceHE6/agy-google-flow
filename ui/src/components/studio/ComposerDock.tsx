@@ -9,6 +9,7 @@ import {
   X,
 } from "lucide-react";
 import { cn } from "../../lib/cn";
+import { useI18n } from "../../lib/i18n";
 import {
   basenameOf,
   getModelsForMode,
@@ -95,6 +96,7 @@ export const ComposerDock: React.FC<ComposerDockProps> = ({
   onSwapFrames,
   onGenerate,
 }) => {
+  const { t } = useI18n();
   const dockRef = React.useRef<HTMLElement | null>(null);
   const popoverRef = React.useRef<HTMLDivElement | null>(null);
   const refsBtnRef = React.useRef<HTMLButtonElement | null>(null);
@@ -362,8 +364,8 @@ export const ComposerDock: React.FC<ComposerDockProps> = ({
               value={draft.prompt}
               placeholder={
                 draft.mode === "video"
-                  ? "描述动态场景、主体动作与运镜…（Ctrl+Enter 生成）"
-                  : "描述画面主体、光影与构图…（Ctrl+Enter 生成）"
+                  ? t("promptPlaceholderVideo")
+                  : t("promptPlaceholderImage")
               }
               onCompositionStart={() => {
                 isComposingRef.current = true;

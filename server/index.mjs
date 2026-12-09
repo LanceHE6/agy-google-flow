@@ -236,6 +236,7 @@ server.registerTool(
         ok: true,
         ...state,
         pluginInfo,
+        syncProgress: browserMgr.getSyncProgress(),
         focusJobId: focusJobId || null,
         notice: notice || null,
       },
@@ -378,7 +379,12 @@ server.registerTool(
     ]);
     return {
       content: [{ type: "text", text: "ok" }],
-      structuredContent: { ok: true, ...state, pluginInfo },
+      structuredContent: {
+        ok: true,
+        ...state,
+        pluginInfo,
+        syncProgress: browserMgr.getSyncProgress(),
+      },
     };
   })
 );
@@ -401,6 +407,7 @@ server.registerTool(
       defaultCount: z.number().int().min(1).max(4).optional(),
       maxCreditsPerJob: z.number().min(0).nullable().optional(),
       autoTranslatePrompt: z.boolean().optional(),
+      language: z.enum(["zh-CN", "en"]).optional(),
       outputDir: z.string().optional(),
     },
     _meta: { ui: { visibility: ["app"] } },
@@ -997,6 +1004,64 @@ server.registerTool(
     const home = os.homedir();
     const defaultOut = store.defaultOutputDir;
     const currentOut = store.getState().outputDir || defaultOut;
+    const isWin = process.platform === "win32";
+
+    const listWindowsDrives = () => {
+      if (!isWin) return [];
+      const drives = [];
+      for (let code = 65; code <= 90; code += 1) {
+        const letter = String.fromCharCode(code);
+        const root = `${letter}:\\`;
+        try {
+          if (fs.existsSync(root)) {
+            drives.push({ name: `${letter}:\\`, path: root });
+          }
+        } catch {
+          // ignore inaccessible drive
+        }
+      }
+      return drives;
+    };
+
+    const buildShortcuts = (winDrives) => {
+      const shortcutCandidates = [
+        { label: "默认输出目录", path: defaultOut },
+        { label: "主目录 (~)", path: home },
+        { label: "Pictures", path: path.join(home, "Pictures") },
+        { label: "Downloads", path: path.join(home, "Downloads") },
+        { label: "code", path: path.join(home, "code") },
+        ...(isWin
+          ? [
+              { label: "全部磁盘", path: "__DRIVES__" },
+              ...winDrives.map((d) => ({ label: d.name, path: d.path })),
+            ]
+          : []),
+      ];
+      return shortcutCandidates.filter((s) => {
+        if (s.path === "__DRIVES__") return winDrives.length > 0;
+        try {
+          return fs.existsSync(s.path) && fs.statSync(s.path).isDirectory();
+        } catch {
+          return false;
+        }
+      });
+    };
+
+    const winDrives = listWindowsDrives();
+
+    if (isWin && dirPath && dirPath.trim() === "__DRIVES__") {
+      return {
+        content: [{ type: "text", text: "__DRIVES__" }],
+        structuredContent: {
+          ok: true,
+          currentPath: "__DRIVES__",
+          parentPath: null,
+          shortcuts: buildShortcuts(winDrives),
+          directories: winDrives,
+        },
+      };
+    }
+
     let target = path.resolve(
       dirPath && dirPath.trim() ? dirPath.trim().replace(/^~(?=\/|$)/, home) : currentOut
     );
@@ -1047,7 +1112,11 @@ server.registerTool(
     }
 
     const parent = path.dirname(target);
-    const parentPath = parent && parent !== target ? parent : null;
+    let parentPath = parent && parent !== target ? parent : null;
+    if (isWin && !parentPath && winDrives.length > 0) {
+      // At a Windows drive root (e.g. C:\), navigating Up shows all available drives
+      parentPath = "__DRIVES__";
+    }
 
     const entries = [];
     try {
@@ -1072,20 +1141,7 @@ server.registerTool(
     }
     entries.sort((a, b) => a.name.localeCompare(b.name, "zh-CN"));
 
-    const shortcutCandidates = [
-      { label: "默认输出目录", path: defaultOut },
-      { label: "主目录 (~)", path: home },
-      { label: "Pictures", path: path.join(home, "Pictures") },
-      { label: "Downloads", path: path.join(home, "Downloads") },
-      { label: "code", path: path.join(home, "code") },
-    ];
-    const shortcuts = shortcutCandidates.filter((s) => {
-      try {
-        return fs.existsSync(s.path) && fs.statSync(s.path).isDirectory();
-      } catch {
-        return false;
-      }
-    });
+    const shortcuts = buildShortcuts(winDrives);
 
     return {
       content: [{ type: "text", text: target }],

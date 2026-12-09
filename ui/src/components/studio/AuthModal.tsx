@@ -1,6 +1,7 @@
 import * as React from "react";
 import { KeyRound, Monitor, X } from "lucide-react";
 import { cn } from "../../lib/cn";
+import { useI18n } from "../../lib/i18n";
 import { formatTime } from "../../lib/studio-utils";
 import type { AuthState, ResolvedAlert } from "../../lib/studio-types";
 import { Dialog } from "../ui/dialog";
@@ -33,10 +34,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   onOpenExternalFlow,
   onClearAuth,
 }) => {
-  const [authTab, setAuthTab] = React.useState<"cookie" | "window">("cookie");
+  const { t } = useI18n();
+  // Standalone login window is first and default
+  const [authTab, setAuthTab] = React.useState<"window" | "cookie">("window");
   const [cookieText, setCookieText] = React.useState("");
   const [accountsCookieText, setAccountsCookieText] = React.useState("");
   const inputRef = React.useRef<HTMLTextAreaElement | null>(null);
+  const windowBtnRef = React.useRef<HTMLButtonElement | null>(null);
 
   const handleImport = () => {
     const trimmed = cookieText.trim();
@@ -58,20 +62,20 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       backdropId="auth-modal-backdrop"
       modalId="auth-drawer"
       zIndex={80}
-      ariaLabel="账号与会话"
-      initialFocusRef={inputRef}
+      ariaLabel={t("authTitle")}
+      initialFocusRef={authTab === "cookie" ? inputRef : windowBtnRef}
     >
       <div className="modal-header">
-        <h2 className="modal-title">账号与会话</h2>
+        <h2 className="modal-title">{t("authTitle")}</h2>
         <button
           className="modal-close-btn"
           id="btn-close-auth-drawer"
           type="button"
-          title="关闭"
-          aria-label="关闭账号与会话"
+          title={t("close")}
+          aria-label={t("close")}
           onClick={onClose}
         >
-          <X size={14} strokeWidth={1.75} aria-hidden="true" />
+          <X size={15} strokeWidth={1.75} aria-hidden="true" />
         </button>
       </div>
 
@@ -82,18 +86,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           onDismiss={onDismissAlert}
         />
 
-        <div className="flow-mode-tabs" role="tablist" aria-label="登录方式">
-          <button
-            id="auth-tab-cookie"
-            className={cn("flow-mode-tab", authTab === "cookie" && "active")}
-            type="button"
-            role="tab"
-            aria-selected={authTab === "cookie"}
-            onClick={() => setAuthTab("cookie")}
-          >
-            <KeyRound size={13} strokeWidth={1.75} aria-hidden="true" />
-            <span>Cookie 导入</span>
-          </button>
+        <div className="flow-mode-tabs" role="tablist" aria-label={t("loginMethod")}>
           <button
             id="auth-tab-window"
             className={cn("flow-mode-tab", authTab === "window" && "active")}
@@ -102,54 +95,57 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             aria-selected={authTab === "window"}
             onClick={() => setAuthTab("window")}
           >
-            <Monitor size={13} strokeWidth={1.75} aria-hidden="true" />
-            <span>独立窗口登录</span>
+            <Monitor size={14} strokeWidth={1.75} aria-hidden="true" />
+            <span>{t("tabWindowLogin")}</span>
+          </button>
+          <button
+            id="auth-tab-cookie"
+            className={cn("flow-mode-tab", authTab === "cookie" && "active")}
+            type="button"
+            role="tab"
+            aria-selected={authTab === "cookie"}
+            onClick={() => setAuthTab("cookie")}
+          >
+            <KeyRound size={14} strokeWidth={1.75} aria-hidden="true" />
+            <span>{t("tabCookieImport")}</span>
           </button>
         </div>
 
         <div className="muted-text tabular-nums">
           {auth?.lastVerifiedAt
-            ? `上次验证：${formatTime(auth.lastVerifiedAt)}`
-            : "当前尚未验证会话"}
+            ? t("lastVerified", { time: formatTime(auth.lastVerifiedAt) })
+            : t("notVerifiedYet")}
         </div>
 
-        {authTab === "cookie" ? (
+        {authTab === "window" ? (
+          <div className="frames-hint">{t("windowLoginHint")}</div>
+        ) : (
           <>
-            <div className="frames-hint">
-              无桌面环境推荐：新开无痕窗口登录 Flow，第 1 框导出 <code>flow.google.com</code> 的 Cookie；第 2 框访问 <code>accounts.google.com/robots.txt</code>（200 不跳转）导出含 <code>LSID</code> / <code>__Host-1PLSID</code> 的 Cookie，导入验证后直接关闭无痕窗口（勿点击退出）。
-            </div>
+            <div className="frames-hint">{t("cookieImportHint")}</div>
 
             <div className="field">
-              <label htmlFor="cookie-input">
-                flow.google.com Cookie（必填，提交后自动清空）
-              </label>
+              <label htmlFor="cookie-input">{t("flowCookieLabel")}</label>
               <textarea
                 ref={inputRef}
                 id="cookie-input"
                 className="mono-textarea"
                 value={cookieText}
-                placeholder="粘贴导出的 JSON、Cookie 请求头或 cookies.txt"
+                placeholder={t("flowCookiePlaceholder")}
                 onChange={(e) => setCookieText(e.target.value)}
               />
             </div>
 
             <div className="field">
-              <label htmlFor="accounts-cookie-input">
-                accounts.google.com 续期 Cookie（可选，建议填写以长期保活）
-              </label>
+              <label htmlFor="accounts-cookie-input">{t("accountsCookieLabel")}</label>
               <textarea
                 id="accounts-cookie-input"
                 className="mono-textarea"
                 value={accountsCookieText}
-                placeholder="在同一无痕窗口打开 accounts.google.com/robots.txt 导出 Cookie（需包含 LSID / __Host-1PLSID）"
+                placeholder={t("accountsCookiePlaceholder")}
                 onChange={(e) => setAccountsCookieText(e.target.value)}
               />
             </div>
           </>
-        ) : (
-          <div className="frames-hint">
-            适用于带图形桌面的环境。点击下方按钮将使用独立浏览器配置文件启动 Chrome；完成登录后关闭窗口，再点击「检测会话」即可持续保活。
-          </div>
         )}
       </div>
 
@@ -161,7 +157,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           disabled={busyAuth}
           onClick={onClearAuth}
         >
-          退出并清除
+          {t("clearAuth")}
         </button>
 
         <div className="row">
@@ -173,7 +169,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               disabled={busyAuth}
               onClick={onOpenExternalFlow}
             >
-              打开 Flow 网页
+              {t("openFlowWeb")}
             </button>
           ) : null}
           <button
@@ -183,7 +179,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             disabled={busyAuth}
             onClick={onCheckAuth}
           >
-            检测会话
+            {t("checkSession")}
           </button>
           {authTab === "cookie" ? (
             <button
@@ -193,17 +189,18 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               disabled={busyAuth}
               onClick={handleImport}
             >
-              {busyAuth ? "验证中…" : "导入并验证"}
+              {busyAuth ? t("verifying") : t("importAndVerify")}
             </button>
           ) : (
             <button
+              ref={windowBtnRef}
               className="btn btn-primary btn-sm"
               id="btn-open-login-window"
               type="button"
               disabled={busyAuth}
               onClick={onOpenLoginWindow}
             >
-              {busyAuth ? "启动中…" : "启动登录窗口"}
+              {busyAuth ? t("launching") : t("launchLoginWindow")}
             </button>
           )}
         </div>
