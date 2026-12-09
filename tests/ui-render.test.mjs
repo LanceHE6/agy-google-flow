@@ -3105,14 +3105,16 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
     await page.keyboard.press("Escape");
     await frame.locator(".gallery-more-menu").waitFor({ state: "detached" });
 
-    // 1c. Verify Language switching (简体中文 -> English -> 简体中文)
+    // 1c. Verify Language switching (简体中文 -> English -> 简体中文) via custom themed Settings dropdown
     await frame.locator("#btn-sidebar-settings").click();
-    await frame.locator("#cfg-language").selectOption("en");
+    await frame.locator("#cfg-language").click();
+    await frame.locator("#cfg-language-menu [data-select-option='en']").click();
     await frame.locator("#btn-save-settings").click();
     await frame.locator("#settings-drawer").waitFor({ state: "detached" });
     assert.equal((await frame.locator("#btn-sidebar-settings").innerText()).trim(), "Settings");
     await frame.locator("#btn-sidebar-settings").click();
-    await frame.locator("#cfg-language").selectOption("zh-CN");
+    await frame.locator("#cfg-language").click();
+    await frame.locator("#cfg-language-menu [data-select-option='zh-CN']").click();
     await frame.locator("#btn-save-settings").click();
     await frame.locator("#settings-drawer").waitFor({ state: "detached" });
     assert.equal((await frame.locator("#btn-sidebar-settings").innerText()).trim(), "设置");

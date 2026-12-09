@@ -1,5 +1,6 @@
 import * as React from "react";
-import { ArrowDownToLine, ExternalLink, RefreshCw, X } from "lucide-react";
+import { ArrowDownToLine, Check, ChevronDown, ExternalLink, RefreshCw, X } from "lucide-react";
+import { cn } from "../../lib/cn";
 import { useI18n } from "../../lib/i18n";
 import { getModelsForMode } from "../../lib/studio-utils";
 import type {
@@ -32,6 +33,91 @@ export interface SettingsModalProps {
   onOpenRepo?: (url: string) => void;
 }
 
+interface SettingsDropdownOption {
+  value: string;
+  label: string;
+}
+
+interface SettingsDropdownProps {
+  id: string;
+  value: string;
+  options: SettingsDropdownOption[];
+  open: boolean;
+  direction?: "down" | "up";
+  ariaLabel: string;
+  onToggle: () => void;
+  onSelect: (value: string) => void;
+}
+
+const SettingsDropdown: React.FC<SettingsDropdownProps> = ({
+  id,
+  value,
+  options,
+  open,
+  direction = "down",
+  ariaLabel,
+  onToggle,
+  onSelect,
+}) => {
+  const activeOption = options.find((opt) => opt.value === value) || options[0];
+  return (
+    <div className="settings-select-wrap">
+      <button
+        id={id}
+        className="settings-select-trigger"
+        type="button"
+        data-value={value}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        aria-label={ariaLabel}
+        onClick={onToggle}
+      >
+        <span className="settings-select-trigger-text">
+          {activeOption?.label || value}
+        </span>
+        <ChevronDown
+          size={14}
+          strokeWidth={1.75}
+          className={cn("settings-select-chevron", open && "is-open")}
+          aria-hidden="true"
+        />
+      </button>
+
+      {open ? (
+        <div
+          id={`${id}-menu`}
+          className={cn(
+            "settings-select-menu",
+            direction === "up" ? "open-up" : "open-down"
+          )}
+          role="listbox"
+          aria-label={ariaLabel}
+        >
+          {options.map((opt) => {
+            const isSelected = opt.value === value;
+            return (
+              <button
+                key={opt.value}
+                className={cn("settings-select-option", isSelected && "active")}
+                data-select-option={opt.value}
+                type="button"
+                role="option"
+                aria-selected={isSelected}
+                onClick={() => onSelect(opt.value)}
+              >
+                <span className="settings-select-option-label">{opt.label}</span>
+                {isSelected ? (
+                  <Check size={14} strokeWidth={2.2} aria-hidden="true" />
+                ) : null}
+              </button>
+            );
+          })}
+        </div>
+      ) : null}
+    </div>
+  );
+};
+
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   open,
   draftSettings,
@@ -52,6 +138,36 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onOpenRepo,
 }) => {
   const { t } = useI18n();
+  const [openMenu, setOpenMenu] = React.useState<"language" | "imageModel" | "videoModel" | null>(
+    null
+  );
+
+  React.useEffect(() => {
+    if (!open) setOpenMenu(null);
+  }, [open]);
+
+  React.useEffect(() => {
+    if (!openMenu) return;
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (!target?.closest(".settings-select-wrap")) {
+        setOpenMenu(null);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setOpenMenu(null);
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [openMenu]);
+
   const imageModels = React.useMemo(
     () => getModelsForMode(modelsState, "image"),
     [modelsState]
@@ -101,14 +217,24 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         <div className="param-grid">
           <div className="field param-span-2">
             <label htmlFor="cfg-language">{t("languageLabel")}</label>
-            <select
+            <SettingsDropdown
               id="cfg-language"
               value={draftSettings.language || "zh-CN"}
-              onChange={(e) => onChangeField("language", e.target.value)}
-            >
-              <option value="zh-CN">简体中文</option>
-              <option value="en">English</option>
-            </select>
+              options={[
+                { value: "zh-CN", label: "简体中文" },
+                { value: "en", label: "English" },
+              ]}
+              open={openMenu === "language"}
+              direction="down"
+              ariaLabel={t("languageLabel")}
+              onToggle={() =>
+                setOpenMenu((prev) => (prev === "language" ? null : "language"))
+              }
+              onSelect={(val) => {
+                onChangeField("language", val);
+                setOpenMenu(null);
+              }}
+            />
           </div>
 
           <div className="field param-span-2">
@@ -155,32 +281,40 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
           <div className="field">
             <label htmlFor="cfg-default-image-model">{t("defaultImageModelLabel")}</label>
-            <select
+            <SettingsDropdown
               id="cfg-default-image-model"
               value={draftSettings.defaultImageModel}
-              onChange={(e) => onChangeField("defaultImageModel", e.target.value)}
-            >
-              {imageModels.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.label}
-                </option>
-              ))}
-            </select>
+              options={imageModels.map((m) => ({ value: m.id, label: m.label }))}
+              open={openMenu === "imageModel"}
+              direction="up"
+              ariaLabel={t("defaultImageModelLabel")}
+              onToggle={() =>
+                setOpenMenu((prev) => (prev === "imageModel" ? null : "imageModel"))
+              }
+              onSelect={(val) => {
+                onChangeField("defaultImageModel", val);
+                setOpenMenu(null);
+              }}
+            />
           </div>
 
           <div className="field">
             <label htmlFor="cfg-default-video-model">{t("defaultVideoModelLabel")}</label>
-            <select
+            <SettingsDropdown
               id="cfg-default-video-model"
               value={draftSettings.defaultVideoModel}
-              onChange={(e) => onChangeField("defaultVideoModel", e.target.value)}
-            >
-              {videoModels.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.label}
-                </option>
-              ))}
-            </select>
+              options={videoModels.map((m) => ({ value: m.id, label: m.label }))}
+              open={openMenu === "videoModel"}
+              direction="up"
+              ariaLabel={t("defaultVideoModelLabel")}
+              onToggle={() =>
+                setOpenMenu((prev) => (prev === "videoModel" ? null : "videoModel"))
+              }
+              onSelect={(val) => {
+                onChangeField("defaultVideoModel", val);
+                setOpenMenu(null);
+              }}
+            />
           </div>
         </div>
 
