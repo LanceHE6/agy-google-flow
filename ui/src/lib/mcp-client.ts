@@ -32,15 +32,27 @@ export function extractToolError(res: unknown, fallback = "未知错误"): strin
   return fallback;
 }
 
+export interface CallServerToolOptions {
+  timeout?: number;
+}
+
 export async function callServerTool<T = Record<string, unknown>>(
   app: App,
   name: string,
-  args: Record<string, unknown> = {}
+  args: Record<string, unknown> = {},
+  options?: CallServerToolOptions
 ): Promise<{ ok: boolean; isError: boolean; data: T | undefined; raw: ToolCallEnvelope }> {
-  const raw = (await app.callServerTool({
-    name,
-    arguments: args,
-  })) as ToolCallEnvelope;
+  const reqOpts =
+    options && typeof options.timeout === "number" && options.timeout > 0
+      ? { timeout: options.timeout }
+      : undefined;
+  const raw = (await app.callServerTool(
+    {
+      name,
+      arguments: args,
+    },
+    reqOpts
+  )) as ToolCallEnvelope;
   const sc = raw?.structuredContent as (T & { ok?: boolean }) | undefined;
   const isError = Boolean(raw?.isError || sc?.ok === false);
   return {

@@ -1937,40 +1937,50 @@ export class FlowBrowserManager {
     });
   }
 
-  async downloadMedia(page, url, { timeoutMs = 90000, retries = 2 } = {}) {
-    const effectiveProxy = this._activeProxy || resolveProxyServer(this.store.getState().settings.proxyServer || "");
-    const userAgent = await page.evaluate(() => navigator.userAgent).catch(() => FALLBACK_USER_AGENT);
+  async _createMediaRequestContext(page) {
+    const effectiveProxy =
+      this._activeProxy || resolveProxyServer(this.store.getState().settings.proxyServer || "");
+    const userAgent = await page
+      .evaluate(() => navigator.userAgent)
+      .catch(() => FALLBACK_USER_AGENT);
     const storageState = this.context
       ? await this.context.storageState().catch(() => undefined)
       : undefined;
 
-    const reqCtx = await playwrightRequest.newContext({
+    return playwrightRequest.newContext({
       proxy: effectiveProxy ? { server: effectiveProxy } : undefined,
       storageState,
       userAgent: normalizeUserAgent(userAgent),
       ignoreHTTPSErrors: false,
     });
+  }
 
+  async _downloadWithContext(reqCtx, url, { timeoutMs = 90000, retries = 2 } = {}) {
     let lastErr = null;
-    try {
-      for (let attempt = 0; attempt <= retries; attempt++) {
-        try {
-          const resp = await reqCtx.get(url, { timeout: timeoutMs });
-          const status = resp.status();
-          const headers = resp.headers();
-          const body = await resp.body();
-          return { ok: resp.ok(), status, headers, body };
-        } catch (err) {
-          lastErr = err;
-          if (attempt < retries) {
-            await new Promise((r) => setTimeout(r, 1200 * (attempt + 1)));
-          }
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      try {
+        const resp = await reqCtx.get(url, { timeout: timeoutMs });
+        const status = resp.status();
+        const headers = resp.headers();
+        const body = await resp.body();
+        return { ok: resp.ok(), status, headers, body };
+      } catch (err) {
+        lastErr = err;
+        if (attempt < retries) {
+          await new Promise((r) => setTimeout(r, 1200 * (attempt + 1)));
         }
       }
-      throw new FlowBrowserError(
-        "DOWNLOAD_FAILED",
-        `媒体下载请求失败: ${sanitizeErrorMessage(lastErr?.message || lastErr)}`
-      );
+    }
+    throw new FlowBrowserError(
+      "DOWNLOAD_FAILED",
+      `媒体下载请求失败: ${sanitizeErrorMessage(lastErr?.message || lastErr)}`
+    );
+  }
+
+  async downloadMedia(page, url, { timeoutMs = 90000, retries = 2 } = {}) {
+    const reqCtx = await this._createMediaRequestContext(page);
+    try {
+      return await this._downloadWithContext(reqCtx, url, { timeoutMs, retries });
     } finally {
       await reqCtx.dispose().catch(() => {});
     }
@@ -2053,48 +2063,52 @@ export class FlowBrowserManager {
           await tile.scrollIntoViewIfNeeded().catch(() => {});
           if (await tile.isVisible().catch(() => false)) {
             await tile.hover({ timeout: 2000 }).catch(() => {});
-            await page.waitForTimeout(700);
-            const vidMeta = await tile
-              .evaluate((root, projId) => {
-                const excluded = String(projId || "").toLowerCase();
-                const uuidRe = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
-                const pickUuid = (str) => {
-                  const ms = String(str || "").match(uuidRe) || [];
-                  return ms.find((m) => m.toLowerCase() !== excluded) || "";
-                };
-                let vidSrc = "";
-                for (const el of root.querySelectorAll("video, source")) {
-                  const raw = el.currentSrc || el.src || el.getAttribute("src") || "";
-                  if (!raw || raw.startsWith("blob:")) continue;
-                  try {
-                    vidSrc = new URL(raw, location.href).href;
-                  } catch {
-                    vidSrc = raw;
+            let vidMeta = { vidSrc: "", thumbSrc: "", mediaId: "", aspectRatio: "16:9", prompt: "" };
+            for (let tick = 0; tick < 6; tick += 1) {
+              await page.waitForTimeout(120);
+              vidMeta = await tile
+                .evaluate((root, projId) => {
+                  const excluded = String(projId || "").toLowerCase();
+                  const uuidRe = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
+                  const pickUuid = (str) => {
+                    const ms = String(str || "").match(uuidRe) || [];
+                    return ms.find((m) => m.toLowerCase() !== excluded) || "";
+                  };
+                  let vidSrc = "";
+                  for (const el of root.querySelectorAll("video, source")) {
+                    const raw = el.currentSrc || el.src || el.getAttribute("src") || "";
+                    if (!raw || raw.startsWith("blob:")) continue;
+                    try {
+                      vidSrc = new URL(raw, location.href).href;
+                    } catch {
+                      vidSrc = raw;
+                    }
+                    if (vidSrc) break;
                   }
-                  if (vidSrc) break;
-                }
-                const img = root.querySelector("img");
-                const thumbSrc = img?.currentSrc || img?.src || img?.getAttribute("src") || "";
-                const w = img?.naturalWidth || 0;
-                const h = img?.naturalHeight || 0;
-                const ratio = w > 0 && h > 0 ? (w < h ? "9:16" : "16:9") : "16:9";
-                const alt = (img?.alt || "").trim();
-                const container = root.closest("[data-media-id], [data-id], [role='listitem']") || root;
-                const mediaId =
-                  pickUuid(vidSrc) ||
-                  pickUuid(thumbSrc) ||
-                  pickUuid(container.getAttribute?.("data-media-id")) ||
-                  pickUuid(container.getAttribute?.("data-id")) ||
-                  pickUuid(root.outerHTML?.slice(0, 4000));
-                return {
-                  vidSrc,
-                  thumbSrc,
-                  mediaId,
-                  aspectRatio: ratio,
-                  prompt: alt && !/^generated (image|video)/i.test(alt) ? alt : "",
-                };
-              }, targetProjectId)
-              .catch(() => ({ vidSrc: "", thumbSrc: "", mediaId: "", aspectRatio: "16:9", prompt: "" }));
+                  const img = root.querySelector("img");
+                  const thumbSrc = img?.currentSrc || img?.src || img?.getAttribute("src") || "";
+                  const w = img?.naturalWidth || 0;
+                  const h = img?.naturalHeight || 0;
+                  const ratio = w > 0 && h > 0 ? (w < h ? "9:16" : "16:9") : "16:9";
+                  const alt = (img?.alt || "").trim();
+                  const container = root.closest("[data-media-id], [data-id], [role='listitem']") || root;
+                  const mediaId =
+                    pickUuid(vidSrc) ||
+                    pickUuid(thumbSrc) ||
+                    pickUuid(container.getAttribute?.("data-media-id")) ||
+                    pickUuid(container.getAttribute?.("data-id")) ||
+                    pickUuid(root.outerHTML?.slice(0, 4000));
+                  return {
+                    vidSrc,
+                    thumbSrc,
+                    mediaId,
+                    aspectRatio: ratio,
+                    prompt: alt && !/^generated (image|video)/i.test(alt) ? alt : "",
+                  };
+                }, targetProjectId)
+                .catch(() => ({ vidSrc: "", thumbSrc: "", mediaId: "", aspectRatio: "16:9", prompt: "" }));
+              if (vidMeta.vidSrc) break;
+            }
             if (vidMeta.vidSrc && !seenUrls.has(vidMeta.vidSrc)) {
               seenUrls.add(vidMeta.vidSrc);
               mediaItems.push({
@@ -2173,16 +2187,21 @@ export class FlowBrowserManager {
         const outputDir = this.store.getState().outputDir || this.store.defaultOutputDir;
         fs.mkdirSync(outputDir, { recursive: true });
 
-        // Map content hashes of all existing local outputs to their job so we can deduplicate AND backfill missing mediaIds
+        // Map existing local outputs (both content hashes and live mediaIds) for fast pre-download dedup & mediaId backfill
         const existingByContentHash = new Map();
+        const existingLiveMediaIds = new Set();
         const existingJobs = this.store.getState().jobs || [];
         for (const j of existingJobs) {
           const outs = Array.isArray(j.outputs) ? j.outputs : [];
+          let hasAnyLiveOutput = false;
+          const liveOutputIdxSet = new Set();
           for (let oi = 0; oi < outs.length; oi += 1) {
             const p = outs[oi]?.path;
             if (!p) continue;
             try {
               if (fs.existsSync(p)) {
+                hasAnyLiveOutput = true;
+                liveOutputIdxSet.add(oi);
                 const buf = fs.readFileSync(p);
                 if (buf.length > 0) {
                   const h = crypto.createHash("sha256").update(buf).digest("hex");
@@ -2195,12 +2214,27 @@ export class FlowBrowserManager {
               // ignore unreadable files
             }
           }
+          const mids = Array.isArray(j.mediaIds) ? j.mediaIds : [];
+          if (mids.length > 0 && hasAnyLiveOutput) {
+            if (mids.length === outs.length) {
+              for (let mi = 0; mi < mids.length; mi += 1) {
+                if (mids[mi] && liveOutputIdxSet.has(mi)) {
+                  existingLiveMediaIds.add(String(mids[mi]).toLowerCase());
+                }
+              }
+            } else {
+              for (const mid of mids) {
+                if (mid) existingLiveMediaIds.add(String(mid).toLowerCase());
+              }
+            }
+          }
         }
 
         let syncedCount = 0;
         let skippedCount = 0;
         let failedCount = 0;
 
+        const pendingDownloads = [];
         for (const item of mediaItems) {
           const stableUrl = normalizeMediaUrlForSyncKey(item.url);
           const stableThumbUrl = item.thumbSrc ? normalizeMediaUrlForSyncKey(item.thumbSrc) : "";
@@ -2211,6 +2245,13 @@ export class FlowBrowserManager {
             extractUuidFromText(item.url, targetProjectId) ||
             "";
 
+          // Fast path 1: already stored locally with this exact Flow mediaId -> skip network download completely
+          if (resolvedMediaId && existingLiveMediaIds.has(resolvedMediaId.toLowerCase())) {
+            skippedCount += 1;
+            continue;
+          }
+
+          // Fast path 2: already synced by URL hash -> backfill mediaId if needed & skip download
           const urlHash = crypto.createHash("sha256").update(stableUrl).digest("hex").slice(0, 12);
           const rawUrlHash = crypto.createHash("sha256").update(item.url).digest("hex").slice(0, 12);
           const existingSynced =
@@ -2218,72 +2259,110 @@ export class FlowBrowserManager {
           if (existingSynced) {
             if (resolvedMediaId) {
               this.store.attachJobMediaId(existingSynced.id, resolvedMediaId);
+              existingLiveMediaIds.add(resolvedMediaId.toLowerCase());
             }
             skippedCount += 1;
             continue;
           }
-          try {
-            const resp = await this.downloadMedia(page, item.url, { timeoutMs: 60000, retries: 1 });
-            if (!resp.ok) {
-              failedCount += 1;
-              continue;
-            }
-            const ct = (resp.headers["content-type"] || "").toLowerCase();
-            if (ct.includes("text/html") || ct.includes("application/json")) {
-              failedCount += 1;
-              continue;
-            }
-            const body = resp.body;
-            if (!body || body.length === 0) {
-              failedCount += 1;
-              continue;
-            }
 
-            // Deduplicate by exact file content hash AND backfill mediaId onto matched local jobs
-            const fullContentHash = crypto.createHash("sha256").update(body).digest("hex");
-            const contentKey = fullContentHash.slice(0, 12);
-            const matchedLocal = existingByContentHash.get(fullContentHash);
-            const matchedSynced = this.store.getSyncedJobByKey(contentKey);
-            if (matchedLocal || matchedSynced) {
-              if (resolvedMediaId) {
-                if (matchedLocal) {
-                  this.store.attachJobMediaId(matchedLocal.jobId, resolvedMediaId, matchedLocal.outputIdx);
+          pendingDownloads.push({ item, resolvedMediaId });
+        }
+
+        // Reuse ONE proxy/cookie-aware Playwright RequestContext and download with bounded concurrency (4)
+        if (pendingDownloads.length > 0) {
+          const SYNC_DOWNLOAD_CONCURRENCY = 4;
+          const sharedReqCtx = await this._createMediaRequestContext(page);
+          let cursor = 0;
+          const worker = async () => {
+            while (cursor < pendingDownloads.length) {
+              const idx = cursor;
+              cursor += 1;
+              const { item, resolvedMediaId } = pendingDownloads[idx];
+              try {
+                const resp = await this._downloadWithContext(sharedReqCtx, item.url, {
+                  timeoutMs: 45000,
+                  retries: 1,
+                });
+                if (!resp.ok) {
+                  failedCount += 1;
+                  continue;
                 }
-                if (matchedSynced) {
-                  this.store.attachJobMediaId(matchedSynced.id, resolvedMediaId);
+                const ct = (resp.headers["content-type"] || "").toLowerCase();
+                if (ct.includes("text/html") || ct.includes("application/json")) {
+                  failedCount += 1;
+                  continue;
                 }
+                const body = resp.body;
+                if (!body || body.length === 0) {
+                  failedCount += 1;
+                  continue;
+                }
+
+                // Deduplicate by exact file content hash AND backfill mediaId onto matched local jobs
+                const fullContentHash = crypto.createHash("sha256").update(body).digest("hex");
+                const contentKey = fullContentHash.slice(0, 12);
+                const matchedLocal = existingByContentHash.get(fullContentHash);
+                const matchedSynced = this.store.getSyncedJobByKey(contentKey);
+                if (matchedLocal || matchedSynced) {
+                  if (resolvedMediaId) {
+                    if (matchedLocal) {
+                      this.store.attachJobMediaId(
+                        matchedLocal.jobId,
+                        resolvedMediaId,
+                        matchedLocal.outputIdx
+                      );
+                    }
+                    if (matchedSynced) {
+                      this.store.attachJobMediaId(matchedSynced.id, resolvedMediaId);
+                    }
+                    existingLiveMediaIds.add(resolvedMediaId.toLowerCase());
+                  }
+                  skippedCount += 1;
+                  continue;
+                }
+
+                // Reserve hash synchronously before writing to prevent concurrent duplicate writes
+                existingByContentHash.set(fullContentHash, { jobId: `sync_${contentKey}`, outputIdx: 0 });
+
+                let ext = item.mode === "video" ? ".mp4" : ".png";
+                if (ct.includes("image/webp")) ext = ".webp";
+                else if (ct.includes("image/jpeg") || ct.includes("image/jpg")) ext = ".jpg";
+                else if (ct.includes("image/gif")) ext = ".gif";
+                else if (ct.includes("image/png")) ext = ".png";
+                else if (ct.includes("video/webm")) ext = ".webm";
+                else if (ct.includes("video/quicktime")) ext = ".mov";
+                else if (ct.includes("video/mp4")) ext = ".mp4";
+
+                const shortProj = targetProjectId.slice(0, 8);
+                const destPath = path.join(outputDir, `sync_${shortProj}_${contentKey}${ext}`);
+                fs.writeFileSync(destPath, body);
+
+                const syncedMediaIds = resolvedMediaId ? [resolvedMediaId] : [];
+                const upserted = this.store.upsertSyncedMediaJob({
+                  syncKey: contentKey,
+                  projectId: targetProjectId,
+                  mode: item.mode,
+                  outputPath: destPath,
+                  prompt: item.prompt,
+                  aspectRatio: item.aspectRatio,
+                  mediaIds: syncedMediaIds,
+                });
+                existingByContentHash.set(fullContentHash, { jobId: upserted.job.id, outputIdx: 0 });
+                if (resolvedMediaId) {
+                  existingLiveMediaIds.add(resolvedMediaId.toLowerCase());
+                }
+                syncedCount += 1;
+              } catch {
+                failedCount += 1;
               }
-              skippedCount += 1;
-              continue;
             }
+          };
 
-            let ext = item.mode === "video" ? ".mp4" : ".png";
-            if (ct.includes("image/webp")) ext = ".webp";
-            else if (ct.includes("image/jpeg") || ct.includes("image/jpg")) ext = ".jpg";
-            else if (ct.includes("image/gif")) ext = ".gif";
-            else if (ct.includes("image/png")) ext = ".png";
-            else if (ct.includes("video/webm")) ext = ".webm";
-            else if (ct.includes("video/quicktime")) ext = ".mov";
-            else if (ct.includes("video/mp4")) ext = ".mp4";
-
-            const shortProj = targetProjectId.slice(0, 8);
-            const destPath = path.join(outputDir, `sync_${shortProj}_${contentKey}${ext}`);
-            fs.writeFileSync(destPath, body);
-
-            const syncedMediaIds = resolvedMediaId ? [resolvedMediaId] : [];
-            const upserted = this.store.upsertSyncedMediaJob({
-              syncKey: contentKey,
-              projectId: targetProjectId,
-              mode: item.mode,
-              outputPath: destPath,
-              prompt: item.prompt,
-              aspectRatio: item.aspectRatio,
-              mediaIds: syncedMediaIds,
-            });
-            existingByContentHash.set(fullContentHash, { jobId: upserted.job.id, outputIdx: 0 });
-            syncedCount += 1;
-          } catch {
-            failedCount += 1;
+          try {
+            const workerCount = Math.min(SYNC_DOWNLOAD_CONCURRENCY, pendingDownloads.length);
+            await Promise.all(Array.from({ length: workerCount }, () => worker()));
+          } finally {
+            await sharedReqCtx.dispose().catch(() => {});
           }
         }
 

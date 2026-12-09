@@ -798,7 +798,7 @@ export const App: React.FC = () => {
             error?: string;
             reason?: string;
           };
-        }>(app, "delete_media", args);
+        }>(app, "delete_media", args, deleteRemote ? { timeout: 180000 } : undefined);
         if (!res.ok) {
           setBanner(
             `删除媒体失败：${extractToolError(res.raw, "未知错误")}`,
@@ -1567,7 +1567,7 @@ export const App: React.FC = () => {
         needsReload?: boolean;
         message?: string;
         pluginInfo?: PluginInfo;
-      }>(app, "apply_plugin_update", {});
+      }>(app, "apply_plugin_update", {}, { timeout: 180000 });
       if (!res.ok || !res.data) {
         setBanner(
           `拉取更新失败：${extractToolError(res.raw, "请检查 Git 状态或网络连接")}`,
@@ -1783,10 +1783,15 @@ export const App: React.FC = () => {
         skippedCount?: number;
         failedCount?: number;
         state?: Record<string, unknown>;
-      }>(app, "flow_sync_project_media", {
-        projectId: stateRef.current.account?.activeProjectId || undefined,
-        limit: 30,
-      });
+      }>(
+        app,
+        "flow_sync_project_media",
+        {
+          projectId: stateRef.current.account?.activeProjectId || undefined,
+          limit: 30,
+        },
+        { timeout: 300000 }
+      );
       setBusySyncMedia(false);
       if (!res.ok) {
         setBanner(
@@ -1807,12 +1812,18 @@ export const App: React.FC = () => {
       );
     } catch (err) {
       setBusySyncMedia(false);
-      setBanner(
-        `同步项目媒体失败：${err instanceof Error ? err.message : String(err)}`,
-        "err"
-      );
+      const errMsg = err instanceof Error ? err.message : String(err);
+      if (/timed?\s*out|-32001/i.test(errMsg)) {
+        await refreshState({ silent: true }).catch(() => {});
+        setBanner(
+          "同步等待超时，但后台可能已完成或仍在下载中；已刷新本地画廊，稍后可再次同步补齐剩余项。",
+          "warn"
+        );
+      } else {
+        setBanner(`同步项目媒体失败：${errMsg}`, "err");
+      }
     }
-  }, [applyIncomingState, busySyncMedia, setBanner]);
+  }, [applyIncomingState, busySyncMedia, refreshState, setBanner]);
 
   // Directory browser handlers
   const loadDirectoryListing = React.useCallback(
