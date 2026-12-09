@@ -1,5 +1,6 @@
 import { FlowStoreError } from "./store.mjs";
 import { executeFlowGeneration } from "./flow-driver.mjs";
+import { sanitizeErrorMessage } from "./browser.mjs";
 
 const TERMINAL_STATUSES = new Set(["completed", "failed", "cancelled"]);
 
@@ -199,11 +200,10 @@ export class FlowJobRunner {
           const stillExists = this.store.getJob(jobId);
           if (stillExists && stillExists.status !== "cancelled") {
             if (controller.signal.aborted || err?.code === "CANCELLED") {
-              this.store.cancelJob(jobId, err?.message || "任务已取消");
+              this.store.cancelJob(jobId, sanitizeErrorMessage(err?.message || "任务已取消"));
             } else {
-              const msg = err?.code
-                ? `[${err.code}] ${err.message || "执行失败"}`
-                : err?.message || "执行失败";
+              const cleanErr = sanitizeErrorMessage(err?.message || "执行失败");
+              const msg = err?.code ? `[${err.code}] ${cleanErr}` : cleanErr;
               this.store.updateJob({
                 jobId,
                 status: "failed",
@@ -220,6 +220,7 @@ export class FlowJobRunner {
 
           // Refresh live credits if browser session is warm and not auth/challenge-blocked
           if (
+            !this._shuttingDown &&
             this.browserMgr &&
             typeof this.browserMgr.refreshCreditsIfWarm === "function" &&
             lastErrorCode !== "AUTH_REQUIRED" &&
@@ -232,6 +233,11 @@ export class FlowJobRunner {
       }
     } finally {
       this._processing = false;
+      if (!this._shuttingDown && this.queue.length > 0) {
+        queueMicrotask(() => {
+          this._drain().catch(() => {});
+        });
+      }
     }
   }
 

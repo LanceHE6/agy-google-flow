@@ -6,8 +6,9 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { FlowStore, FlowStoreError, validateMediaInputPaths } from "./store.mjs";
-import { FlowBrowserManager } from "./browser.mjs";
+import { FlowBrowserManager, sanitizeErrorMessage } from "./browser.mjs";
 import { FlowJobRunner } from "./job-runner.mjs";
+import { applyPluginUpdate, checkPluginUpdate, getPluginInfo } from "./updater.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = path.resolve(__dirname, "..");
@@ -157,7 +158,8 @@ function wrapTool(handler) {
       return await handler(args);
     } catch (err) {
       const code = inferErrorCode(err);
-      const message = err?.message ? String(err.message) : String(err || "Unknown error");
+      const rawMessage = err?.message ? String(err.message) : String(err || "Unknown error");
+      const message = sanitizeErrorMessage(rawMessage);
       return errorEnvelope(code, message);
     }
   };
@@ -216,12 +218,16 @@ server.registerTool(
     },
   },
   wrapTool(async ({ focusJobId, notice }) => {
-    const state = store.getState();
+    const [state, pluginInfo] = await Promise.all([
+      Promise.resolve(store.getState()),
+      getPluginInfo(PLUGIN_ROOT),
+    ]);
     return {
       content: [{ type: "text", text: summarizeState(state) }],
       structuredContent: {
         ok: true,
         ...state,
+        pluginInfo,
         focusJobId: focusJobId || null,
         notice: notice || null,
       },
@@ -265,12 +271,14 @@ server.registerTool(
       "Create and persist a new image or video generation job record in FlowStore.",
     inputSchema: {
       mode: z.enum(["image", "video"]).default("image"),
+      videoMode: z.enum(["frames", "ingredients"]).optional().describe("Video generation sub-mode (frames or ingredients)"),
       prompt: z.string().min(1).describe("User prompt describing the image or video"),
       optimizedPrompt: z.string().optional(),
       model: z.string().optional(),
-      aspectRatio: z.string().optional().describe("Aspect ratio such as 16:9, 9:16, 1:1"),
+      aspectRatio: z.string().optional().describe("Aspect ratio such as 16:9, 9:16, 21:9, 1:1"),
       duration: z.number().int().min(1).optional(),
-      resolution: z.string().optional(),
+      resolution: z.string().optional().describe("Resolution such as 1k/2k (image) or 360p/720p (video)"),
+      thinkingLevel: z.enum(["low", "medium", "high"]).optional().describe("Image thinking level for supported Nano Banana models"),
       count: z.number().int().min(1).max(4).optional().describe("Number of outputs (1-4)"),
       referenceImagePath: z.string().optional().describe("Optional local image path"),
       referenceImagePaths: z.array(z.string()).optional().describe("Optional array of local image paths"),
@@ -356,10 +364,13 @@ server.registerTool(
     _meta: { ui: { visibility: ["app"] } },
   },
   wrapTool(async () => {
-    const state = store.getState();
+    const [state, pluginInfo] = await Promise.all([
+      Promise.resolve(store.getState()),
+      getPluginInfo(PLUGIN_ROOT),
+    ]);
     return {
       content: [{ type: "text", text: "ok" }],
-      structuredContent: { ok: true, ...state },
+      structuredContent: { ok: true, ...state, pluginInfo },
     };
   })
 );
@@ -380,7 +391,7 @@ server.registerTool(
       defaultDuration: z.number().int().min(1).optional(),
       defaultResolution: z.string().optional(),
       defaultCount: z.number().int().min(1).max(4).optional(),
-      maxCreditsPerJob: z.number().min(0).optional(),
+      maxCreditsPerJob: z.number().min(0).nullable().optional(),
       autoTranslatePrompt: z.boolean().optional(),
       outputDir: z.string().optional(),
     },
@@ -405,18 +416,29 @@ server.registerTool(
     inputSchema: {
       jobId: z.string().min(1),
       deleteFiles: z.boolean().optional(),
+      deleteRemote: z.boolean().optional(),
     },
     _meta: { ui: { visibility: ["app"] } },
   },
-  wrapTool(async ({ jobId, deleteFiles }) => {
+  wrapTool(async ({ jobId, deleteFiles, deleteRemote }) => {
+    const existingJob = store.getJob(jobId);
     if (runner.hasActive(jobId)) {
       runner.cancel(jobId, "任务已删除");
+    }
+    let remoteDelete = null;
+    if (deleteRemote && existingJob?.mediaIds?.length > 0) {
+      remoteDelete = await browserMgr
+        .deleteProjectMedia({
+          projectId: existingJob.projectId || "",
+          mediaIds: existingJob.mediaIds,
+        })
+        .catch((err) => ({ ok: false, attempted: true, deletedCount: 0, error: err?.message || String(err) }));
     }
     const res = store.deleteJob(jobId, { deleteFiles: Boolean(deleteFiles) });
     runner.notifyJobChanged(jobId);
     return {
       content: [{ type: "text", text: res.deleted ? "deleted" : "not found" }],
-      structuredContent: { ok: true, ...res },
+      structuredContent: { ok: true, ...res, ...(remoteDelete ? { remoteDelete } : {}) },
     };
   })
 );
@@ -455,12 +477,17 @@ server.registerTool(
       "App-only tool that imports Cookie JSON, Cookie header, or cookies.txt into the plugin's persistent Chromium profile and verifies Google Flow login status & credits.",
     inputSchema: {
       cookiesText: z.string().min(1),
+      accountsCookiesText: z.string().optional(),
       url: z.string().optional(),
+      append: z.boolean().optional(),
     },
     _meta: { ui: { visibility: ["app"] } },
   },
-  wrapTool(async ({ cookiesText, url }) => {
-    const res = await browserMgr.importCookiesAndVerify(cookiesText, url);
+  wrapTool(async ({ cookiesText, accountsCookiesText, url, append }) => {
+    const res = await browserMgr.importCookiesAndVerify(cookiesText, url, {
+      append: Boolean(append),
+      accountsCookiesText: accountsCookiesText || "",
+    });
     return {
       content: [{ type: "text", text: "ok" }],
       structuredContent: { ok: true, ...res },
@@ -503,6 +530,27 @@ server.registerTool(
     return {
       content: [{ type: "text", text: "cleared" }],
       structuredContent: { ok: true, ...res },
+    };
+  })
+);
+
+// 11b. App-only: open a visible Chrome window bound to chrome-profile for full Google login
+server.registerTool(
+  "browser_open_login_window",
+  {
+    title: "Open visible Chrome login window",
+    description:
+      "App-only tool to close the headless browser and open a visible Chrome window using the persistent chrome-profile so the user can complete a full Google Flow login (capturing accounts.google.com refresh cookies).",
+    inputSchema: {
+      url: z.string().url().optional(),
+    },
+    _meta: { ui: { visibility: ["app"] } },
+  },
+  wrapTool(async ({ url } = {}) => {
+    const res = await browserMgr.openLoginWindow(url);
+    return {
+      content: [{ type: "text", text: res.message || "login window opened" }],
+      structuredContent: res,
     };
   })
 );
@@ -563,11 +611,12 @@ server.registerTool(
 server.registerTool(
   "flow_generate",
   {
-    title: "Generate image or Veo video with Google Flow",
+    title: "Generate image or video with Google Flow",
     description:
-      "Validate local reference inputs, enqueue a Google Flow image or Veo video generation job, and execute it in headless Chromium.",
+      "Validate local reference inputs, enqueue a Google Flow image or video generation job, and execute it in headless Chromium.",
     inputSchema: {
       mode: z.enum(["image", "video"]).optional(),
+      videoMode: z.enum(["frames", "ingredients"]).optional(),
       prompt: z.string().min(1),
       optimizedPrompt: z.string().optional(),
       model: z.string().optional(),
@@ -575,11 +624,12 @@ server.registerTool(
       count: z.number().int().min(1).max(4).optional(),
       duration: z.number().int().min(1).optional(),
       resolution: z.string().optional(),
+      thinkingLevel: z.enum(["low", "medium", "high"]).optional(),
       referenceImagePath: z.string().optional(),
       referenceImagePaths: z.array(z.string()).optional(),
       endFramePath: z.string().optional(),
       projectId: z.string().optional(),
-      maxCredits: z.number().min(0).optional(),
+      maxCredits: z.number().min(0).nullable().optional(),
       autoTranslatePrompt: z.boolean().optional(),
       wait: z.boolean().optional(),
       waitTimeoutMs: z.number().int().min(100).max(600000).optional(),
@@ -607,19 +657,21 @@ server.registerTool(
       endFramePath: args.endFramePath,
     });
 
-    const { job, state } = store.createJob({
+    const { job } = store.createJob({
       mode: effectiveMode,
+      videoMode: args.videoMode,
       prompt: args.prompt,
       optimizedPrompt: args.optimizedPrompt,
       model: args.model,
       aspectRatio: effectiveAspectRatio,
       duration: args.duration,
       resolution: args.resolution,
+      thinkingLevel: args.thinkingLevel,
       count: args.count,
       referenceImagePath: validated.referenceImagePath,
       referenceImagePaths: validated.referenceImagePaths,
       endFramePath: validated.endFramePath,
-      projectId: args.projectId,
+      projectId: args.projectId || current.account?.activeProjectId || "",
       maxCredits: args.maxCredits,
       autoTranslatePrompt: args.autoTranslatePrompt,
     });
@@ -638,7 +690,7 @@ server.registerTool(
           ok: true,
           timedOutWhileWaiting: false,
           job: store.getJob(job.id) || job,
-          state,
+          state: store.getState(),
         },
       };
     }
@@ -781,7 +833,7 @@ server.registerTool(
   {
     title: "List supported Google Flow models",
     description:
-      "Return supported image and Veo video models with aspect ratios, resolutions, durations, and defaults.",
+      "Return supported image and video models with aspect ratios, resolutions, thinking levels, durations, and defaults.",
     inputSchema: {},
   },
   wrapTool(async () => {
@@ -836,10 +888,38 @@ server.registerTool(
       path: z.string().min(1),
       jobId: z.string().min(1).optional(),
       deleteFile: z.boolean().optional(),
+      deleteRemote: z.boolean().optional(),
     },
     _meta: { ui: { visibility: ["app"] } },
   },
-  wrapTool(async ({ path: filePath, jobId, deleteFile }) => {
+  wrapTool(async ({ path: filePath, jobId, deleteFile, deleteRemote }) => {
+    let remoteDelete = null;
+    if (deleteRemote) {
+      const stateBefore = store.getState();
+      const targetJob =
+        (jobId ? stateBefore.jobs.find((j) => j.id === jobId) : null) ||
+        stateBefore.jobs.find((j) =>
+          Array.isArray(j.outputs) && j.outputs.some((o) => o && o.path === filePath)
+        );
+      if (targetJob && Array.isArray(targetJob.mediaIds) && targetJob.mediaIds.length > 0) {
+        // When a job has multiple outputs (e.g. count=2), match by output index if lengths align; otherwise delete job's mediaIds
+        const outIdx = Array.isArray(targetJob.outputs)
+          ? targetJob.outputs.findIndex((o) => o && o.path === filePath)
+          : -1;
+        const targetMediaIds =
+          outIdx >= 0 && targetJob.mediaIds.length === targetJob.outputs.length
+            ? [targetJob.mediaIds[outIdx]]
+            : targetJob.mediaIds;
+        remoteDelete = await browserMgr
+          .deleteProjectMedia({
+            projectId: targetJob.projectId || "",
+            mediaIds: targetMediaIds,
+          })
+          .catch((err) => ({ ok: false, attempted: true, deletedCount: 0, error: err?.message || String(err) }));
+      } else {
+        remoteDelete = { ok: true, attempted: false, deletedCount: 0, reason: "no_remote_media_id" };
+      }
+    }
     const res = store.deleteMedia({
       path: filePath,
       jobId,
@@ -850,7 +930,7 @@ server.registerTool(
     }
     return {
       content: [{ type: "text", text: "deleted" }],
-      structuredContent: res,
+      structuredContent: { ...res, ...(remoteDelete ? { remoteDelete } : {}) },
     };
   })
 );
@@ -892,6 +972,12 @@ server.registerTool(
     _meta: { ui: { visibility: ["app"] } },
   },
   wrapTool(async ({ path: dirPath, createFolder }) => {
+    if (typeof dirPath === "string" && dirPath.includes("\0")) {
+      throw new FlowStoreError("INVALID_ARGUMENT", "目录路径包含非法空字节。");
+    }
+    if (typeof createFolder === "string" && createFolder.includes("\0")) {
+      throw new FlowStoreError("INVALID_ARGUMENT", "文件夹名称包含非法空字节。");
+    }
     const home = os.homedir();
     const defaultOut = store.defaultOutputDir;
     const currentOut = store.getState().outputDir || defaultOut;
@@ -905,8 +991,26 @@ server.registerTool(
       path.join(home, ".aws"),
       path.join(home, ".config", "gh"),
     ];
-    if (blockedRoots.some((b) => target === b || target.startsWith(b + path.sep))) {
-      throw new Error("出于安全限制，不允许浏览该敏感目录。");
+    const isBlockedPath = (candidate) => {
+      const resolved = path.resolve(candidate);
+      if (blockedRoots.some((b) => resolved === b || resolved.startsWith(b + path.sep))) {
+        return true;
+      }
+      try {
+        if (fs.existsSync(resolved)) {
+          const real = fs.realpathSync(resolved);
+          if (blockedRoots.some((b) => real === b || real.startsWith(b + path.sep))) {
+            return true;
+          }
+        }
+      } catch {
+        // ignore realpath error
+      }
+      return false;
+    };
+
+    if (isBlockedPath(target)) {
+      throw new FlowStoreError("ACCESS_DENIED", "出于安全限制，不允许浏览该敏感目录。");
     }
 
     if (!fs.existsSync(target) || !fs.statSync(target).isDirectory()) {
@@ -916,9 +1020,12 @@ server.registerTool(
     if (createFolder && createFolder.trim()) {
       const cleanName = createFolder.trim();
       if (cleanName.includes("/") || cleanName.includes("\\") || cleanName === "." || cleanName === "..") {
-        throw new Error("文件夹名称不能包含路径分隔符。");
+        throw new FlowStoreError("INVALID_ARGUMENT", "文件夹名称不能包含路径分隔符。");
       }
       const createdPath = path.join(target, cleanName);
+      if (isBlockedPath(createdPath)) {
+        throw new FlowStoreError("ACCESS_DENIED", "出于安全限制，不允许操作该敏感目录。");
+      }
       fs.mkdirSync(createdPath, { recursive: true });
       target = createdPath;
     }
@@ -1077,6 +1184,56 @@ server.registerTool(
         },
       ],
       structuredContent: { ok: true, ...res },
+    };
+  })
+);
+
+// 25. App-only: check GitHub repository for plugin updates (user-initiated only)
+server.registerTool(
+  "check_plugin_update",
+  {
+    title: "Check GitHub for plugin updates",
+    description:
+      "App-only tool invoked explicitly by the user to check GitHub Releases and default branch for a newer plugin version.",
+    inputSchema: {},
+    _meta: { ui: { visibility: ["app"] } },
+  },
+  wrapTool(async () => {
+    const settingsProxy = store.getState().settings?.proxyServer || "";
+    const res = await checkPluginUpdate({
+      pluginDir: PLUGIN_ROOT,
+      proxyServer: settingsProxy,
+    });
+    return {
+      content: [
+        {
+          type: "text",
+          text: res.hasUpdate
+            ? `发现新版本：v${res.latestVersion}（当前 v${res.currentVersion}）`
+            : `已是最新版本：v${res.currentVersion}`,
+        },
+      ],
+      structuredContent: res,
+    };
+  })
+);
+
+// 26. App-only: apply fast-forward git update from GitHub repository
+server.registerTool(
+  "apply_plugin_update",
+  {
+    title: "Pull latest plugin version from GitHub",
+    description:
+      "App-only tool invoked explicitly by the user to fast-forward pull the latest version from the configured GitHub repository and refresh production dependencies if needed.",
+    inputSchema: {},
+    _meta: { ui: { visibility: ["app"] } },
+  },
+  wrapTool(async () => {
+    const res = await applyPluginUpdate({ pluginDir: PLUGIN_ROOT });
+    const pluginInfo = await getPluginInfo(PLUGIN_ROOT);
+    return {
+      content: [{ type: "text", text: res.message }],
+      structuredContent: { ...res, pluginInfo },
     };
   })
 );

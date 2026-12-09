@@ -4,8 +4,29 @@ import path from "node:path";
 import crypto from "node:crypto";
 
 export const DEFAULT_FLOW_URL = "https://flow.google.com";
-export const DEFAULT_IMAGE_MODEL = "Nano Banana 2.1";
-export const DEFAULT_VIDEO_MODEL = "Veo 3.1 - Lite";
+export const DEFAULT_IMAGE_MODEL = "Nano Banana 3";
+export const DEFAULT_VIDEO_MODEL = "Omni 1.2 Flash";
+export const DEFAULT_THINKING_LEVEL = "medium";
+export const DEFAULT_VIDEO_MODE = "frames";
+export const IMAGE_ASPECT_RATIOS = [
+  "8:1",
+  "4:1",
+  "21:9",
+  "16:9",
+  "3:2",
+  "4:3",
+  "5:4",
+  "1:8",
+  "1:4",
+  "9:16",
+  "2:3",
+  "3:4",
+  "4:5",
+  "1:1",
+];
+export const VIDEO_ASPECT_RATIOS = ["16:9", "9:16"];
+export const THINKING_LEVELS = ["low", "medium", "high"];
+export const VIDEO_MODES = ["frames", "ingredients"];
 export const IMAGE_PREVIEW_MAX_BYTES = 4 * 1024 * 1024;
 export const VIDEO_PREVIEW_MAX_BYTES = 8 * 1024 * 1024;
 export const UPLOAD_MAX_BYTES = 10 * 1024 * 1024;
@@ -34,29 +55,38 @@ const EXT_BY_IMAGE_MIME = {
 
 export const IMAGE_MODELS = [
   {
+    id: "Nano Banana 3",
+    name: "Nano Banana 3",
+    mode: "image",
+    isDefault: true,
+    aspectRatios: [...IMAGE_ASPECT_RATIOS],
+    resolutions: ["1k", "2k"],
+    defaultResolution: "2k",
+    thinkingLevels: [...THINKING_LEVELS],
+    defaultThinkingLevel: "medium",
+    maxCount: 4,
+    capabilities: ["t2i", "i2i", "ingredients", "resolution", "thinking"],
+  },
+  {
     id: "Nano Banana 2.1",
     name: "Nano Banana 2.1",
     mode: "image",
-    isDefault: true,
-    aspectRatios: ["16:9", "9:16", "1:1", "4:3", "3:4"],
+    isDefault: false,
+    aspectRatios: [...IMAGE_ASPECT_RATIOS],
+    resolutions: [],
+    thinkingLevels: [...THINKING_LEVELS],
+    defaultThinkingLevel: "medium",
     maxCount: 4,
-    capabilities: ["t2i", "i2i", "ingredients"],
+    capabilities: ["t2i", "i2i", "ingredients", "thinking"],
   },
   {
     id: "Nano Banana 2 Lite",
     name: "Nano Banana 2 Lite",
     mode: "image",
     isDefault: false,
-    aspectRatios: ["16:9", "9:16", "1:1", "4:3", "3:4"],
-    maxCount: 4,
-    capabilities: ["t2i", "i2i", "ingredients"],
-  },
-  {
-    id: "Nano Banana Pro",
-    name: "Nano Banana Pro",
-    mode: "image",
-    isDefault: false,
-    aspectRatios: ["16:9", "9:16", "1:1", "4:3", "3:4"],
+    aspectRatios: [...IMAGE_ASPECT_RATIOS],
+    resolutions: [],
+    thinkingLevels: [],
     maxCount: 4,
     capabilities: ["t2i", "i2i", "ingredients"],
   },
@@ -64,57 +94,30 @@ export const IMAGE_MODELS = [
 
 export const VIDEO_MODELS = [
   {
-    id: "Veo 3.1 - Lite",
-    name: "Veo 3.1 - Lite",
-    mode: "video",
-    isDefault: true,
-    aspectRatios: ["16:9", "9:16"],
-    resolutions: ["720p", "360p"],
-    durations: [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
-    maxCount: 4,
-    capabilities: ["t2v", "i2v", "frames", "ingredients"],
-  },
-  {
-    id: "Veo 3.1 - Fast",
-    name: "Veo 3.1 - Fast",
-    mode: "video",
-    isDefault: false,
-    aspectRatios: ["16:9", "9:16"],
-    resolutions: ["720p", "360p"],
-    durations: [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
-    maxCount: 4,
-    capabilities: ["t2v", "i2v", "frames", "ingredients"],
-  },
-  {
-    id: "Veo 3.1 - Quality",
-    name: "Veo 3.1 - Quality",
-    mode: "video",
-    isDefault: false,
-    aspectRatios: ["16:9", "9:16"],
-    resolutions: ["720p", "360p"],
-    durations: [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
-    maxCount: 4,
-    capabilities: ["t2v", "i2v", "frames", "ingredients"],
-  },
-  {
     id: "Omni 1.2 Flash",
     name: "Omni 1.2 Flash",
     mode: "video",
-    isDefault: false,
-    aspectRatios: ["16:9", "9:16"],
-    resolutions: ["720p", "360p"],
+    isDefault: true,
+    videoModes: [...VIDEO_MODES],
+    aspectRatios: [...VIDEO_ASPECT_RATIOS],
+    resolutions: ["360p", "720p"],
+    defaultResolution: "720p",
+    durationControl: "slider",
     durations: [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    defaultDuration: 8,
     maxCount: 4,
-    capabilities: ["t2v", "i2v", "frames", "ingredients"],
+    capabilities: ["t2v", "i2v", "frames", "ingredients", "resolution", "duration_slider"],
   },
   {
-    id: "Omni 1.1 Flash",
-    name: "Omni 1.1 Flash",
+    id: "Veo 3.1 - Lite",
+    name: "Veo 3.1 - Lite",
     mode: "video",
     isDefault: false,
-    aspectRatios: ["16:9", "9:16"],
-    resolutions: ["720p", "360p"],
-    durations: [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    videoModes: [...VIDEO_MODES],
+    aspectRatios: [...VIDEO_ASPECT_RATIOS],
+    resolutions: [],
+    durationControl: "none",
+    durations: [],
     maxCount: 4,
     capabilities: ["t2v", "i2v", "frames", "ingredients"],
   },
@@ -251,6 +254,27 @@ function normalizeReferencePaths(referenceImagePath, referenceImagePaths) {
   };
 }
 
+function normalizeThinkingLevel(val) {
+  const s = String(val || "").trim().toLowerCase();
+  return THINKING_LEVELS.includes(s) ? s : "";
+}
+
+function normalizeVideoMode(val) {
+  const s = String(val || "").trim().toLowerCase();
+  return VIDEO_MODES.includes(s) ? s : "";
+}
+
+function normalizeResolution(val, mode) {
+  const s = String(val || "").trim().toLowerCase();
+  if (!s) return mode === "video" ? "720p" : "";
+  if (mode === "image") {
+    if (s === "1k" || s === "2k") return s;
+    return "";
+  }
+  if (s === "360p" || s === "720p") return s;
+  return "720p";
+}
+
 function normalizeJob(raw) {
   if (!raw || typeof raw !== "object") return null;
   const mode = raw.mode === "video" ? "video" : "image";
@@ -266,21 +290,31 @@ function normalizeJob(raw) {
       : 8;
   const rawCreditsCost = Number(raw.creditsCost);
   const creditsCost = Number.isFinite(rawCreditsCost) && rawCreditsCost >= 0 ? rawCreditsCost : 0;
+  const endFramePath = typeof raw.endFramePath === "string" ? raw.endFramePath.trim() : "";
+  const videoMode =
+    mode === "video"
+      ? endFramePath
+        ? "frames"
+        : normalizeVideoMode(raw.videoMode) ||
+          (refs.referenceImagePaths.length > 1 ? "ingredients" : DEFAULT_VIDEO_MODE)
+      : "";
+  const thinkingLevel = mode === "image" ? normalizeThinkingLevel(raw.thinkingLevel) : "";
 
   return {
     id: String(raw.id || ""),
     mode,
+    videoMode,
     prompt: String(raw.prompt || ""),
     optimizedPrompt: String(raw.optimizedPrompt || ""),
     model: typeof raw.model === "string" ? raw.model : "",
     aspectRatio: typeof raw.aspectRatio === "string" && raw.aspectRatio ? raw.aspectRatio : "16:9",
     duration,
-    resolution:
-      typeof raw.resolution === "string" && raw.resolution ? raw.resolution : "720p",
+    resolution: normalizeResolution(raw.resolution, mode),
+    thinkingLevel,
     count,
     referenceImagePath: refs.referenceImagePath,
     referenceImagePaths: refs.referenceImagePaths,
-    endFramePath: typeof raw.endFramePath === "string" ? raw.endFramePath.trim() : "",
+    endFramePath,
     projectId: typeof raw.projectId === "string" ? raw.projectId : "",
     maxCredits:
       raw.maxCredits !== null &&
@@ -446,6 +480,7 @@ export class FlowStore {
         email: "",
         displayName: "",
         avatarDataUrl: "",
+        avatarRingDataUrl: "",
         credits: null,
         creditsResetAt: null,
         recaptchaReady: null,
@@ -573,6 +608,12 @@ export class FlowStore {
     if (patch.avatarDataUrl !== undefined) {
       const val = String(patch.avatarDataUrl || "").trim();
       next.avatarDataUrl = /^data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+$/i.test(val)
+        ? val
+        : "";
+    }
+    if (patch.avatarRingDataUrl !== undefined) {
+      const val = String(patch.avatarRingDataUrl || "").trim();
+      next.avatarRingDataUrl = /^data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+$/i.test(val)
         ? val
         : "";
     }
@@ -713,12 +754,14 @@ export class FlowStore {
 
   createJob({
     mode,
+    videoMode,
     prompt,
     optimizedPrompt,
     model,
     aspectRatio,
     duration,
     resolution,
+    thinkingLevel,
     count,
     referenceImagePath,
     referenceImagePaths,
@@ -736,32 +779,54 @@ export class FlowStore {
       normalizedMode === "video"
         ? state.settings.defaultVideoModel || DEFAULT_VIDEO_MODEL
         : state.settings.defaultImageModel || DEFAULT_IMAGE_MODEL;
+    const resolvedModel = model && String(model).trim() ? String(model).trim() : defaultModel;
+    const trimmedEndFrame = endFramePath ? String(endFramePath).trim() : "";
+    const resolvedVideoMode =
+      normalizedMode === "video"
+        ? trimmedEndFrame
+          ? "frames"
+          : normalizeVideoMode(videoMode) ||
+            (refs.referenceImagePaths.length > 1 ? "ingredients" : DEFAULT_VIDEO_MODE)
+        : "";
+    const resolvedResolution =
+      normalizedMode === "video"
+        ? normalizeResolution(resolution || state.settings.defaultResolution || "720p", "video")
+        : normalizeResolution(
+            resolution || (/nano\s*banana\s*3/i.test(resolvedModel) ? "2k" : ""),
+            "image"
+          );
+    const resolvedThinkingLevel =
+      normalizedMode === "image"
+        ? normalizeThinkingLevel(thinkingLevel) ||
+          (/nano\s*banana\s*(3|2\.1)/i.test(resolvedModel) ? DEFAULT_THINKING_LEVEL : "")
+        : "";
 
     const job = {
       id,
       mode: normalizedMode,
+      videoMode: resolvedVideoMode,
       prompt: String(prompt || "").trim(),
       optimizedPrompt: optimizedPrompt ? String(optimizedPrompt).trim() : "",
-      model: model && String(model).trim() ? String(model).trim() : defaultModel,
+      model: resolvedModel,
       aspectRatio:
         aspectRatio && String(aspectRatio).trim()
           ? String(aspectRatio).trim()
           : state.settings.defaultAspectRatio || "16:9",
       duration:
         Number.isFinite(Number(duration)) && Number(duration) > 0
-          ? Math.round(Number(duration))
+          ? Math.max(3, Math.min(15, Math.round(Number(duration))))
           : state.settings.defaultDuration || 8,
-      resolution:
-        resolution && String(resolution).trim()
-          ? String(resolution).trim()
-          : state.settings.defaultResolution || "720p",
+      resolution: resolvedResolution,
+      thinkingLevel: resolvedThinkingLevel,
       count: Number.isFinite(Number(count))
         ? Math.max(1, Math.min(4, Math.round(Number(count))))
         : state.settings.defaultCount || 1,
       referenceImagePath: refs.referenceImagePath,
       referenceImagePaths: refs.referenceImagePaths,
-      endFramePath: endFramePath ? String(endFramePath).trim() : "",
-      projectId: projectId ? String(projectId).trim() : "",
+      endFramePath: trimmedEndFrame,
+      projectId: projectId
+        ? String(projectId).trim()
+        : String(state.account?.activeProjectId || "").trim(),
       maxCredits:
         maxCredits !== null &&
         maxCredits !== undefined &&
@@ -787,8 +852,24 @@ export class FlowStore {
       updatedAt: now,
     };
     state.jobs.unshift(job);
-    if (state.jobs.length > 100) {
-      state.jobs = state.jobs.slice(0, 100);
+    if (state.jobs.length > 200) {
+      const kept = [];
+      const active = [];
+      for (const j of state.jobs) {
+        if (j.status === "queued" || j.status === "running") {
+          active.push(j);
+        }
+      }
+      for (const j of state.jobs) {
+        if (kept.length >= 200) break;
+        kept.push(j);
+      }
+      for (const a of active) {
+        if (!kept.some((j) => j.id === a.id)) {
+          kept.push(a);
+        }
+      }
+      state.jobs = kept;
     }
     this._writeState(state);
     return { job, state: this.getState() };
@@ -1034,14 +1115,26 @@ export class FlowStore {
       if (!job) {
         throw new FlowStoreError("NOT_FOUND", `Job not found: ${targetJobId}`);
       }
-      const hasMatch = Array.isArray(job.outputs) && job.outputs.some(matchesEntry);
+      const origOutputs = Array.isArray(job.outputs) ? job.outputs : [];
+      const hasMatch = origOutputs.some(matchesEntry);
       if (!hasMatch) {
         throw new FlowStoreError(
           "ACCESS_DENIED",
           "Access denied: file is not a recorded Flow output"
         );
       }
-      job.outputs = job.outputs.filter((o) => !matchesEntry(o));
+      const keepIndices = [];
+      const nextOutputs = [];
+      for (let i = 0; i < origOutputs.length; i += 1) {
+        if (!matchesEntry(origOutputs[i])) {
+          keepIndices.push(i);
+          nextOutputs.push(origOutputs[i]);
+        }
+      }
+      if (Array.isArray(job.mediaIds) && job.mediaIds.length === origOutputs.length) {
+        job.mediaIds = keepIndices.map((i) => job.mediaIds[i]).filter(Boolean);
+      }
+      job.outputs = nextOutputs;
       job.updatedAt = now;
       if (job.status === "completed" && job.outputs.length === 0) {
         state.jobs = state.jobs.filter((j) => j.id !== targetJobId);
@@ -1060,7 +1153,19 @@ export class FlowStore {
       const nextJobs = [];
       for (const job of state.jobs) {
         if (Array.isArray(job.outputs) && job.outputs.some(matchesEntry)) {
-          job.outputs = job.outputs.filter((o) => !matchesEntry(o));
+          const origOutputs = job.outputs;
+          const keepIndices = [];
+          const nextOutputs = [];
+          for (let i = 0; i < origOutputs.length; i += 1) {
+            if (!matchesEntry(origOutputs[i])) {
+              keepIndices.push(i);
+              nextOutputs.push(origOutputs[i]);
+            }
+          }
+          if (Array.isArray(job.mediaIds) && job.mediaIds.length === origOutputs.length) {
+            job.mediaIds = keepIndices.map((i) => job.mediaIds[i]).filter(Boolean);
+          }
+          job.outputs = nextOutputs;
           job.updatedAt = now;
           if (job.status === "completed" && job.outputs.length === 0) {
             removedJob = true;
@@ -1400,11 +1505,12 @@ export class FlowStore {
     const state = this._readState();
     const list = Array.isArray(state.account.projects) ? [...state.account.projects] : [];
     const existing = list.find((p) => p.id === id);
-    const resolvedTitle = String(title || existing?.title || "").trim();
+    const explicitTitle = String(title || "").trim();
+    const resolvedTitle = explicitTitle || String(existing?.title || "").trim();
     if (!existing) {
       list.unshift({ id, title: resolvedTitle });
-    } else if (resolvedTitle && !existing.title) {
-      existing.title = resolvedTitle;
+    } else if (explicitTitle) {
+      existing.title = explicitTitle;
     }
     return this.updateAccount({
       activeProjectId: id,
@@ -1422,7 +1528,7 @@ export class FlowStore {
     return hasExistingFile ? job : null;
   }
 
-  upsertSyncedMediaJob({ syncKey, projectId, mode, outputPath, prompt, aspectRatio }) {
+  upsertSyncedMediaJob({ syncKey, projectId, mode, outputPath, prompt, aspectRatio, mediaIds }) {
     const state = this._readState();
     const jobId = `sync_${syncKey}`;
     const now = new Date().toISOString();
@@ -1431,6 +1537,12 @@ export class FlowStore {
       throw new FlowStoreError("INVALID_ARGUMENT", "Invalid synced output path");
     }
     const existingIdx = state.jobs.findIndex((j) => j.id === jobId);
+    const existingMediaIds = existingIdx >= 0 && Array.isArray(state.jobs[existingIdx].mediaIds)
+      ? state.jobs[existingIdx].mediaIds
+      : [];
+    const mergedMediaIds = Array.isArray(mediaIds) && mediaIds.length > 0
+      ? [...new Set(mediaIds.map((m) => String(m || "").trim()).filter(Boolean))]
+      : existingMediaIds;
     const record = normalizeJob({
       id: jobId,
       mode: mode === "video" ? "video" : "image",
@@ -1444,6 +1556,7 @@ export class FlowStore {
       projectId: projectId || state.account.activeProjectId || "",
       status: "completed",
       progress: { stage: "completed", percent: 100, message: "已从 Google Flow 同步" },
+      mediaIds: mergedMediaIds,
       outputs: [output],
       createdAt: existingIdx >= 0 ? state.jobs[existingIdx].createdAt : now,
       updatedAt: now,
@@ -1459,5 +1572,34 @@ export class FlowStore {
     }
     this._writeState(state);
     return { job: record, state: this.getState() };
+  }
+
+  attachJobMediaId(jobId, mediaId, outputIdx = -1) {
+    const cleanId = String(mediaId || "").trim();
+    if (!jobId || !cleanId) return false;
+    const state = this._readState();
+    const job = state.jobs.find((j) => j.id === jobId);
+    if (!job) return false;
+    const existing = Array.isArray(job.mediaIds) ? [...job.mediaIds] : [];
+    if (existing.includes(cleanId)) return false;
+    if (
+      outputIdx >= 0 &&
+      Array.isArray(job.outputs) &&
+      job.outputs.length > 1 &&
+      outputIdx < job.outputs.length
+    ) {
+      while (existing.length < job.outputs.length) existing.push("");
+      if (!existing[outputIdx]) {
+        existing[outputIdx] = cleanId;
+        job.mediaIds = existing;
+      } else {
+        job.mediaIds = [...existing, cleanId];
+      }
+    } else {
+      job.mediaIds = [...existing, cleanId];
+    }
+    job.updatedAt = new Date().toISOString();
+    this._writeState(state);
+    return true;
   }
 }

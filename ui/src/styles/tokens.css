@@ -1,0 +1,136 @@
+:root,
+:root[data-theme="light"] {
+  --bg: var(--color-background-primary, #ffffff);
+  --bg-elevated: var(--color-background-secondary, #f7f7f8);
+  --bg-subtle: var(--color-background-tertiary, #ededf0);
+  --bg-surface-hover: #e4e4e8;
+  --fg: var(--color-text-primary, #09090b);
+  --fg-2: var(--color-text-secondary, #3f3f46);
+  --fg-3: var(--color-text-tertiary, #52525b);
+  --border: var(--color-border-primary, #e4e4e7);
+  --border-strong: var(--color-border-secondary, #d1d1d6);
+
+  /* Monochrome high-contrast studio active controls (Minimalism & Swiss Style) */
+  --pill-active-bg: #18181b;
+  --pill-active-fg: #ffffff;
+  --seg-active-bg: #ffffff;
+  --seg-active-fg: #09090b;
+  --seg-active-border: #d4d4d8;
+
+  /* Single restrained primary accent for focus rings, progress, and interactive emphasis */
+  --accent: #1d4ed8;
+  --accent-hover: #1e40af;
+  --accent-solid: #18181b;
+  --accent-solid-hover: #27272a;
+  --accent-fg: #ffffff;
+  --accent-soft: rgba(29, 78, 216, 0.09);
+  --accent-border: rgba(29, 78, 216, 0.28);
+
+  --credits-bg: rgba(180, 83, 9, 0.09);
+  --credits-fg: #92400e;
+  --credits-border: rgba(180, 83, 9, 0.26);
+
+  --hover-tint: rgba(9, 9, 11, 0.06);
+  --ok-bg: var(--color-background-success, #eaf7ee);
+  --ok-fg: var(--color-text-success, #146c2e);
+  --ok-border: rgba(20, 108, 46, 0.28);
+  --warn-bg: var(--color-background-warning, #fef6e0);
+  --warn-fg: var(--color-text-warning, #8f4f05);
+  --warn-border: rgba(180, 83, 9, 0.30);
+  --err-bg: var(--color-background-danger, #fdebec);
+  --err-fg: var(--color-text-danger, #b91c1c);
+  --err-border: rgba(185, 28, 28, 0.30);
+
+  --radius-xs: 6px;
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+  --radius-xl: 20px;
+  --radius-pill: 9999px;
+
+  --shadow-sm: 0 1px 2px rgba(9, 9, 11, 0.05);
+  --shadow-md: 0 12px 32px rgba(9, 9, 11, 0.12), 0 2px 8px rgba(9, 9, 11, 0.06);
+  --shadow-dock: 0 -2px 16px rgba(9, 9, 11, 0.04), 0 8px 24px rgba(9, 9, 11, 0.08);
+
+  --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --dur-fast: 140ms;
+  --dur-normal: 200ms;
+
+  --font: var(
+    --font-sans,
+    "Inter",
+    -apple-system,
+    BlinkMacSystemFont,
+    "Segoe UI",
+    Roboto,
+    "PingFang SC",
+    "Hiragino Sans GB",
+    "Microsoft YaHei",
+    sans-serif
+  );
+  --mono: var(
+    --font-mono,
+    ui-monospace,
+    SFMono-Regular,
+    Menlo,
+    Monaco,
+    Consolas,
+    monospace
+  );
+
+  --safe-top: 0px;
+  --safe-right: 0px;
+  --safe-bottom: 0px;
+  --safe-left: 0px;
+
+  color-scheme: light;
+}
+
+:root[data-theme="dark"],
+:root.dark {
+  --bg: var(--color-background-primary, #0b0c0e);
+  --bg-elevated: var(--color-background-secondary, #151619);
+  --bg-subtle: var(--color-background-tertiary, #202126);
+  --bg-surface-hover: #2a2c33;
+  --fg: var(--color-text-primary, #f4f4f6);
+  --fg-2: var(--color-text-secondary, #b5b7c0);
+  --fg-3: var(--color-text-tertiary, #8f929e);
+  --border: var(--color-border-primary, #282a30);
+  --border-strong: var(--color-border-secondary, #393b44);
+
+  /* High-contrast monochrome studio active pills matching Google Flow */
+  --pill-active-bg: #f4f4f6;
+  --pill-active-fg: #111214;
+  --seg-active-bg: #363840;
+  --seg-active-fg: #fafafa;
+  --seg-active-border: #484b55;
+
+  --accent: #7ab3ff;
+  --accent-hover: #99c5ff;
+  --accent-solid: #2563eb;
+  --accent-solid-hover: #1d4ed8;
+  --accent-fg: #ffffff;
+  --accent-soft: rgba(122, 179, 255, 0.14);
+  --accent-border: rgba(122, 179, 255, 0.34);
+
+  --credits-bg: rgba(251, 191, 36, 0.12);
+  --credits-fg: #fbbf24;
+  --credits-border: rgba(251, 191, 36, 0.28);
+
+  --hover-tint: rgba(255, 255, 255, 0.09);
+  --ok-bg: var(--color-background-success, rgba(34, 197, 94, 0.16));
+  --ok-fg: var(--color-text-success, #4ade80);
+  --ok-border: rgba(74, 222, 128, 0.32);
+  --warn-bg: var(--color-background-warning, rgba(245, 158, 11, 0.16));
+  --warn-fg: var(--color-text-warning, #fbbf24);
+  --warn-border: rgba(251, 191, 36, 0.32);
+  --err-bg: var(--color-background-danger, rgba(239, 68, 68, 0.16));
+  --err-fg: var(--color-text-danger, #f87171);
+  --err-border: rgba(248, 113, 113, 0.34);
+
+  --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.42);
+  --shadow-md: 0 16px 40px rgba(0, 0, 0, 0.62);
+  --shadow-dock: 0 -2px 20px rgba(0, 0, 0, 0.36), 0 10px 28px rgba(0, 0, 0, 0.50);
+
+  color-scheme: dark;
+}

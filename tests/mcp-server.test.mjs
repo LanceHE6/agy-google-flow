@@ -25,6 +25,7 @@ const EXPECTED_TOOLS = [
   "browser_import_cookies",
   "browser_check_auth",
   "browser_clear_auth",
+  "browser_open_login_window",
   "flow_get_account_status",
   "flow_generate",
   "flow_get_job",
@@ -38,13 +39,15 @@ const EXPECTED_TOOLS = [
   "flow_select_project",
   "flow_create_project",
   "flow_sync_project_media",
+  "check_plugin_update",
+  "apply_plugin_update",
 ];
 
 function makeTempDir(prefix = "flow-mcp-test-") {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
-test("MCP stdio server exposes resource + all 19 tools with unified error envelopes", async (t) => {
+test("MCP stdio server exposes resource + all 24 tools with unified error envelopes", async (t) => {
   const dataDir = makeTempDir();
   const mockServer = http.createServer((req, res) => {
     res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
@@ -99,16 +102,22 @@ test("MCP stdio server exposes resource + all 19 tools with unified error envelo
   assert.deepEqual(readRes.contents[0]._meta?.ui?.csp, {});
   assert.equal(readRes.contents[0]._meta?.ui?.prefersBorder, false);
 
-  // 2. Verify all 19 tools & app-only visibility on new tools
+  // 2. Verify all 24 tools & app-only visibility on new tools
   const toolsRes = await client.listTools();
   const toolNames = toolsRes.tools.map((tool) => tool.name).sort();
   assert.deepEqual(toolNames, [...EXPECTED_TOOLS].sort());
   const delMediaTool = toolsRes.tools.find((tool) => tool.name === "delete_media");
   const uploadRefTool = toolsRes.tools.find((tool) => tool.name === "upload_reference_media");
   const browseDirTool = toolsRes.tools.find((tool) => tool.name === "browse_directories");
+  const openLoginTool = toolsRes.tools.find((tool) => tool.name === "browser_open_login_window");
+  const checkUpdateTool = toolsRes.tools.find((tool) => tool.name === "check_plugin_update");
+  const applyUpdateTool = toolsRes.tools.find((tool) => tool.name === "apply_plugin_update");
   assert.deepEqual(delMediaTool._meta?.ui?.visibility, ["app"]);
   assert.deepEqual(uploadRefTool._meta?.ui?.visibility, ["app"]);
   assert.deepEqual(browseDirTool._meta?.ui?.visibility, ["app"]);
+  assert.deepEqual(openLoginTool._meta?.ui?.visibility, ["app"]);
+  assert.deepEqual(checkUpdateTool._meta?.ui?.visibility, ["app"]);
+  assert.deepEqual(applyUpdateTool._meta?.ui?.visibility, ["app"]);
 
   // Verify browse_directories lists and creates subdirectories safely
   const browseRes = await client.callTool({
@@ -142,7 +151,7 @@ test("MCP stdio server exposes resource + all 19 tools with unified error envelo
     arguments: {
       proxyServer: "http://127.0.0.1:7890",
       maxCreditsPerJob: 80,
-      defaultVideoModel: "Veo 3.1 - Fast",
+      defaultVideoModel: "Veo 3.1 - Lite",
     },
   });
   assert.equal(settingsRes.structuredContent.ok, true);
@@ -163,8 +172,8 @@ test("MCP stdio server exposes resource + all 19 tools with unified error envelo
   // 7. flow_list_models
   const modelsRes = await client.callTool({ name: "flow_list_models", arguments: {} });
   assert.equal(modelsRes.structuredContent.ok, true);
-  assert.equal(modelsRes.structuredContent.defaults.image, "Nano Banana 2.1");
-  assert.equal(modelsRes.structuredContent.defaults.video, "Veo 3.1 - Lite");
+  assert.equal(modelsRes.structuredContent.defaults.image, "Nano Banana 3");
+  assert.equal(modelsRes.structuredContent.defaults.video, "Omni 1.2 Flash");
 
   // 8. flow_get_account_status (offline cached)
   const acctRes = await client.callTool({
@@ -455,4 +464,104 @@ test("MCP stdio server exposes resource + all 19 tools with unified error envelo
   // Confirm stdio transport remains open after large payload & rejection
   const afterLargeState = await client.callTool({ name: "get_state", arguments: {} });
   assert.equal(afterLargeState.structuredContent.ok, true);
+});
+
+test("MCP update_settings maxCreditsPerJob null & browse_directories security boundaries", async (t) => {
+  const dataDir = makeTempDir("flow-mcp-sec-");
+  const fakeHome = makeTempDir("flow-mcp-home-");
+  const sshDir = path.join(fakeHome, ".ssh");
+  const gnupgDir = path.join(fakeHome, ".gnupg");
+  const awsDir = path.join(fakeHome, ".aws");
+  const ghDir = path.join(fakeHome, ".config", "gh");
+  fs.mkdirSync(sshDir, { recursive: true });
+  fs.mkdirSync(gnupgDir, { recursive: true });
+  fs.mkdirSync(awsDir, { recursive: true });
+  fs.mkdirSync(ghDir, { recursive: true });
+  const symlinkToSsh = path.join(dataDir, "ssh-link");
+  fs.symlinkSync(sshDir, symlinkToSsh);
+
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [SERVER_PATH, `--data-dir=${dataDir}`],
+    cwd: PLUGIN_ROOT,
+    env: {
+      ...process.env,
+      HOME: fakeHome,
+      DISPLAY: "",
+      WAYLAND_DISPLAY: "",
+    },
+    stderr: "pipe",
+  });
+
+  const client = new Client(
+    { name: "mcp-sec-test-client", version: "1.0.0" },
+    { capabilities: {} }
+  );
+
+  t.after(async () => {
+    await client.close().catch(() => {});
+    await transport.close().catch(() => {});
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(fakeHome, { recursive: true, force: true });
+  });
+
+  await client.connect(transport);
+
+  // 1. update_settings accepts numeric and null maxCreditsPerJob, preserving null across partial updates
+  const setNumRes = await client.callTool({
+    name: "update_settings",
+    arguments: { maxCreditsPerJob: 120 },
+  });
+  assert.equal(setNumRes.isError, undefined);
+  assert.equal(setNumRes.structuredContent.ok, true);
+  assert.equal(setNumRes.structuredContent.settings.maxCreditsPerJob, 120);
+
+  const setNullRes = await client.callTool({
+    name: "update_settings",
+    arguments: { maxCreditsPerJob: null },
+  });
+  assert.equal(setNullRes.isError, undefined);
+  assert.equal(setNullRes.structuredContent.ok, true);
+  assert.equal(setNullRes.structuredContent.settings.maxCreditsPerJob, null);
+
+  const partialRes = await client.callTool({
+    name: "update_settings",
+    arguments: { defaultCount: 2 },
+  });
+  assert.equal(partialRes.isError, undefined);
+  assert.equal(partialRes.structuredContent.ok, true);
+  assert.equal(partialRes.structuredContent.settings.defaultCount, 2);
+  assert.equal(partialRes.structuredContent.settings.maxCreditsPerJob, null);
+
+  // 2. browse_directories rejects null bytes with INVALID_ARGUMENT
+  for (const args of [
+    { path: `${dataDir}\0evil` },
+    { path: dataDir, createFolder: "bad\0name" },
+  ]) {
+    const errRes = await client.callTool({
+      name: "browse_directories",
+      arguments: args,
+    });
+    assert.equal(errRes.isError, true);
+    assert.equal(errRes.structuredContent.ok, false);
+    assert.equal(errRes.structuredContent.code, "INVALID_ARGUMENT");
+  }
+
+  // 3. browse_directories rejects sensitive roots (~/.ssh, ~/.gnupg, ~/.aws, ~/.config/gh) and symlinks to them
+  for (const blockedPath of [
+    "~/.ssh",
+    "~/.gnupg",
+    "~/.aws",
+    "~/.config/gh",
+    path.join(sshDir, "subdir"),
+    symlinkToSsh,
+  ]) {
+    const deniedRes = await client.callTool({
+      name: "browse_directories",
+      arguments: { path: blockedPath },
+    });
+    assert.equal(deniedRes.isError, true, `Expected ACCESS_DENIED for ${blockedPath}`);
+    assert.equal(deniedRes.structuredContent.ok, false);
+    assert.equal(deniedRes.structuredContent.code, "ACCESS_DENIED");
+  }
 });

@@ -12,12 +12,17 @@ import {
   cleanupStaleSingletonLock,
   extractCreditsFromNzlxg,
   extractGenerationMedia,
+  extractMediaIdMapFromBatchExecute,
   extractProjectsFromUpteDb,
+  extractUuidFromText,
   extractVideoStatusFromJwpduf,
+  getBatchExecuteRpcError,
+  normalizeMediaUrlForSyncKey,
   normalizeUserAgent,
   parseBatchExecuteResponse,
   parseCookiesInput,
   resolveProxyServer,
+  sanitizeErrorMessage,
 } from "../server/browser.mjs";
 import { FlowJobRunner } from "../server/job-runner.mjs";
 
@@ -309,6 +314,48 @@ test("parseCookiesInput supports #HttpOnly_ Netscape lines and empty cookie valu
   assert.equal(netscapeHttpOnly[1].value, "");
 });
 
+test("parseCookiesInput routes accounts.google.com refresh cookies (LSID / __Host-1PLSID / __Host-3PLSID) as host-only URL cookies", () => {
+  const headerCookies = parseCookiesInput(
+    "Cookie: LSID=lsid_val; __Host-1PLSID=one_plsid; __Host-3PLSID=three_plsid; SID=sid_val",
+    { defaultHost: "accounts.google.com" }
+  );
+  const byName = Object.fromEntries(headerCookies.map((c) => [c.name, c]));
+  assert.equal(byName.LSID.url, "https://accounts.google.com/");
+  assert.equal(byName.LSID.domain, undefined);
+  assert.equal(byName["__Host-1PLSID"].url, "https://accounts.google.com/");
+  assert.equal(byName["__Host-3PLSID"].url, "https://accounts.google.com/");
+  assert.equal(byName["__Host-3PLSID"].sameSite, "None");
+  assert.equal(byName.SID.domain, ".google.com");
+
+  const jsonCookies = parseCookiesInput(
+    JSON.stringify([
+      {
+        name: "LSID",
+        value: "lsid_json",
+        domain: "accounts.google.com",
+        hostOnly: true,
+        path: "/",
+        secure: true,
+        httpOnly: true,
+        sameSite: "unspecified",
+      },
+      {
+        name: "__Host-1PLSID",
+        value: "host_json",
+        domain: "accounts.google.com",
+        hostOnly: true,
+        path: "/",
+        secure: true,
+        httpOnly: true,
+      },
+    ]),
+    { defaultHost: "accounts.google.com" }
+  );
+  assert.equal(jsonCookies[0].url, "https://accounts.google.com/");
+  assert.equal(jsonCookies[0].domain, undefined);
+  assert.equal(jsonCookies[1].url, "https://accounts.google.com/");
+});
+
 test("checkAuthSilent does not falsely mark logged_in when proxy is unreachable (chrome-error://)", async (t) => {
   const closedPort = await new Promise((resolve) => {
     const srv = net.createServer();
@@ -343,4 +390,125 @@ test("checkAuthSilent does not falsely mark logged_in when proxy is unreachable 
     err instanceof FlowBrowserError || (res && res.auth.status !== "logged_in"),
     `Expected error or non-logged_in status on unreachable proxy, got status=${res?.auth?.status} url=${res?.url}`
   );
+});
+
+test("extractVideoStatusFromJwpduf handles multi-clip partial progress and partial failures", () => {
+  const m1 = "11111111-2222-3333-4444-555555555551";
+  const m2 = "11111111-2222-3333-4444-555555555552";
+  const url1 = "https://flow-content.google/video/clip-1";
+  const url2 = "https://flow-content.google/video/clip-2";
+
+  // Clip 1 finished (3) while clip 2 is still generating (1) -> NOT done
+  const partialDone = extractVideoStatusFromJwpduf([
+    [m1, 3, url1],
+    [m2, 1],
+  ]);
+  assert.equal(partialDone.done, false);
+  assert.equal(partialDone.failed, false);
+  assert.deepEqual(partialDone.statusCodes, [3, 1]);
+
+  // All clips finished (3) -> done
+  const allDone = extractVideoStatusFromJwpduf([
+    [m1, 3, url1],
+    [m2, 3, url2],
+  ]);
+  assert.equal(allDone.done, true);
+  assert.equal(allDone.failed, false);
+  assert.deepEqual(allDone.urls, [url1, url2]);
+
+  // One clip failed (4) while another is still pending (1) -> NOT done and NOT all-failed
+  const partialFail = extractVideoStatusFromJwpduf([
+    [m1, 4],
+    [m2, 1],
+  ]);
+  assert.equal(partialFail.done, false);
+  assert.equal(partialFail.failed, false);
+
+  // All clips failed (4) -> failed
+  const allFail = extractVideoStatusFromJwpduf([
+    [m1, 4],
+    [m2, 5],
+  ]);
+  assert.equal(allFail.done, false);
+  assert.equal(allFail.failed, true);
+});
+
+test("sanitizeErrorMessage redacts Bearer tokens, __Host-*, 1PSID/3PSID cookies, and query secrets", () => {
+  const raw =
+    "Request failed: Authorization: Bearer ya29.super-secret_token.123 " +
+    "with __Host-GAPS=host_secret_val; 1PSID=one_psid_secret; 3PSID=three_psid_secret " +
+    "at https://flow.google.com/rpc?at=AT_SECRET_VAL&key=AIzaSecretKey&token=TOK123&safe=1\n" +
+    "Call log:\n  - secret call log details";
+
+  const cleaned = sanitizeErrorMessage(raw);
+  assert.ok(!cleaned.includes("ya29.super-secret_token.123"), "Bearer token must be redacted");
+  assert.ok(!cleaned.includes("host_secret_val"), "__Host-* cookie must be redacted");
+  assert.ok(!cleaned.includes("one_psid_secret"), "1PSID must be redacted");
+  assert.ok(!cleaned.includes("three_psid_secret"), "3PSID must be redacted");
+  assert.ok(!cleaned.includes("AT_SECRET_VAL"), "?at= param must be redacted");
+  assert.ok(!cleaned.includes("AIzaSecretKey"), "key= param must be redacted");
+  assert.ok(!cleaned.includes("TOK123"), "token= param must be redacted");
+  assert.ok(!cleaned.includes("Call log:"), "Playwright Call log must be stripped");
+
+  // Also test standalone Bearer (without Authorization: header prefix)
+  const standalone = sanitizeErrorMessage("Upstream rejected Bearer abcDEF_123.xyz?token=my_tok");
+  assert.ok(!standalone.includes("abcDEF_123.xyz"));
+  assert.ok(!standalone.includes("my_tok"));
+  assert.ok(standalone.includes("Bearer [REDACTED]"));
+  assert.ok(standalone.includes("token=[REDACTED]"));
+});
+
+test("normalizeMediaUrlForSyncKey strips volatile signed query tokens for stable dedup", () => {
+  const a =
+    "https://flow-content.google/video/6eb27046-e624-4df0-827f-004143265648?Expires=1796741530&KeyName=k1&Signature=sigA";
+  const b =
+    "https://flow-content.google/video/6eb27046-e624-4df0-827f-004143265648?Expires=1796799999&KeyName=k2&Signature=sigB";
+  assert.equal(normalizeMediaUrlForSyncKey(a), normalizeMediaUrlForSyncKey(b));
+  assert.equal(
+    normalizeMediaUrlForSyncKey(a),
+    "https://flow-content.google/video/6eb27046-e624-4df0-827f-004143265648"
+  );
+});
+
+test("getBatchExecuteRpcError detects HTTP 200 RPC-level errors and extractMediaIdMapFromBatchExecute maps URLs to UUIDs", () => {
+  const projId = "11111111-2222-3333-4444-555555555555";
+  const mediaId = "6eb27046-e624-4df0-827f-004143265648";
+  const signedUrl = `https://flow-content.google/image/${mediaId}?Signature=abc`;
+
+  assert.equal(extractUuidFromText(signedUrl, projId), mediaId);
+  assert.equal(extractUuidFromText(`https://flow.google.com/project/${projId}`, projId), "");
+
+  // RPC frameError inside HTTP 200 must be flagged as an error
+  const frameErrRaw = [
+    ")]}'",
+    "",
+    JSON.stringify([
+      ["wrb.fr", "pGCYOe", null, null, null, [3, null, "INVALID_ARGUMENT"], "generic"],
+    ]),
+  ].join("\n");
+  const parsedErr = { ok: true, httpStatus: 200, ...parseBatchExecuteResponse(frameErrRaw) };
+  assert.ok(getBatchExecuteRpcError(parsedErr, "pGCYOe"), "frameError must be reported");
+
+  // Clean wrb.fr response succeeds
+  const okRaw = [
+    ")]}'",
+    "",
+    JSON.stringify([
+      ["wrb.fr", "pGCYOe", JSON.stringify([[mediaId]]), null, null, null, "generic"],
+    ]),
+  ].join("\n");
+  const parsedOk = { ok: true, httpStatus: 200, ...parseBatchExecuteResponse(okRaw) };
+  assert.equal(getBatchExecuteRpcError(parsedOk, "pGCYOe"), null);
+
+  // Project media map extraction pairs opaque URLs with sibling UUIDs
+  const opaqueUrl = "https://lh3.googleusercontent.com/some-opaque-signed-image-token";
+  const projLoadRaw = [
+    ")]}'",
+    "",
+    JSON.stringify([
+      ["wrb.fr", "projRpc", JSON.stringify([[[projId, [mediaId, [opaqueUrl]]]]]), null, null, null, "generic"],
+    ]),
+  ].join("\n");
+  const urlMap = extractMediaIdMapFromBatchExecute(projLoadRaw, projId);
+  assert.equal(urlMap.get(opaqueUrl), mediaId);
 });

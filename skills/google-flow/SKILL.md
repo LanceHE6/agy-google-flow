@@ -4,8 +4,8 @@ description: >-
   Drive Google Flow (flow.google.com / labs.google/fx/tools/flow) via the
   standalone headless Playwright MCP server (google-flow_studio) with a
   side-pane MCP App workbench UI. Handles account & live credits sync, local
-  cookie import, image generation, Veo video generation, reference images, job
-  queue polling, and local gallery management.
+  cookie import, Nano Banana image generation, Omni/Veo video generation,
+  reference images, job queue polling, and local gallery management.
 ---
 
 # Google Flow Studio 工作流
@@ -32,8 +32,8 @@ description: >-
 ### 模型与面板共用工具
 - `open_studio({ focusJobId?, notice? })`：打开或刷新侧边栏工作台面板。
 - `flow_get_account_status({ refresh?, checkRecaptcha? })`：查询/刷新当前登录状态、Google 账号邮箱、实时剩余积分（`nzlxg`）、可用模型（`HTrJv`）、队列汇总与（可选）项目页 `recaptchaReady` 状态。
-- `flow_list_models({})`：返回支持的图片模型（如 `Nano Banana 2.1`、`Nano Banana 2 Lite`、`Nano Banana Pro`）与视频模型（如 `Veo 3.1 - Lite`、`Veo 3.1 - Fast`、`Veo 3.1 - Quality`、`Omni 1.2 Flash`、`Omni 1.1 Flash`）及其参数能力。
-- `flow_generate({ mode?, prompt, optimizedPrompt?, model?, aspectRatio?, count?, duration?, resolution?, referenceImagePath?, referenceImagePaths?, endFramePath?, projectId?, maxCredits?, autoTranslatePrompt?, wait?, waitTimeoutMs? })`：在调用前先校验本地参考图路径与视频画幅参数（`16:9` / `9:16`），创建队列任务并由无头 Playwright 驱动执行。
+- `flow_list_models({})`：返回支持的图片模型（`Nano Banana 3`、`Nano Banana 2.1`、`Nano Banana 2 Lite`，支持 14 种画幅比例、按模型支持 `1k`/`2k` 画质与 `low`/`medium`/`high` 思考深度）与视频模型（`Omni 1.2 Flash`、`Veo 3.1 - Lite`，支持 `frames`/`ingredients` 模式与按模型适配的分辨率/时长）。
+- `flow_generate({ mode?, videoMode?, prompt, optimizedPrompt?, model?, aspectRatio?, count?, duration?, resolution?, thinkingLevel?, referenceImagePath?, referenceImagePaths?, endFramePath?, projectId?, maxCredits?, autoTranslatePrompt?, wait?, waitTimeoutMs? })`：在调用前先校验本地参考图路径与视频画幅参数（`16:9` / `9:16`），创建队列任务并由无头 Playwright 驱动执行。
 - `flow_get_job({ jobId })`：查询任务最新进度（`queued` / `running` / `completed` / `failed` / `cancelled`）、阶段百分比与输出文件路径。
 - `flow_cancel_job({ jobId })`：取消排队中的任务，或中止正在运行的生图/生视频任务（含视频 `CK0Pk` 远端取消）。
 - `create_job` / `update_job` / `set_auth_status`：保留用于兼容手动或外部任务记录同步。
@@ -55,13 +55,14 @@ description: >-
    - 引导用户在本地已登录 Flow 的浏览器中导出 Cookie（支持 `Cookie-Editor` JSON、`Cookie:` 请求头或 `cookies.txt`），粘贴到侧边栏「账号 / Cookie」抽屉点击「导入并验证」。
    - 若此前曾用外部流程，也可在用户手动登录完成后调用 `set_auth_status` / `flow_get_account_status({ refresh: true })` 重新核验。
 
-### 2. 生图与 Veo 生视频（含 `[google-flow-action:generate]`）
+### 2. 图片生成与视频生成（含 `[google-flow-action:generate]`）
 1. **提示词处理**：
-   - 若用户要求中文转英文润色，或触发自侧边栏「AI 润色并生成」（`[google-flow-action:generate]`），保留核心主体与意图，将中文 `prompt` 润色为自然、细节丰富的英文 `optimizedPrompt`。
+   - 若用户要求中文转英文润色，或触发自 `[google-flow-action:generate]`，保留核心主体与意图，将中文 `prompt` 润色为自然、细节丰富的英文 `optimizedPrompt`。
 2. **提交生成**：
    - 直接调用 `flow_generate`（模型调用默认 `wait: true`、`waitTimeoutMs: 50000`）：
-     - 文生图 / 图生图示例：`mode: "image"`, `model: "Nano Banana 2.1"`, `aspectRatio: "16:9"`, `count: 1`, 可选 `referenceImagePaths`。
-     - Veo 生视频示例：`mode: "video"`, `model: "Veo 3.1 - Lite"`, `aspectRatio: "16:9"`（或 `"9:16"`）, `resolution: "720p"`, `duration: 8`, 可选 `referenceImagePaths`（首帧/参考图）与 `endFramePath`（尾帧）。
+     - 图片生成示例：`mode: "image"`, `model: "Nano Banana 3"`, `aspectRatio: "16:9"`, `resolution: "2k"`, `thinkingLevel: "medium"`, `count: 1`, 可选 `referenceImagePaths`。
+     - 视频生成示例（Omni 1.2 Flash）：`mode: "video"`, `videoMode: "frames"`（或 `"ingredients"`）, `model: "Omni 1.2 Flash"`, `aspectRatio: "16:9"`（或 `"9:16"`）, `resolution: "720p"`, `duration: 8`（3–15s）, 可选 `referenceImagePaths` 与 `endFramePath`。
+     - 视频生成示例（Veo 3.1）：`mode: "video"`, `videoMode: "frames"`, `model: "Veo 3.1 - Lite"`, `aspectRatio: "16:9"`, `count: 1`（无需传分辨率与时长）。
 3. **长耗时 Veo 视频的 `waitTimeoutMs` 轮询模式**：
    - 由于主机单次 MCP 工具调用通常有 ~60s 超时限制，当 `flow_generate` 在 `waitTimeoutMs`（默认 `50000` ms，最大可设 `600000` ms）内尚未渲染完成时，会**正常返回** `{ ok: true, timedOutWhileWaiting: true, job, state }`，而不是报错。
    - 收到 `timedOutWhileWaiting: true` 后，间隔几秒调用 `flow_get_job({ jobId: job.id })` 轮询进度，直到 `job.status` 变为 `"completed"`、`"failed"` 或 `"cancelled"`；若用户要求终止，则调用 `flow_cancel_job({ jobId: job.id })`。

@@ -76,8 +76,8 @@ test("legacy state.json migration preserves auth, settings, and jobs while mergi
   assert.equal(state.settings.defaultCount, 2);
   assert.equal(state.settings.autoTranslatePrompt, false);
   assert.equal(state.settings.proxyServer, "");
-  assert.equal(state.settings.defaultImageModel, "Nano Banana 2.1");
-  assert.equal(state.settings.defaultVideoModel, "Veo 3.1 - Lite");
+  assert.equal(state.settings.defaultImageModel, "Nano Banana 3");
+  assert.equal(state.settings.defaultVideoModel, "Omni 1.2 Flash");
   assert.equal(state.settings.defaultDuration, 8);
   assert.equal(state.settings.defaultResolution, "720p");
   assert.equal(state.settings.maxCreditsPerJob, null);
@@ -138,10 +138,16 @@ test("account, settings, models, and job lifecycle transitions work cleanly", (t
   const store = new FlowStore(dir);
 
   const models = store.listModels();
-  assert.equal(models.defaults.image, "Nano Banana 2.1");
-  assert.equal(models.defaults.video, "Veo 3.1 - Lite");
-  assert.ok(models.image.length >= 3);
-  assert.ok(models.video.length >= 5);
+  assert.equal(models.defaults.image, "Nano Banana 3");
+  assert.equal(models.defaults.video, "Omni 1.2 Flash");
+  assert.equal(models.image.length, 3);
+  assert.deepEqual(
+    models.video.map((m) => m.id),
+    ["Omni 1.2 Flash", "Veo 3.1 - Lite"]
+  );
+  assert.equal(models.image[0].aspectRatios.length, 14);
+  assert.deepEqual(models.image[0].resolutions, ["1k", "2k"]);
+  assert.deepEqual(models.image[0].thinkingLevels, ["low", "medium", "high"]);
   assert.deepEqual(listModels().defaults, models.defaults);
 
   store.updateAccount({
@@ -166,13 +172,13 @@ test("account, settings, models, and job lifecycle transitions work cleanly", (t
   const updatedState = store.updateSettings({
     proxyServer: " http://127.0.0.1:7890 ",
     maxCreditsPerJob: 60,
-    defaultVideoModel: "Veo 3.1 - Fast",
+    defaultVideoModel: "Veo 3.1 - Lite",
     defaultResolution: "360p",
     defaultDuration: 8,
   });
   assert.equal(updatedState.settings.proxyServer, "http://127.0.0.1:7890");
   assert.equal(updatedState.settings.maxCreditsPerJob, 60);
-  assert.equal(updatedState.settings.defaultVideoModel, "Veo 3.1 - Fast");
+  assert.equal(updatedState.settings.defaultVideoModel, "Veo 3.1 - Lite");
 
   const { job } = store.createJob({
     mode: "video",
@@ -182,7 +188,7 @@ test("account, settings, models, and job lifecycle transitions work cleanly", (t
     projectId: "proj-123",
   });
   assert.equal(job.status, "queued");
-  assert.equal(job.model, "Veo 3.1 - Fast");
+  assert.equal(job.model, "Veo 3.1 - Lite");
   assert.equal(job.referenceImagePath, "/tmp/start.png");
   assert.deepEqual(job.referenceImagePaths, ["/tmp/start.png", "/tmp/style.png"]);
   assert.equal(job.endFramePath, "/tmp/end.png");
@@ -622,4 +628,58 @@ test("saveUploadedReference validates payloads, extensions, sizes, and prevents 
     () => store.saveUploadedReference({ filename: "over10m.png", dataBase64: over10MiBB64 }),
     (err) => err instanceof FlowStoreError && err.code === "INVALID_ARGUMENT"
   );
+});
+
+test("FlowStore.selectProject creates projects and updates existing project title when explicit non-empty title is provided", (t) => {
+  const dir = makeTempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const store = new FlowStore(dir);
+
+  const s1 = store.selectProject("proj_alpha", "Initial Alpha");
+  assert.equal(s1.account.activeProjectId, "proj_alpha");
+  assert.equal(s1.account.activeProjectTitle, "Initial Alpha");
+  assert.deepEqual(s1.account.projects, [{ id: "proj_alpha", title: "Initial Alpha" }]);
+
+  // Empty title preserves existing title
+  const s2 = store.selectProject("proj_alpha", "");
+  assert.equal(s2.account.activeProjectTitle, "Initial Alpha");
+  assert.deepEqual(s2.account.projects, [{ id: "proj_alpha", title: "Initial Alpha" }]);
+
+  // Explicit non-empty title updates existing project entry and activeProjectTitle
+  const s3 = store.selectProject("proj_alpha", "Renamed Alpha");
+  assert.equal(s3.account.activeProjectTitle, "Renamed Alpha");
+  assert.deepEqual(s3.account.projects, [{ id: "proj_alpha", title: "Renamed Alpha" }]);
+
+  assert.throws(
+    () => store.selectProject("   ", "No ID"),
+    (err) => err instanceof FlowStoreError && err.code === "INVALID_ARGUMENT"
+  );
+});
+
+test("FlowStore.attachJobMediaId backfills IDs and deleteMedia keeps mediaIds aligned with outputs", (t) => {
+  const dir = makeTempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const store = new FlowStore(dir);
+  const f1 = path.join(dir, "outputs", "out1.png");
+  const f2 = path.join(dir, "outputs", "out2.png");
+  fs.mkdirSync(path.dirname(f1), { recursive: true });
+  fs.writeFileSync(f1, Buffer.from("img1"));
+  fs.writeFileSync(f2, Buffer.from("img2"));
+
+  const { job } = store.createJob({ mode: "image", prompt: "dual", count: 2 });
+  store.updateJob({ jobId: job.id, status: "completed", outputPaths: [f1, f2] });
+
+  assert.equal(store.attachJobMediaId(job.id, "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", 0), true);
+  assert.equal(store.attachJobMediaId(job.id, "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", 1), true);
+  assert.deepEqual(store.getJob(job.id).mediaIds, [
+    "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+    "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+  ]);
+
+  store.deleteMedia({ path: f1, jobId: job.id, deleteFile: true });
+  const remaining = store.getJob(job.id);
+  assert.equal(remaining.outputs.length, 1);
+  assert.deepEqual(remaining.mediaIds, ["bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"]);
 });

@@ -1,0 +1,271 @@
+export type AuthStatus = "unknown" | "logged_out" | "logged_in" | "needs_attention";
+
+export interface AuthState {
+  status: AuthStatus;
+  accountHint: string;
+  lastVerifiedAt: string | null;
+  notes: string;
+}
+
+export interface Project {
+  id: string;
+  title: string;
+}
+
+export interface AccountState {
+  email: string;
+  displayName: string;
+  avatarDataUrl?: string;
+  avatarRingDataUrl?: string;
+  credits: number | null;
+  creditsResetAt: string | null;
+  recaptchaReady: boolean | null;
+  activeProjectId: string;
+  activeProjectTitle?: string;
+  projects?: Project[];
+  lastSyncedAt: string | null;
+  lastError: string;
+}
+
+export type JobMode = "image" | "video";
+export type VideoMode = "frames" | "ingredients";
+export type ThinkingLevel = "low" | "medium" | "high";
+export type ImageResolution = "1k" | "2k";
+export type VideoResolution = "360p" | "720p";
+
+export interface StudioSettings {
+  flowUrl: string;
+  proxyServer: string;
+  defaultMode: JobMode;
+  defaultImageModel: string;
+  defaultVideoModel: string;
+  defaultAspectRatio: string;
+  defaultDuration: number;
+  defaultResolution: string;
+  defaultCount: number;
+  maxCreditsPerJob: number | null;
+  autoTranslatePrompt: boolean;
+  outputDir: string;
+}
+
+export type JobStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
+
+export interface JobProgress {
+  stage: string;
+  percent: number;
+  message: string;
+}
+
+export interface JobOutput {
+  path: string;
+  filename?: string;
+  mimeType?: string;
+  exists?: boolean;
+  bytes?: number;
+}
+
+export interface Job {
+  id: string;
+  mode: JobMode;
+  videoMode?: VideoMode | "";
+  prompt: string;
+  optimizedPrompt?: string;
+  model?: string;
+  aspectRatio?: string;
+  duration?: number;
+  resolution?: string;
+  thinkingLevel?: ThinkingLevel | "";
+  count?: number;
+  referenceImagePath?: string;
+  referenceImagePaths?: string[];
+  endFramePath?: string;
+  projectId?: string;
+  maxCredits?: number | null;
+  autoTranslatePrompt?: boolean;
+  status: JobStatus;
+  progress?: JobProgress;
+  creditsCost?: number;
+  mediaIds?: string[];
+  outputs?: JobOutput[];
+  error?: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface ModelOption {
+  id: string;
+  label: string;
+  name?: string;
+  displayName?: string;
+  mode?: JobMode;
+  isDefault?: boolean;
+  videoModes?: VideoMode[];
+  aspectRatios?: string[];
+  resolutions?: string[];
+  defaultResolution?: string;
+  thinkingLevels?: ThinkingLevel[];
+  defaultThinkingLevel?: ThinkingLevel;
+  durationControl?: "slider" | "tabs" | "none";
+  durations?: number[];
+  defaultDuration?: number;
+  maxCount?: number;
+  capabilities?: string[];
+}
+
+export interface ModelsState {
+  image?: Array<string | Partial<ModelOption>>;
+  video?: Array<string | Partial<ModelOption>>;
+  defaults?: {
+    image?: string;
+    video?: string;
+  };
+}
+
+export type StudioNotice =
+  | string
+  | {
+      text?: string;
+      isWarn?: boolean;
+    }
+  | null;
+
+export interface PluginInfo {
+  name?: string;
+  displayName?: string;
+  version: string;
+  repository?: string;
+  repoSlug?: string;
+  isGitRepo?: boolean;
+  gitBranch?: string;
+  localCommit?: string;
+  localCommitShort?: string;
+}
+
+export interface PluginUpdateResult {
+  ok?: boolean;
+  checkedAt?: string;
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  hasVersionUpdate?: boolean;
+  hasCommitUpdate?: boolean;
+  updateSource?: "release" | "branch";
+  defaultBranch?: string;
+  releaseUrl?: string;
+  releaseNotes?: string;
+  repository?: string;
+  isGitRepo?: boolean;
+  gitBranch?: string;
+  localCommitShort?: string;
+  remoteCommitShort?: string;
+  appliedMessage?: string;
+  needsReload?: boolean;
+}
+
+export interface StudioState {
+  auth: AuthState;
+  account: AccountState;
+  settings: StudioSettings;
+  jobs: Job[];
+  models: ModelsState | null;
+  pluginInfo?: PluginInfo | null;
+  outputDir: string;
+  dataDir?: string;
+  focusJobId?: string | null;
+  notice?: StudioNotice;
+}
+
+export type FilterView = "all" | "image" | "video" | "queue";
+
+export interface DraftState {
+  mode: JobMode;
+  videoMode: VideoMode;
+  prompt: string;
+  model: string;
+  aspectRatio: string;
+  count: string;
+  duration: string;
+  resolution: string;
+  imageResolution: ImageResolution;
+  thinkingLevel: ThinkingLevel;
+  refPathInput: string;
+  referenceImagePaths: string[];
+  endFramePath: string;
+  autoTranslatePrompt: boolean;
+}
+
+export interface DraftSettingsState {
+  proxyServer: string;
+  flowUrl: string;
+  outputDir: string;
+  defaultImageModel: string;
+  defaultVideoModel: string;
+}
+
+export interface DirShortcut {
+  label: string;
+  path: string;
+}
+
+export interface DirEntry {
+  name: string;
+  path: string;
+}
+
+export interface DirListing {
+  currentPath: string;
+  parentPath: string | null;
+  shortcuts: DirShortcut[];
+  directories: DirEntry[];
+}
+
+export interface DirBrowserState extends DirListing {
+  open: boolean;
+  loading: boolean;
+  autoSave: boolean;
+  mode: "outputDir" | "download";
+  downloadPaths: string[];
+  newFolderName: string;
+  error: string;
+}
+
+export interface MediaPreviewEntry {
+  loading?: boolean;
+  previewable: boolean;
+  dataUrl: string | null;
+  mimeType?: string;
+  size?: number;
+  reason?: string;
+  error?: string;
+}
+
+export interface SelectedMediaItem {
+  path: string;
+  jobId: string;
+}
+
+export interface LightboxMedia {
+  path: string;
+  filename: string;
+  mimeType: string;
+  jobId: string;
+  exists: boolean;
+}
+
+export type AlertLevel = "info" | "ok" | "warn" | "err";
+
+export interface ResolvedAlert {
+  text: string;
+  level: AlertLevel;
+  kind: "manual" | "notice" | "state";
+  sig?: string;
+}
+
+export interface ConfirmModalConfig {
+  title: string;
+  message: string;
+  confirmText?: string;
+  checkboxLabel?: string;
+  checkboxDefaultChecked?: boolean;
+  onConfirm: (checked?: boolean) => void | Promise<void>;
+}

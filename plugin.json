@@ -2,12 +2,13 @@
   "name": "google-flow",
   "displayName": "Google Flow Studio",
   "version": "1.0.0",
-  "description": "在 Antigravity 侧边栏直接操作 Google Flow：支持无头 Linux Playwright 自动化、实时账号与剩余积分查询、Cookie 导入/检测、文生图与 Veo 生视频、任务队列与本地画廊管理。",
+  "homepage": "https://github.com/LanceHE6/agy-google-flow",
+  "repository": "https://github.com/LanceHE6/agy-google-flow",
+  "description": "在 Antigravity 侧边栏直接操作 Google Flow：支持无头 Linux Playwright 自动化、实时账号与剩余积分查询、Cookie 导入/检测、Nano Banana 图片与 Omni/Veo 视频生成、任务队列与本地素材库管理。",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "打开 Google Flow 面板并检查账号与剩余积分",
-    "用 Google Flow 生成一张 16:9 赛博朋克雨夜概念图",
-    "用 Google Flow (Veo) 生成一段 16:9 镜头推进的日出云海视频",
-    "查看 Google Flow 当前可用的图片和视频模型"
+    "用 Nano Banana 3 生成一张 16:9 2K 赛博朋克雨夜概念图",
+    "用 Omni 1.2 Flash 生成一段 16:9 720p 镜头推进的日出云海视频"
   ]
 }

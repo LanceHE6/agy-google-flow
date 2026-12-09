@@ -2,23 +2,60 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as esbuild from "esbuild";
+import { compile, optimize } from "@tailwindcss/node";
+import { Scanner } from "@tailwindcss/oxide";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const distDir = path.join(__dirname, "dist");
+const srcDir = path.join(__dirname, "src");
 fs.mkdirSync(distDir, { recursive: true });
 
+// 1. Scan ui/src/**/*.{ts,tsx} for Tailwind utility candidates
+const scanner = new Scanner({
+  sources: [
+    {
+      base: srcDir,
+      pattern: "**/*.{ts,tsx}",
+      negated: false,
+    },
+  ],
+});
+const candidates = scanner.scan();
+
+// 2. Compile Tailwind v4 + tokens.css + app.css and minify
+const appCssPath = path.join(srcDir, "styles", "app.css");
+const appCssSource = fs.readFileSync(appCssPath, "utf8");
+
+const compiled = await compile(appCssSource, {
+  base: path.dirname(appCssPath),
+  from: appCssPath,
+  onDependency: () => {},
+});
+
+const rawCss = compiled.build(candidates);
+const optimizedCss = optimize(rawCss, {
+  file: appCssPath,
+  minify: true,
+});
+
+// 3. Bundle React + TypeScript entrypoint with esbuild
+const entryPath = path.join(srcDir, "main.tsx");
 const result = await esbuild.build({
-  entryPoints: [path.join(__dirname, "app.js")],
+  entryPoints: [entryPath],
   bundle: true,
   format: "iife",
   platform: "browser",
   target: ["es2020"],
   minify: true,
+  jsx: "automatic",
+  define: {
+    "process.env.NODE_ENV": '"production"',
+  },
   write: false,
 });
 
 const jsCode = result.outputFiles[0].text;
-const cssCode = fs.readFileSync(path.join(__dirname, "styles.css"), "utf8");
+const cssCode = optimizedCss.code;
 
 // Prevent accidental </script> or </style> termination inside inline bundle
 const safeJs = jsCode.replaceAll("</script>", "<\\/script>");

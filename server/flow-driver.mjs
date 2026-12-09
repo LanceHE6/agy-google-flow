@@ -4,6 +4,7 @@ import {
   FlowBrowserError,
   extractGenerationMedia,
   extractProjectsFromUpteDb,
+  extractUuidFromText,
   extractVideoStatusFromJwpduf,
   parseBatchExecuteResponse,
 } from "./browser.mjs";
@@ -13,6 +14,13 @@ const IMAGE_SUBMIT_RPCS = new Set(["ogiZ0b"]);
 const VIDEO_SUBMIT_RPCS = new Set(["YhhmEf", "eb1hJf", "nprQif", "MZZa6b"]);
 const VIDEO_POLL_INTERVAL_MS = 5000;
 const VIDEO_POLL_TIMEOUT_MS = 10 * 60 * 1000;
+
+function filterModeMediaUrls(urls, mode) {
+  const unique = [...new Set((urls || []).filter(Boolean))];
+  if (mode !== "video") return unique;
+  // Exclude Flow's /image/ thumbnail URLs when collecting video outputs
+  return unique.filter((u) => !/flow-content\.google\/image\//i.test(u));
+}
 
 function assertNotAborted(signal) {
   if (signal?.aborted) {
@@ -213,7 +221,17 @@ async function clickOverlayItem(overlayLocator, targetText) {
 
       // 3. Word-boundary contains fallback
       const contains = visible.find((v) => v.lower.includes(wantLower));
-      return contains ? contains.i : -1;
+      if (contains) return contains.i;
+
+      // 4. Model suffix fallback (e.g. "Omni 1.2 Flash" -> "Omni 1.2")
+      const strippedWant = wantLower.replace(/\s+flash$/i, "").trim();
+      if (strippedWant && strippedWant !== wantLower) {
+        const suffixMatch = visible.find(
+          (v) => v.lower === strippedWant || v.lower.startsWith(strippedWant)
+        );
+        if (suffixMatch) return suffixMatch.i;
+      }
+      return -1;
     }, target)
     .catch(() => -1);
 
@@ -292,13 +310,96 @@ async function closeSettingsOverlay(page) {
   }
 }
 
+async function setVideoDuration(page, settingsOverlay, durationSeconds) {
+  const raw = Number(durationSeconds);
+  if (!Number.isFinite(raw) || raw <= 0) return false;
+  const targetDur = Math.max(3, Math.min(15, Math.round(raw)));
+
+  // 1. Button / radio selection (e.g. Omni 1.1: 4s, 6s, 8s, 10s)
+  if (await clickOverlayItem(settingsOverlay, `${targetDur}s`)) {
+    return true;
+  }
+
+  // 2. Native range slider (e.g. Omni 1.2: <mat-slider><input type="range"> 3-15s)
+  const rangeInput = settingsOverlay.locator("input[type='range'], mat-slider input").first();
+  if ((await rangeInput.count().catch(() => 0)) > 0) {
+    await rangeInput.scrollIntoViewIfNeeded().catch(() => {});
+    const setResult = await rangeInput
+      .evaluate((el, val) => {
+        const min = Number.isFinite(Number(el.min)) && el.min !== "" ? Number(el.min) : 3;
+        const max = Number.isFinite(Number(el.max)) && el.max !== "" ? Number(el.max) : 15;
+        const clamped = Math.max(min, Math.min(max, val));
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+        if (setter) {
+          setter.call(el, String(clamped));
+        } else {
+          el.value = String(clamped);
+        }
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+        el.dispatchEvent(new Event("change", { bubbles: true }));
+        return { clamped, current: Number(el.value) };
+      }, targetDur)
+      .catch(() => null);
+
+    if (setResult && setResult.current === setResult.clamped) {
+      await page.waitForTimeout(150);
+      return true;
+    }
+
+    // Keyboard fallback if Angular ControlValueAccessor requires key steps
+    await rangeInput.focus().catch(() => {});
+    for (let step = 0; step < 30; step++) {
+      const cur = await rangeInput.evaluate((el) => Number(el.value)).catch(() => NaN);
+      const target = setResult?.clamped ?? targetDur;
+      if (!Number.isFinite(cur) || cur === target) {
+        await page.waitForTimeout(150);
+        return cur === target;
+      }
+      await page.keyboard.press(cur < target ? "ArrowRight" : "ArrowLeft").catch(() => {});
+      await page.waitForTimeout(40);
+    }
+    return true;
+  }
+
+  // 3. ARIA role="slider" fallback without <input type="range">
+  const ariaSlider = settingsOverlay.locator("[role='slider']").first();
+  if (await waitVisible(ariaSlider, 400)) {
+    await ariaSlider.scrollIntoViewIfNeeded().catch(() => {});
+    await ariaSlider.focus().catch(() => {});
+    for (let step = 0; step < 30; step++) {
+      const info = await ariaSlider
+        .evaluate((el) => ({
+          min: Number(el.getAttribute("aria-valuemin") ?? 3),
+          max: Number(el.getAttribute("aria-valuemax") ?? 15),
+          now: Number(el.getAttribute("aria-valuenow")),
+        }))
+        .catch(() => null);
+      if (!info || !Number.isFinite(info.now)) break;
+      const clamped = Math.max(
+        Number.isFinite(info.min) ? info.min : 3,
+        Math.min(Number.isFinite(info.max) ? info.max : 15, targetDur)
+      );
+      if (info.now === clamped) {
+        await page.waitForTimeout(150);
+        return true;
+      }
+      await page.keyboard.press(info.now < clamped ? "ArrowRight" : "ArrowLeft").catch(() => {});
+      await page.waitForTimeout(40);
+    }
+  }
+
+  return false;
+}
+
 async function readCreditQuoteFromOverlay(page) {
   const quoteText = await page
-    .locator("flow-credit-cost-label, .settings-credit-cost, .cdk-overlay-pane")
+    .locator("flow-credit-cost-label, .settings-credit-cost, .cdk-overlay-pane, flow-prompt-box")
     .allInnerTexts()
     .then((arr) => arr.join("\n"))
     .catch(() => "");
-  const match = quoteText.match(/Generating will use\s+(\d+)\s+credits?/i);
+  const match =
+    quoteText.match(/(?:Generating will use|will use|Uses|Cost:?)\s*(\d+)\s*credits?/i) ||
+    quoteText.match(/\b(\d+)\s*credits?\b/i);
   const quote = match ? Number(match[1]) : null;
   const warningVisible = await waitVisible(
     page.locator("button.prompt-warning-button, .credits-warning"),
@@ -310,13 +411,18 @@ async function readCreditQuoteFromOverlay(page) {
 async function uploadSingleFileViaTrigger(page, triggerLocator, filePath, signal) {
   assertNotAborted(signal);
 
+  const chipLocator = page.locator(
+    "flow-prompt-box img, flow-prompt-box .attachment-chip, flow-prompt-box [data-testid*='ingredient' i]"
+  );
+  const beforeChipCount = await chipLocator.count().catch(() => 0);
+
   const uploadRpcPromise = page
     .waitForResponse(
       (res) =>
         res.url().includes("batchexecute") &&
         res.request().method() === "POST" &&
-        (res.request().postData() || "").includes("maseQ"),
-      { timeout: 25000 }
+        (res.url().includes("maseQ") || (res.request().postData() || "").includes("maseQ")),
+      { timeout: 45000 }
     )
     .catch(() => null);
 
@@ -390,10 +496,7 @@ async function uploadSingleFileViaTrigger(page, triggerLocator, filePath, signal
   }
 
   await page.waitForTimeout(700);
-  const chipLocator = page.locator(
-    "flow-prompt-box img, flow-prompt-box .attachment-chip, flow-prompt-box [data-testid*='ingredient' i]"
-  );
-  if ((await chipLocator.count().catch(() => 0)) === 0) {
+  if ((await chipLocator.count().catch(() => 0)) <= beforeChipCount) {
     const addToPromptBtn = page
       .locator("button:has-text('Add to prompt'), button[aria-label*='Add to prompt' i]")
       .first();
@@ -402,12 +505,39 @@ async function uploadSingleFileViaTrigger(page, triggerLocator, filePath, signal
       await page.waitForTimeout(500);
     }
   }
-  await chipLocator.first().waitFor({ state: "visible", timeout: 4000 }).catch(() => {});
+  if ((await chipLocator.count().catch(() => 0)) <= beforeChipCount) {
+    // Flow's Assets Picker drawer highlights the newly uploaded asset as `button.asset-item.asset-item-active`
+    // and requires clicking it to attach to flow-prompt-box.
+    const activeAssetBtn = page
+      .locator(".cdk-overlay-pane button.asset-item.asset-item-active, .cdk-overlay-pane button.asset-item")
+      .first();
+    if (await waitVisible(activeAssetBtn, 2500)) {
+      await activeAssetBtn.click({ timeout: 3000 }).catch(() => {});
+      await page.waitForTimeout(500);
+    }
+  }
+  await page
+    .waitForFunction(
+      (prevCount) => {
+        const els = document.querySelectorAll(
+          "flow-prompt-box img, flow-prompt-box .attachment-chip, flow-prompt-box [data-testid*='ingredient' i]"
+        );
+        return els.length > prevCount;
+      },
+      beforeChipCount,
+      { timeout: 6000 }
+    )
+    .catch(() => {});
 }
 
-async function uploadReferenceFiles(page, { mode, referenceImagePaths, endFramePath, signal }) {
+async function uploadReferenceFiles(
+  page,
+  { mode, videoMode, referenceImagePaths, endFramePath, signal }
+) {
   const isFramesMode =
-    mode === "video" && (Boolean(endFramePath) || referenceImagePaths.length === 1);
+    mode === "video" &&
+    (Boolean(endFramePath) ||
+      (videoMode ? videoMode === "frames" : referenceImagePaths.length === 1));
 
   if (isFramesMode) {
     if (referenceImagePaths[0]) {
@@ -481,20 +611,22 @@ async function resolveVideoUrlsWithHover(page, previousUrlsSet, previousThumbsSe
     if (thumbSrc && previousThumbsSet.has(thumbSrc)) {
       continue;
     }
+    await tile.scrollIntoViewIfNeeded().catch(() => {});
     if (await tile.isVisible().catch(() => false)) {
       await tile.hover({ timeout: 2000 }).catch(() => {});
       await page.waitForTimeout(800);
       const vidSrc = await tile
-        .locator("video, video source")
-        .first()
-        .evaluate((el) => {
-          const raw = el.currentSrc || el.src || el.getAttribute("src") || "";
-          if (!raw) return "";
-          try {
-            return new URL(raw, location.href).href;
-          } catch {
-            return raw;
+        .evaluate((root) => {
+          for (const el of root.querySelectorAll("video, source")) {
+            const raw = el.currentSrc || el.src || el.getAttribute("src") || "";
+            if (!raw || raw.startsWith("blob:")) continue;
+            try {
+              return new URL(raw, location.href).href;
+            } catch {
+              return raw;
+            }
           }
+          return "";
         })
         .catch(() => "");
       if (vidSrc && !previousUrlsSet.has(vidSrc)) {
@@ -702,7 +834,9 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
         await clickOverlayItem(settingsOverlay, "Video");
         await page.waitForTimeout(250);
         const useIngredients =
-          validated.referenceImagePaths.length > 1 && !validated.endFramePath;
+          !validated.endFramePath &&
+          (job.videoMode === "ingredients" ||
+            (!job.videoMode && validated.referenceImagePaths.length > 1));
         await clickOverlayItem(settingsOverlay, useIngredients ? "Ingredients" : "Frames");
         await page.waitForTimeout(200);
 
@@ -710,18 +844,35 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
           await selectDropdownOption(
             page,
             settingsOverlay,
-            "button[aria-label='Select model family']",
+            "button[aria-label='Select model family'], button[aria-label*='model' i]",
             job.model
           );
         }
         if (job.aspectRatio) {
-          await clickOverlayItem(settingsOverlay, job.aspectRatio);
+          const arClicked = await clickOverlayItem(settingsOverlay, job.aspectRatio);
+          if (!arClicked) {
+            await selectDropdownOption(
+              page,
+              settingsOverlay,
+              "button[aria-label^='Aspect ratio']",
+              job.aspectRatio
+            );
+          }
         }
-        if (job.resolution) {
-          await clickOverlayItem(settingsOverlay, job.resolution);
+        const modelSupportsVideoControls = /omni\s*1\./i.test(job.model || "");
+        if (modelSupportsVideoControls && job.resolution) {
+          const resClicked = await clickOverlayItem(settingsOverlay, job.resolution);
+          if (!resClicked) {
+            await selectDropdownOption(
+              page,
+              settingsOverlay,
+              "button[aria-label*='resolution' i]",
+              job.resolution
+            );
+          }
         }
-        if (job.duration) {
-          await clickOverlayItem(settingsOverlay, `${job.duration}s`);
+        if (modelSupportsVideoControls && job.duration) {
+          await setVideoDuration(page, settingsOverlay, job.duration);
         }
         if (job.count) {
           await clickOverlayItem(settingsOverlay, `x${job.count}`);
@@ -733,17 +884,28 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
           await selectDropdownOption(
             page,
             settingsOverlay,
-            "button[aria-label='Select model family']",
+            "button[aria-label='Select model family'], button[aria-label*='model' i]",
             job.model
           );
         }
         if (job.aspectRatio) {
-          await selectDropdownOption(
+          const arSelected = await selectDropdownOption(
             page,
             settingsOverlay,
             "button[aria-label^='Aspect ratio']",
             job.aspectRatio
           );
+          if (!arSelected) {
+            await clickOverlayItem(settingsOverlay, job.aspectRatio);
+          }
+        }
+        if (/nano\s*banana\s*3/i.test(job.model || "") && job.resolution) {
+          await clickOverlayItem(settingsOverlay, job.resolution);
+        }
+        if (/nano\s*banana\s*(3|2\.1)/i.test(job.model || "") && job.thinkingLevel) {
+          const thinkingLabel =
+            job.thinkingLevel.charAt(0).toUpperCase() + job.thinkingLevel.slice(1).toLowerCase();
+          await clickOverlayItem(settingsOverlay, thinkingLabel);
         }
         if (job.count) {
           await clickOverlayItem(settingsOverlay, `x${job.count}`);
@@ -807,10 +969,12 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
       updateProgress("uploading", 35, `正在上传 ${totalFiles} 张参考图…`);
       await uploadReferenceFiles(page, {
         mode: job.mode,
+        videoMode: job.videoMode,
         referenceImagePaths: validated.referenceImagePaths,
         endFramePath: validated.endFramePath,
         signal,
       });
+      await dismissOverlays(page);
     }
 
     assertNotAborted(signal);
@@ -837,6 +1001,39 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
 
     const targetRpcSet = job.mode === "video" ? VIDEO_SUBMIT_RPCS : IMAGE_SUBMIT_RPCS;
     let capturedSubmitResponse = null;
+    const observedPollMediaIds = new Set();
+    const UUID_GLOBAL_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
+    const onFlowRequest = (req) => {
+      try {
+        if (req.method() !== "POST" || !req.url().includes("batchexecute")) return;
+        const url = req.url();
+        const postData = req.postData() || "";
+        if (
+          !url.includes("jwpduf") &&
+          !postData.includes("jwpduf") &&
+          !url.includes("as29s") &&
+          !postData.includes("as29s")
+        ) {
+          return;
+        }
+        let decoded = postData;
+        try {
+          decoded = decodeURIComponent(postData);
+        } catch {
+          // keep raw
+        }
+        const matches = decoded.match(UUID_GLOBAL_RE) || [];
+        for (const id of matches) {
+          if (id && id !== projectId) {
+            observedPollMediaIds.add(id);
+          }
+        }
+      } catch {
+        // non-fatal
+      }
+    };
+    page.on("request", onFlowRequest);
+    try {
 
     const submitPromise = page
       .waitForResponse(
@@ -865,17 +1062,36 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
     const startBtn = page
       .locator("button[aria-label='Start generation']:visible, button[aria-label*='Generate' i]:visible")
       .first();
-    await startBtn.waitFor({ state: "visible", timeout: 5000 });
+    await startBtn.waitFor({ state: "visible", timeout: 8000 });
     await page
       .waitForFunction(
         (el) => el && !el.disabled && el.getAttribute("aria-disabled") !== "true",
         await startBtn.elementHandle(),
-        { timeout: 5000 }
+        { timeout: 15000 }
       )
       .catch(() => {});
 
-    await startBtn.click({ timeout: 3000 });
-    capturedSubmitResponse = await submitPromise;
+    await startBtn.click({ timeout: 8000 });
+    if (signal) {
+      let onAbort = null;
+      const abortRace = new Promise((_, reject) => {
+        if (signal.aborted) {
+          reject(new FlowBrowserError("CANCELLED", "任务已取消"));
+          return;
+        }
+        onAbort = () => reject(new FlowBrowserError("CANCELLED", "任务已取消"));
+        signal.addEventListener("abort", onAbort, { once: true });
+      });
+      try {
+        capturedSubmitResponse = await Promise.race([submitPromise, abortRace]);
+      } finally {
+        if (onAbort) {
+          signal.removeEventListener("abort", onAbort);
+        }
+      }
+    } else {
+      capturedSubmitResponse = await submitPromise;
+    }
     assertNotAborted(signal);
 
     if (!capturedSubmitResponse) {
@@ -921,8 +1137,8 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
         }
       }
     }
-    mediaIds = [...new Set(mediaIds)];
-    mediaUrls = [...new Set(mediaUrls)];
+    mediaIds = [...new Set(mediaIds)].filter((id) => id && id !== projectId);
+    mediaUrls = filterModeMediaUrls(mediaUrls, job.mode);
 
     if (store.getJob(job.id) && mediaIds.length > 0) {
       store.updateJob({ jobId: job.id, mediaIds });
@@ -930,11 +1146,28 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
 
     // Step 6: Video polling via jwpduf + DOM hover fallback (supports Veo & Omni models)
     if (job.mode === "video" && mediaUrls.length === 0) {
+      const targetVideoCount = Math.max(1, Number(job.count || 1));
       updateProgress("generating", 60, "视频正在队列渲染中…");
       const deadline = Date.now() + VIDEO_POLL_TIMEOUT_MS;
       let pollCount = 0;
 
+      if (job.mode === "video") {
+        // Merge any mediaIds observed from Flow's own jwpduf poll requests (immune to CDP res.text() failures)
+        if (mediaIds.length === 0 && observedPollMediaIds.size > 0) {
+          mediaIds = [...observedPollMediaIds];
+          if (store.getJob(job.id)) {
+            store.updateJob({ jobId: job.id, mediaIds });
+          }
+        }
+      }
+
       while (Date.now() < deadline) {
+        if (mediaIds.length === 0 && observedPollMediaIds.size > 0) {
+          mediaIds = [...observedPollMediaIds];
+          if (store.getJob(job.id)) {
+            store.updateJob({ jobId: job.id, mediaIds });
+          }
+        }
         if (signal?.aborted) {
           if (mediaIds.length > 0) {
             await browserMgr
@@ -983,22 +1216,54 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
               if (vErr) {
                 throw new FlowBrowserError(vErr.code, vErr.message);
               }
-              if (vStat.failed) {
-                throw new FlowBrowserError("POLICY_BLOCKED", "视频生成失败或被策略拒绝。");
+              if (vStat.urls.length > 0) {
+                mediaUrls = filterModeMediaUrls([...mediaUrls, ...vStat.urls], "video");
               }
-              if (vStat.done && vStat.urls.length > 0) {
-                mediaUrls.push(...vStat.urls);
-                break;
+              if (vStat.failed && mediaUrls.length === 0) {
+                throw new FlowBrowserError("POLICY_BLOCKED", "视频生成失败或被策略拒绝。");
               }
             }
           }
+
+          // Query as29s directly for each mediaId on every poll (fast in-page fetch; returns flow-content.google/video/<id> as soon as rendering finishes)
+          if (mediaUrls.length < targetVideoCount) {
+            for (const id of mediaIds) {
+              const mediaRes = await browserMgr
+                .callBatchExecute(page, "as29s", [id], { sourcePath: `/project/${projectId}` })
+                .catch(() => null);
+              if (mediaRes) {
+                const mediaErr = classifyPublicError(mediaRes.errors, mediaRes.rawText);
+                if (mediaErr) {
+                  if (mediaErr.code === "CAPTCHA_OR_CHALLENGE") {
+                    store.setAuthStatus({ status: "needs_attention", notes: mediaErr.message });
+                  }
+                  throw new FlowBrowserError(mediaErr.code, mediaErr.message);
+                }
+                if (mediaRes.rpcResult?.data) {
+                  const ex = extractGenerationMedia(mediaRes.rpcResult.data);
+                  const vidUrls = filterModeMediaUrls(ex.urls, "video");
+                  if (vidUrls.length > 0) {
+                    mediaUrls = [...new Set([...mediaUrls, ...vidUrls])];
+                  }
+                }
+              }
+            }
+          }
+
+          if (mediaUrls.length >= targetVideoCount) {
+            break;
+          }
         }
 
-        // Also check DOM tiles with hover fallback (essential when model omits UUID mediaId)
-        const hoverUrls = await resolveVideoUrlsWithHover(page, existingDomUrls, existingVideoThumbs);
-        if (hoverUrls.length > 0) {
-          mediaUrls.push(...hoverUrls);
-          break;
+        // Only run DOM hover fallback when we don't have mediaIds yet (avoids 25s/poll hover overhead)
+        if (mediaIds.length === 0) {
+          const hoverUrls = await resolveVideoUrlsWithHover(page, existingDomUrls, existingVideoThumbs);
+          if (hoverUrls.length > 0) {
+            mediaUrls = filterModeMediaUrls([...mediaUrls, ...hoverUrls], "video");
+            if (mediaUrls.length >= targetVideoCount) {
+              break;
+            }
+          }
         }
       }
 
@@ -1007,9 +1272,18 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
           const mediaRes = await browserMgr
             .callBatchExecute(page, "as29s", [id], { sourcePath: `/project/${projectId}` })
             .catch(() => null);
-          if (mediaRes?.rpcResult?.data) {
-            const ex = extractGenerationMedia(mediaRes.rpcResult.data);
-            mediaUrls.push(...ex.urls);
+          if (mediaRes) {
+            const mediaErr = classifyPublicError(mediaRes.errors, mediaRes.rawText);
+            if (mediaErr) {
+              if (mediaErr.code === "CAPTCHA_OR_CHALLENGE") {
+                store.setAuthStatus({ status: "needs_attention", notes: mediaErr.message });
+              }
+              throw new FlowBrowserError(mediaErr.code, mediaErr.message);
+            }
+            if (mediaRes.rpcResult?.data) {
+              const ex = extractGenerationMedia(mediaRes.rpcResult.data);
+              mediaUrls.push(...ex.urls);
+            }
           }
         }
         if (mediaUrls.length === 0) {
@@ -1042,9 +1316,18 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
           const mediaRes = await browserMgr
             .callBatchExecute(page, "as29s", [id], { sourcePath: `/project/${projectId}` })
             .catch(() => null);
-          if (mediaRes?.rpcResult?.data) {
-            const ex = extractGenerationMedia(mediaRes.rpcResult.data);
-            mediaUrls.push(...ex.urls);
+          if (mediaRes) {
+            const mediaErr = classifyPublicError(mediaRes.errors, mediaRes.rawText);
+            if (mediaErr) {
+              if (mediaErr.code === "CAPTCHA_OR_CHALLENGE") {
+                store.setAuthStatus({ status: "needs_attention", notes: mediaErr.message });
+              }
+              throw new FlowBrowserError(mediaErr.code, mediaErr.message);
+            }
+            if (mediaRes.rpcResult?.data) {
+              const ex = extractGenerationMedia(mediaRes.rpcResult.data);
+              mediaUrls.push(...ex.urls);
+            }
           }
         }
 
@@ -1114,34 +1397,74 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
     fs.mkdirSync(outputDir, { recursive: true });
     const outputPaths = [];
 
-    for (let idx = 0; idx < mediaUrls.length; idx++) {
-      assertNotAborted(signal);
-      const url = mediaUrls[idx];
-      const resp = await browserMgr.downloadMedia(page, url, { timeoutMs: 90000, retries: 2 });
-      if (!resp.ok) {
-        throw new FlowBrowserError(
-          "DOWNLOAD_FAILED",
-          `媒体下载返回 HTTP ${resp.status}`
-        );
-      }
-      const headers = resp.headers || {};
-      const contentType = headers["content-type"] || "";
-      if (job.mode === "video" && contentType && !contentType.toLowerCase().includes("video/")) {
-        throw new FlowBrowserError(
-          "DOWNLOAD_FAILED",
-          `视频下载返回非视频 MIME 类型: ${contentType}`
-        );
-      }
-      const body = resp.body;
-      if (!body || body.length === 0) {
-        throw new FlowBrowserError("DOWNLOAD_FAILED", "下载到的媒体文件内容为空。");
-      }
+    try {
+      for (let idx = 0; idx < mediaUrls.length; idx++) {
+        assertNotAborted(signal);
+        const url = mediaUrls[idx];
+        const resp = await browserMgr.downloadMedia(page, url, { timeoutMs: 90000, retries: 2 });
+        assertNotAborted(signal);
+        if (!resp.ok) {
+          throw new FlowBrowserError(
+            "DOWNLOAD_FAILED",
+            `媒体下载返回 HTTP ${resp.status}`
+          );
+        }
+        const headers = resp.headers || {};
+        const contentType = headers["content-type"] || "";
+        const ctLower = contentType.toLowerCase();
+        if (ctLower.includes("text/html") || ctLower.includes("application/json")) {
+          throw new FlowBrowserError(
+            "DOWNLOAD_FAILED",
+            `媒体下载返回无效内容类型: ${contentType}`
+          );
+        }
+        if (job.mode === "video" && contentType && !ctLower.includes("video/")) {
+          throw new FlowBrowserError(
+            "DOWNLOAD_FAILED",
+            `视频下载返回非视频 MIME 类型: ${contentType}`
+          );
+        }
+        const body = resp.body;
+        if (!body || body.length === 0) {
+          throw new FlowBrowserError("DOWNLOAD_FAILED", "下载到的媒体文件内容为空。");
+        }
 
-      const ext = extFromContentType(contentType, job.mode);
-      const filename = `${job.id}_${idx + 1}${ext}`;
-      const destPath = path.join(outputDir, filename);
-      fs.writeFileSync(destPath, body);
-      outputPaths.push(destPath);
+        const ext = extFromContentType(contentType, job.mode);
+        const filename = `${job.id}_${idx + 1}${ext}`;
+        const destPath = path.join(outputDir, filename);
+        fs.writeFileSync(destPath, body);
+        outputPaths.push(destPath);
+      }
+    } catch (err) {
+      for (const p of outputPaths) {
+        try {
+          if (fs.existsSync(p)) fs.unlinkSync(p);
+        } catch {
+          // ignore partial file cleanup failure
+        }
+      }
+      throw err;
+    }
+
+    // Finalize 1-to-1 mediaIds aligned with mediaUrls whenever URLs contain Flow media UUIDs
+    const urlDerivedIds = mediaUrls.map((u) => extractUuidFromText(u, projectId));
+    if (
+      urlDerivedIds.length > 0 &&
+      urlDerivedIds.length === outputPaths.length &&
+      urlDerivedIds.every(Boolean)
+    ) {
+      mediaIds = urlDerivedIds;
+    } else {
+      mediaIds = [
+        ...new Set([
+          ...urlDerivedIds.filter(Boolean),
+          ...mediaIds,
+          ...observedPollMediaIds,
+        ]),
+      ].filter((id) => id && id !== projectId);
+    }
+    if (store.getJob(job.id) && mediaIds.length > 0) {
+      store.updateJob({ jobId: job.id, mediaIds });
     }
 
     return {
@@ -1150,5 +1473,8 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
       creditsCost: estimatedCreditsCost,
       projectId,
     };
+    } finally {
+      page.off("request", onFlowRequest);
+    }
   });
 }

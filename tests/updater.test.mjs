@@ -1,0 +1,212 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {
+  applyPluginUpdate,
+  checkPluginUpdate,
+  compareSemver,
+  getPluginInfo,
+  parseGithubRepo,
+} from "../server/updater.mjs";
+import { FlowStoreError } from "../server/store.mjs";
+
+function makeTempDir(prefix = "flow-updater-test-") {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+test("parseGithubRepo and compareSemver parse repo URLs and semver strings accurately", () => {
+  assert.deepEqual(parseGithubRepo("https://github.com/LanceHE6/agy-google-flow"), {
+    owner: "LanceHE6",
+    repo: "agy-google-flow",
+    slug: "LanceHE6/agy-google-flow",
+    url: "https://github.com/LanceHE6/agy-google-flow",
+  });
+  assert.deepEqual(
+    parseGithubRepo({ type: "git", url: "git+https://github.com/LanceHE6/agy-google-flow.git" }),
+    {
+      owner: "LanceHE6",
+      repo: "agy-google-flow",
+      slug: "LanceHE6/agy-google-flow",
+      url: "https://github.com/LanceHE6/agy-google-flow",
+    }
+  );
+  assert.equal(parseGithubRepo("https://example.com/not-github"), null);
+
+  assert.equal(compareSemver("v1.2.0", "1.1.9"), 1);
+  assert.equal(compareSemver("1.0.0", "v1.0.0"), 0);
+  assert.equal(compareSemver("1.0.1", "1.0.2"), -1);
+});
+
+test("checkPluginUpdate detects GitHub Release updates and falls back to branch plugin.json", async (t) => {
+  const dir = makeTempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  fs.writeFileSync(
+    path.join(dir, "plugin.json"),
+    JSON.stringify({
+      name: "google-flow",
+      version: "1.0.0",
+      repository: "https://github.com/LanceHE6/agy-google-flow",
+    })
+  );
+  fs.mkdirSync(path.join(dir, ".git"));
+
+  const fakeExec = async (_cmd, args) => {
+    if (args.includes("--abbrev-ref")) return { stdout: "main", stderr: "" };
+    if (args.includes("HEAD")) return { stdout: "1111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", stderr: "" };
+    return { stdout: "", stderr: "" };
+  };
+
+  // Case 1: GitHub Release v1.1.0 available
+  const releaseCheck = await checkPluginUpdate({
+    pluginDir: dir,
+    execCmd: fakeExec,
+    fetchJson: async (url) => {
+      if (url.endsWith("/repos/LanceHE6/agy-google-flow")) {
+        return { ok: true, status: 200, data: { default_branch: "main" } };
+      }
+      if (url.endsWith("/releases/latest")) {
+        return {
+          ok: true,
+          status: 200,
+          data: {
+            tag_name: "v1.1.0",
+            html_url: "https://github.com/LanceHE6/agy-google-flow/releases/tag/v1.1.0",
+            body: "修复远端删除并精简视频模型",
+          },
+        };
+      }
+      if (url.endsWith("/plugin.json")) {
+        return { ok: true, status: 200, data: { version: "1.1.0" } };
+      }
+      if (url.includes("/commits/main")) {
+        return {
+          ok: true,
+          status: 200,
+          data: { sha: "2222222bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", commit: { message: "release 1.1.0" } },
+        };
+      }
+      return { ok: false, status: 404, data: null };
+    },
+  });
+
+  assert.equal(releaseCheck.hasUpdate, true);
+  assert.equal(releaseCheck.latestVersion, "1.1.0");
+  assert.equal(releaseCheck.updateSource, "release");
+  assert.equal(releaseCheck.releaseNotes, "修复远端删除并精简视频模型");
+
+  // Case 2: No release (404), same version, same commit -> up to date
+  const upToDate = await checkPluginUpdate({
+    pluginDir: dir,
+    execCmd: fakeExec,
+    fetchJson: async (url) => {
+      if (url.endsWith("/repos/LanceHE6/agy-google-flow")) {
+        return { ok: true, status: 200, data: { default_branch: "main" } };
+      }
+      if (url.endsWith("/releases/latest")) {
+        return { ok: false, status: 404, data: null };
+      }
+      if (url.endsWith("/plugin.json")) {
+        return { ok: true, status: 200, data: { version: "1.0.0" } };
+      }
+      if (url.includes("/commits/main")) {
+        return {
+          ok: true,
+          status: 200,
+          data: { sha: "1111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", commit: { message: "init" } },
+        };
+      }
+      return { ok: false, status: 404, data: null };
+    },
+  });
+
+  assert.equal(upToDate.hasUpdate, false);
+  assert.equal(upToDate.latestVersion, "1.0.0");
+});
+
+test("applyPluginUpdate refuses non-git or dirty worktrees and fast-forward pulls clean repos", async (t) => {
+  const dir = makeTempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  fs.writeFileSync(
+    path.join(dir, "plugin.json"),
+    JSON.stringify({
+      name: "google-flow",
+      version: "1.0.0",
+      repository: "https://github.com/LanceHE6/agy-google-flow",
+    })
+  );
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "x", version: "1.0.0" }));
+
+  // 1. Not a git repo
+  await assert.rejects(
+    () => applyPluginUpdate({ pluginDir: dir }),
+    (err) => err instanceof FlowStoreError && err.code === "NOT_GIT_REPO"
+  );
+
+  // 2. Dirty git repo rejected
+  fs.mkdirSync(path.join(dir, ".git"));
+  fs.mkdirSync(path.join(dir, "node_modules"));
+  await assert.rejects(
+    () =>
+      applyPluginUpdate({
+        pluginDir: dir,
+        execCmd: async (_cmd, args) => {
+          if (args[0] === "status") return { stdout: " M server/index.mjs", stderr: "" };
+          return { stdout: "main", stderr: "" };
+        },
+      }),
+    (err) => err instanceof FlowStoreError && err.code === "DIRTY_WORKTREE"
+  );
+
+  // 3. Clean fast-forward pull updates version and triggers npm install when package.json changes
+  let pulled = false;
+  const commands = [];
+  const res = await applyPluginUpdate({
+    pluginDir: dir,
+    execCmd: async (cmd, args) => {
+      commands.push([cmd, ...args]);
+      if (args[0] === "status") return { stdout: "", stderr: "" };
+      if (args[0] === "remote") return { stdout: "origin", stderr: "" };
+      if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: "main", stderr: "" };
+      if (args[0] === "rev-parse" && args[1] === "HEAD") {
+        return {
+          stdout: pulled
+            ? "bbbbbbb222222222222222222222222222222222"
+            : "aaaaaaa111111111111111111111111111111111",
+          stderr: "",
+        };
+      }
+      if (args[0] === "pull") {
+        pulled = true;
+        fs.writeFileSync(
+          path.join(dir, "plugin.json"),
+          JSON.stringify({
+            name: "google-flow",
+            version: "1.2.0",
+            repository: "https://github.com/LanceHE6/agy-google-flow",
+          })
+        );
+        fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "x", version: "1.2.0" }));
+        return { stdout: "Fast-forward", stderr: "" };
+      }
+      return { stdout: "", stderr: "" };
+    },
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(res.updated, true);
+  assert.equal(res.previousVersion, "1.0.0");
+  assert.equal(res.currentVersion, "1.2.0");
+  assert.equal(res.dependenciesUpdated, true);
+  assert.equal(res.needsReload, true);
+  assert.ok(commands.some((c) => c[0] === "git" && c[1] === "pull" && c[2] === "--ff-only"));
+  assert.ok(commands.some((c) => c[0].startsWith("npm") && c[1] === "install" && c[2] === "--omit=dev"));
+
+  const info = await getPluginInfo(dir, {
+    execCmd: async (_c, args) => ({ stdout: args.includes("HEAD") ? "bbbbbbb222" : "main", stderr: "" }),
+  });
+  assert.equal(info.version, "1.2.0");
+});

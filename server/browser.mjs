@@ -19,8 +19,13 @@ export function sanitizeErrorMessage(msg = "") {
   }
   text = text
     .replace(/(cookie|authorization|x-goog-api-key)\s*:\s*[^\r\n]+/gi, "$1: [REDACTED]")
-    .replace(/\b(__Secure-[A-Z0-9_-]+|OSID|SID|HSID|SSID|APISID|SAPISID|SIDCC|NID)=[^;\s]+/gi, "$1=[REDACTED]");
-  return text.slice(0, 400).trim() || "请求失败";
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]")
+    .replace(
+      /\b(__Host-[A-Z0-9_-]+|__Secure-[A-Z0-9_-]+|OSID|SID|HSID|SSID|APISID|SAPISID|SIDCC|NID|1PSID|3PSID)=[^;\s]+/gi,
+      "$1=[REDACTED]"
+    )
+    .replace(/([?&](?:at|key|token|access_token)=)[^&\s]+/gi, "$1[REDACTED]");
+  return text.slice(0, 600).trim() || "请求失败";
 }
 
 export class FlowBrowserError extends Error {
@@ -260,6 +265,105 @@ export function extractCreditsFromNzlxg(data) {
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const UUID_GLOBAL_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
+
+export function extractUuidFromText(text, excludeId = "") {
+  const excluded = String(excludeId || "").trim().toLowerCase();
+  const matches = String(text || "").match(UUID_GLOBAL_RE) || [];
+  for (const m of matches) {
+    if (m.toLowerCase() !== excluded) {
+      return m;
+    }
+  }
+  return "";
+}
+
+export function getBatchExecuteRpcError(res, rpcId = "") {
+  if (!res) return "远端 RPC 未返回响应";
+  if (res.ok === false || (typeof res.httpStatus === "number" && res.httpStatus >= 400)) {
+    return `HTTP ${res.httpStatus || "ERROR"}`;
+  }
+  if (Array.isArray(res.errors) && res.errors.length > 0) {
+    return res.errors.join(", ");
+  }
+  const erFrame = Array.isArray(res.frames)
+    ? res.frames.find((f) => f && f.type === "er" && (!rpcId || !f.rpcId || f.rpcId === rpcId))
+    : null;
+  if (erFrame) {
+    const detail = Array.isArray(erFrame.frameError)
+      ? JSON.stringify(erFrame.frameError)
+      : String(erFrame.frameError || "RPC_ERROR");
+    return `RPC 错误 (${erFrame.rpcId || rpcId || "unknown"}): ${detail}`;
+  }
+  const targetFrame = (rpcId && res.byRpcId?.[rpcId]) || res.rpcResult || null;
+  if (targetFrame && targetFrame.frameError !== null && targetFrame.frameError !== undefined) {
+    const detail =
+      typeof targetFrame.frameError === "string"
+        ? targetFrame.frameError
+        : JSON.stringify(targetFrame.frameError);
+    return `RPC 帧错误 (${targetFrame.rpcId || rpcId || "unknown"}): ${detail}`;
+  }
+  if (rpcId && Array.isArray(res.frames) && res.frames.length > 0 && !res.byRpcId?.[rpcId]) {
+    return `响应中缺少目标 RPC (${rpcId}) 确认帧`;
+  }
+  return null;
+}
+
+export function extractMediaIdMapFromBatchExecute(rawText, projectId = "") {
+  const map = new Map();
+  const excluded = String(projectId || "").trim().toLowerCase();
+  const parsed = parseBatchExecuteResponse(rawText);
+
+  const walk = (node, nearestUuid = "") => {
+    if (!node) return;
+    if (typeof node === "string") {
+      if (FLOW_MEDIA_URL_RE.test(node)) {
+        const ownUuid = extractUuidFromText(node, excluded);
+        const id = ownUuid || nearestUuid;
+        if (id) {
+          map.set(normalizeMediaUrlForSyncKey(node), id);
+        }
+      }
+      return;
+    }
+    if (Array.isArray(node)) {
+      let localUuid = nearestUuid;
+      for (const item of node) {
+        if (typeof item === "string" && UUID_RE.test(item) && item.toLowerCase() !== excluded) {
+          localUuid = item;
+          break;
+        }
+      }
+      for (const item of node) {
+        if (item && (typeof item === "string" || typeof item === "object")) {
+          walk(item, localUuid);
+        }
+      }
+      return;
+    }
+    if (typeof node === "object") {
+      let localUuid = nearestUuid;
+      for (const val of Object.values(node)) {
+        if (typeof val === "string" && UUID_RE.test(val) && val.toLowerCase() !== excluded) {
+          localUuid = val;
+          break;
+        }
+      }
+      for (const val of Object.values(node)) {
+        if (val && (typeof val === "string" || typeof val === "object")) {
+          walk(val, localUuid);
+        }
+      }
+    }
+  };
+
+  for (const frame of parsed.frames) {
+    if (frame?.data) {
+      walk(frame.data, "");
+    }
+  }
+  return map;
+}
 
 export function extractProjectsFromUpteDb(data) {
   const projects = [];
@@ -272,7 +376,12 @@ export function extractProjectsFromUpteDb(data) {
       if (!seen.has(id)) {
         seen.add(id);
         const titleCandidate = node.find(
-          (item, idx) => idx > 0 && typeof item === "string" && item.trim() && !UUID_RE.test(item)
+          (item, idx) =>
+            idx > 0 &&
+            typeof item === "string" &&
+            item.trim() &&
+            !UUID_RE.test(item) &&
+            !/^https?:\/\//i.test(item.trim())
         );
         projects.push({
           id,
@@ -289,6 +398,9 @@ export function extractProjectsFromUpteDb(data) {
   return projects;
 }
 
+const FLOW_MEDIA_URL_RE =
+  /^https:\/\/(flow-content\.google|[a-z0-9-]+\.googleusercontent\.com|storage\.googleapis\.com|flow\.google\.com\/asb\/|labs\.google\/fx\/api\/trpc\/media\.getMediaUrlRedirect)/i;
+
 export function extractGenerationMedia(data) {
   const mediaIds = new Set();
   const urls = new Set();
@@ -298,11 +410,7 @@ export function extractGenerationMedia(data) {
     if (typeof node === "string") {
       if (UUID_RE.test(node)) {
         mediaIds.add(node);
-      } else if (
-        /^https:\/\/(flow-content\.google|lh\d+\.googleusercontent\.com|storage\.googleapis\.com|flow\.google\.com\/asb)\//i.test(
-          node
-        )
-      ) {
+      } else if (FLOW_MEDIA_URL_RE.test(node)) {
         urls.add(node);
       }
       return;
@@ -326,32 +434,32 @@ export function extractVideoStatusFromJwpduf(data) {
   const publicErrors = [...extractPublicErrors(data)];
   const urls = new Set();
   const mediaIds = new Set();
+  const statusCodes = [];
   let statusCode = null;
 
   const walk = (node) => {
     if (typeof node === "string") {
       if (UUID_RE.test(node)) mediaIds.add(node);
-      if (
-        /^https:\/\/(flow-content\.google|lh\d+\.googleusercontent\.com|storage\.googleapis\.com|flow\.google\.com\/asb)\//i.test(
-          node
-        )
-      ) {
+      if (FLOW_MEDIA_URL_RE.test(node)) {
         urls.add(node);
       }
       return;
     }
     if (Array.isArray(node)) {
-      // Often status tuple is [mediaId, statusCode, ...] or [..., 3, ...]
+      // Often status tuple is [mediaId, statusCode, ...] or [statusCode, ..., mediaId]
       if (typeof node[0] === "string" && UUID_RE.test(node[0]) && typeof node[1] === "number") {
+        statusCodes.push(node[1]);
         statusCode = node[1];
       } else if (
-        statusCode === null &&
         node.length >= 2 &&
         typeof node[0] === "number" &&
         [1, 2, 3, 4, 5].includes(node[0]) &&
         node.some((x) => typeof x === "string" && UUID_RE.test(x))
       ) {
-        statusCode = node[0];
+        statusCodes.push(node[0]);
+        if (statusCode === null) {
+          statusCode = node[0];
+        }
       }
       for (const item of node) walk(item);
     }
@@ -364,10 +472,17 @@ export function extractVideoStatusFromJwpduf(data) {
     statusCode = 3;
   }
 
+  const allTerminalSuccess =
+    statusCodes.length > 0 ? statusCodes.every((c) => c === 3) : urls.size > 0;
+  const anyFailureCode = statusCodes.some((c) => c >= 4);
+  const allFailed =
+    statusCodes.length > 0 ? statusCodes.every((c) => c >= 4) : anyFailureCode;
+
   return {
     statusCode,
-    done: statusCode === 3 || urls.size > 0,
-    failed: publicErrors.length > 0 || (statusCode !== null && statusCode >= 4),
+    statusCodes,
+    done: allTerminalSuccess || (statusCodes.length === 0 && urls.size > 0),
+    failed: publicErrors.length > 0 || (allFailed && urls.size === 0),
     publicErrors,
     mediaIds: [...mediaIds],
     urls: [...urls],
@@ -392,45 +507,100 @@ function findChromeExecutable() {
     return process.env.GOOGLE_FLOW_CHROME_PATH;
   }
 
-  const candidates = [
-    "google-chrome",
-    "google-chrome-stable",
-    "chromium",
-    "chromium-browser",
-    "microsoft-edge",
-  ];
-  for (const bin of candidates) {
-    try {
-      const resolved = execFileSync("which", [bin], {
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "ignore"],
-      }).trim();
-      if (resolved && fs.existsSync(resolved)) {
-        return resolved;
+  // 1. Platform-specific system Chrome / Edge / Chromium locations
+  if (process.platform === "darwin") {
+    const macCandidates = [
+      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+      path.join(os.homedir(), "Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+      "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+      "/Applications/Chromium.app/Contents/MacOS/Chromium",
+      "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+    ];
+    for (const p of macCandidates) {
+      if (fs.existsSync(p)) return p;
+    }
+  } else if (process.platform === "win32") {
+    const localAppData = process.env.LOCALAPPDATA || "";
+    const programFiles = process.env.PROGRAMFILES || "C:\\Program Files";
+    const programFilesX86 = process.env["PROGRAMFILES(X86)"] || "C:\\Program Files (x86)";
+    const winCandidates = [
+      path.join(programFiles, "Google", "Chrome", "Application", "chrome.exe"),
+      path.join(programFilesX86, "Google", "Chrome", "Application", "chrome.exe"),
+      localAppData ? path.join(localAppData, "Google", "Chrome", "Application", "chrome.exe") : "",
+      path.join(programFilesX86, "Microsoft", "Edge", "Application", "msedge.exe"),
+      path.join(programFiles, "Microsoft", "Edge", "Application", "msedge.exe"),
+      localAppData ? path.join(localAppData, "Chromium", "Application", "chrome.exe") : "",
+    ].filter(Boolean);
+    for (const p of winCandidates) {
+      if (fs.existsSync(p)) return p;
+    }
+  } else {
+    const candidates = [
+      "google-chrome",
+      "google-chrome-stable",
+      "chromium",
+      "chromium-browser",
+      "microsoft-edge",
+    ];
+    for (const bin of candidates) {
+      try {
+        const resolved = execFileSync("which", [bin], {
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "ignore"],
+        }).trim();
+        if (resolved && fs.existsSync(resolved)) {
+          return resolved;
+        }
+      } catch {
+        // ignore
       }
-    } catch {
-      // ignore
     }
   }
 
-  const pwCache = path.join(os.homedir(), ".cache", "ms-playwright");
-  if (fs.existsSync(pwCache)) {
+  // 2. Playwright cached Chromium fallback (cross-platform)
+  const pwCacheCandidates =
+    process.platform === "win32"
+      ? [
+          process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, "ms-playwright") : "",
+          path.join(os.homedir(), ".cache", "ms-playwright"),
+        ].filter(Boolean)
+      : process.platform === "darwin"
+        ? [
+            path.join(os.homedir(), "Library", "Caches", "ms-playwright"),
+            path.join(os.homedir(), ".cache", "ms-playwright"),
+          ]
+        : [path.join(os.homedir(), ".cache", "ms-playwright")];
+
+  for (const pwCache of pwCacheCandidates) {
+    if (!fs.existsSync(pwCache)) continue;
     const dirs = fs
       .readdirSync(pwCache)
       .filter((d) => d.startsWith("chromium-"))
       .sort()
       .reverse();
     for (const d of dirs) {
-      const p1 = path.join(pwCache, d, "chrome-linux64", "chrome");
-      const p2 = path.join(pwCache, d, "chrome-linux", "chrome");
-      if (fs.existsSync(p1)) return p1;
-      if (fs.existsSync(p2)) return p2;
+      const subpaths =
+        process.platform === "win32"
+          ? [path.join(pwCache, d, "chrome-win", "chrome.exe"), path.join(pwCache, d, "chrome-win64", "chrome.exe")]
+          : process.platform === "darwin"
+            ? [
+                path.join(pwCache, d, "chrome-mac", "Chromium.app", "Contents", "MacOS", "Chromium"),
+                path.join(pwCache, d, "chrome-mac-arm64", "Chromium.app", "Contents", "MacOS", "Chromium"),
+                path.join(pwCache, d, "chrome-mac-x64", "Chromium.app", "Contents", "MacOS", "Chromium"),
+              ]
+            : [
+                path.join(pwCache, d, "chrome-linux64", "chrome"),
+                path.join(pwCache, d, "chrome-linux", "chrome"),
+              ];
+      for (const p of subpaths) {
+        if (fs.existsSync(p)) return p;
+      }
     }
   }
 
   throw new FlowBrowserError(
     "BROWSER_NOT_FOUND",
-    "未找到可用的 Chrome/Chromium 可执行文件。请安装 Chrome 或设置环境变量 GOOGLE_FLOW_CHROME_PATH。"
+    "未找到可用的 Chrome/Edge/Chromium 可执行文件。请安装 Google Chrome 或设置环境变量 GOOGLE_FLOW_CHROME_PATH。"
   );
 }
 
@@ -457,22 +627,41 @@ function normalizeSameSite(val) {
   return "Lax";
 }
 
-function normalizePlaywrightCookie(c) {
+const ACCOUNTS_HOST_ONLY_COOKIES = new Set([
+  "LSID",
+  "__Host-1PLSID",
+  "__Host-3PLSID",
+  "__Host-GAPS",
+  "ACCOUNT_CHOOSER",
+  "GAPS",
+  "SMSV",
+]);
+
+function normalizePlaywrightCookie(c, { defaultHost = "" } = {}) {
   const name = String(c.name || "").trim();
   const value = String(c.value ?? "");
   if (!name) return null;
 
   let domain = String(c.domain || "").trim();
   const pathVal = String(c.path || "/").trim() || "/";
-  if (!domain) {
-    domain = ".google.com";
+  const isAccountsHostCookie = ACCOUNTS_HOST_ONLY_COOKIES.has(name);
+
+  if (isAccountsHostCookie && (!domain || /^\.?google\.com$/i.test(domain))) {
+    domain = "accounts.google.com";
+  } else if (!domain) {
+    domain = defaultHost || ".google.com";
   }
 
   const secure =
     c.secure !== undefined
       ? Boolean(c.secure)
-      : name.startsWith("__Secure-") || name.startsWith("__Host-");
-  const sameSite = normalizeSameSite(c.sameSite);
+      : name.startsWith("__Secure-") || name.startsWith("__Host-") || isAccountsHostCookie;
+  const sameSite =
+    c.sameSite !== undefined && c.sameSite !== null && String(c.sameSite).toLowerCase() !== "unspecified"
+      ? normalizeSameSite(c.sameSite)
+      : name.startsWith("__Secure-3P") || name.startsWith("__Host-3P") || name === "__Secure-OSID"
+        ? "None"
+        : "Lax";
   const effectiveSecure = sameSite === "None" ? true : secure;
 
   const out = {
@@ -480,17 +669,30 @@ function normalizePlaywrightCookie(c) {
     value,
     domain,
     path: pathVal,
-    httpOnly: Boolean(c.httpOnly),
+    httpOnly: c.httpOnly !== undefined ? Boolean(c.httpOnly) : isAccountsHostCookie,
     secure: effectiveSecure,
     sameSite,
   };
 
-  if (name.startsWith("__Host-")) {
-    const cleanHost = domain.replace(/^\./, "") || "labs.google";
+  const shouldUseHostOnlyUrl =
+    name.startsWith("__Host-") ||
+    isAccountsHostCookie ||
+    (c.hostOnly === true && domain === "accounts.google.com");
+
+  if (shouldUseHostOnlyUrl) {
+    const fallbackHost = isAccountsHostCookie
+      ? "accounts.google.com"
+      : defaultHost
+        ? defaultHost.replace(/^\./, "")
+        : "labs.google";
+    const cleanHost = domain.replace(/^\./, "") || fallbackHost;
+    const normalizedPath = name.startsWith("__Host-") ? "/" : pathVal.startsWith("/") ? pathVal : `/${pathVal}`;
     delete out.domain;
     delete out.path;
-    out.url = `https://${cleanHost}/`;
-    out.secure = true;
+    out.url = `https://${cleanHost}${normalizedPath}`;
+    if (name.startsWith("__Host-")) {
+      out.secure = true;
+    }
   }
 
   const rawExp = c.expirationDate ?? c.expires;
@@ -503,7 +705,7 @@ function normalizePlaywrightCookie(c) {
   return out;
 }
 
-export function parseCookiesInput(rawText) {
+export function parseCookiesInput(rawText, { defaultHost = "" } = {}) {
   const text = String(rawText || "").trim();
   if (!text) {
     throw new FlowBrowserError(
@@ -534,7 +736,7 @@ export function parseCookiesInput(rawText) {
         "JSON 必须是 Cookie 数组或包含 cookies 数组的对象。"
       );
     }
-    const cookies = list.map(normalizePlaywrightCookie).filter(Boolean);
+    const cookies = list.map((item) => normalizePlaywrightCookie(item, { defaultHost })).filter(Boolean);
     if (cookies.length === 0) {
       throw new FlowBrowserError("INVALID_ARGUMENT", "JSON 中未解析到有效的 Cookie 条目。");
     }
@@ -566,17 +768,25 @@ export function parseCookiesInput(rawText) {
   if (netscapeEntries.length > 0 && netscapeEntries.length >= nonCommentCount / 2) {
     const cookies = [];
     for (const { parts, httpOnlyFlag } of netscapeEntries) {
-      const [domain, , pathVal, secureStr, expStr, name] = parts;
+      const [domain, includeSubdomains, pathVal, secureStr, expStr, name] = parts;
       const value = parts.slice(6).join("\t");
-      const c = normalizePlaywrightCookie({
-        domain: domain.trim(),
-        path: pathVal.trim(),
-        secure: secureStr.trim().toUpperCase() === "TRUE",
-        httpOnly: httpOnlyFlag,
-        expires: Number(expStr.trim()),
-        name: name.trim(),
-        value,
-      });
+      const trimmedDomain = domain.trim();
+      const hostOnly =
+        String(includeSubdomains || "").trim().toUpperCase() === "FALSE" &&
+        !trimmedDomain.startsWith(".");
+      const c = normalizePlaywrightCookie(
+        {
+          domain: trimmedDomain,
+          hostOnly,
+          path: pathVal.trim(),
+          secure: secureStr.trim().toUpperCase() === "TRUE",
+          httpOnly: httpOnlyFlag,
+          expires: Number(expStr.trim()),
+          name: name.trim(),
+          value,
+        },
+        { defaultHost }
+      );
       if (c) cookies.push(c);
     }
     if (cookies.length > 0) return cookies;
@@ -599,30 +809,45 @@ export function parseCookiesInput(rawText) {
     seen.add(name);
 
     let domain = ".google.com";
-    if (name === "OSID" || name === "__Secure-OSID") {
+    let hostOnly = false;
+    if (ACCOUNTS_HOST_ONLY_COOKIES.has(name)) {
+      domain = "accounts.google.com";
+      hostOnly = true;
+    } else if (name === "OSID" || name === "__Secure-OSID") {
       domain = "flow.google.com";
     } else if (name === "_ga" || name.startsWith("_ga_")) {
       domain = ".flow.google.com";
+    } else if (name.startsWith("__Host-") && defaultHost) {
+      domain = defaultHost.replace(/^\./, "");
+      hostOnly = true;
     }
 
     const needsNone =
-      name.startsWith("__Secure-3P") || name === "__Secure-OSID" || name === "NID";
+      name.startsWith("__Secure-3P") ||
+      name.startsWith("__Host-3P") ||
+      name === "__Secure-OSID" ||
+      name === "NID";
 
-    const c = normalizePlaywrightCookie({
-      name,
-      value,
-      domain,
-      path: "/",
-      httpOnly: false,
-      secure:
-        name.startsWith("__Secure-") ||
-        name.startsWith("__Host-") ||
-        needsNone ||
-        name === "SSID" ||
-        name === "SAPISID" ||
-        name === "OSID",
-      sameSite: needsNone ? "None" : "Lax",
-    });
+    const c = normalizePlaywrightCookie(
+      {
+        name,
+        value,
+        domain,
+        hostOnly,
+        path: "/",
+        httpOnly: ACCOUNTS_HOST_ONLY_COOKIES.has(name),
+        secure:
+          name.startsWith("__Secure-") ||
+          name.startsWith("__Host-") ||
+          needsNone ||
+          ACCOUNTS_HOST_ONLY_COOKIES.has(name) ||
+          name === "SSID" ||
+          name === "SAPISID" ||
+          name === "OSID",
+        sameSite: needsNone ? "None" : "Lax",
+      },
+      { defaultHost }
+    );
     if (c) cookies.push(c);
   }
   if (cookies.length === 0) {
@@ -665,7 +890,12 @@ export class FlowBrowserManager {
   }
 
   isRunning() {
-    return Boolean(this.browser && this.page && !this.page.isClosed());
+    return Boolean(
+      this.browser &&
+        (typeof this.browser.isConnected !== "function" || this.browser.isConnected()) &&
+        this.page &&
+        !this.page.isClosed()
+    );
   }
 
   _clearIdleTimer() {
@@ -707,6 +937,12 @@ export class FlowBrowserManager {
   }
 
   async ensureStarted() {
+    if (this._loginProc && this._loginProc.exitCode === null) {
+      throw new FlowBrowserError(
+        "LOGIN_WINDOW_OPEN",
+        "独立 Chrome 登录窗口正在运行，请在窗口内完成 Google Flow 登录后关闭该窗口，再点击「检测会话」。"
+      );
+    }
     const settingsProxy = this.store.getState().settings.proxyServer || "";
     const effectiveProxy = resolveProxyServer(settingsProxy);
 
@@ -748,6 +984,14 @@ export class FlowBrowserManager {
       "--no-default-browser-check",
       "--no-sandbox",
       "--disable-dev-shm-usage",
+      "--disable-gpu",
+      "--mute-audio",
+      "--renderer-process-limit=2",
+      "--num-raster-threads=1",
+      "--disable-extensions",
+      "--disable-component-update",
+      "--disable-sync",
+      "--disable-session-crashed-bubble",
       "--disable-blink-features=AutomationControlled",
       "--lang=en-US",
       ...(effectiveProxy ? [`--proxy-server=${effectiveProxy}`] : []),
@@ -772,32 +1016,46 @@ export class FlowBrowserManager {
       }
     });
 
-    const versionInfo = await waitForCdp(port, 15000);
-    const normalizedUa = normalizeUserAgent(versionInfo?.["User-Agent"] || "");
-
-    const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
-    this.browser = browser;
-
-    const contexts = browser.contexts();
-    const context = contexts[0] || (await browser.newContext({ viewport: VIEWPORT }));
-    const pages = context.pages();
-    const page = pages[0] || (await context.newPage());
-    await page.setViewportSize(VIEWPORT);
-
     try {
-      const cdp = await context.newCDPSession(page);
-      await cdp.send("Emulation.setUserAgentOverride", {
-        userAgent: normalizedUa,
-        acceptLanguage: "en-US,en;q=0.9",
-        platform: "Linux x86_64",
-      });
-    } catch {
-      // non-fatal if CDP UA override fails
-    }
+      const versionInfo = await waitForCdp(port, 15000);
+      const normalizedUa = normalizeUserAgent(versionInfo?.["User-Agent"] || "");
 
-    this.context = context;
-    this.page = page;
-    return { context, page };
+      const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
+      this.browser = browser;
+
+      const contexts = browser.contexts();
+      const context = contexts[0] || (await browser.newContext({ viewport: VIEWPORT }));
+      const pages = context.pages();
+      const page = pages[0] || (await context.newPage());
+      for (let i = 1; i < pages.length; i += 1) {
+        await pages[i].close().catch(() => {});
+      }
+      await page.setViewportSize(VIEWPORT);
+
+      try {
+        const cdp = await context.newCDPSession(page);
+        const navPlatform =
+          process.platform === "win32"
+            ? "Win32"
+            : process.platform === "darwin"
+              ? "MacIntel"
+              : "Linux x86_64";
+        await cdp.send("Emulation.setUserAgentOverride", {
+          userAgent: normalizedUa,
+          acceptLanguage: "en-US,en;q=0.9",
+          platform: navPlatform,
+        });
+      } catch {
+        // non-fatal if CDP UA override fails
+      }
+
+      this.context = context;
+      this.page = page;
+      return { context, page };
+    } catch (err) {
+      await this.close().catch(() => {});
+      throw err;
+    }
   }
 
   async close() {
@@ -918,7 +1176,8 @@ export class FlowBrowserManager {
       currentUrl.startsWith("chrome-error://") ||
       !/^https?:\/\//i.test(currentUrl)
     ) {
-      const reason = navError?.message || `无法访问目标页面 (${currentUrl || "blank"})`;
+      const rawReason = navError?.message || `无法访问目标页面 (${currentUrl || "blank"})`;
+      const reason = sanitizeErrorMessage(rawReason);
       const msg = `网络或代理连接失败，无法访问 Google Flow (${reason})。请检查 Proxy Server 设置或网络连接。`;
       this.store.setAuthStatus({
         status: "needs_attention",
@@ -931,7 +1190,7 @@ export class FlowBrowserManager {
     }
   }
 
-  async detectChallengeOrAuthWall(page) {
+  async detectChallengeOrAuthWall(page, { allowTransientRetry = true } = {}) {
     const url = page.url() || "";
     const title = await page.title().catch(() => "");
 
@@ -1026,13 +1285,68 @@ export class FlowBrowserManager {
 
     const isAboutPage = /\/about(\/|$|\?)/i.test(url);
     if (isAboutPage || (domProbe.hasSignInCta && !domProbe.hasWorkspaceCue)) {
+      let hasGoogleAuthCookie = false;
+      let hasAccountsRefreshCookie = false;
+      if (this.context) {
+        try {
+          const [flowCookies, accCookies] = await Promise.all([
+            this.context.cookies("https://flow.google.com").catch(() => []),
+            this.context.cookies("https://accounts.google.com").catch(() => []),
+          ]);
+          hasGoogleAuthCookie = flowCookies.some((c) =>
+            ["SID", "__Secure-1PSID", "__Secure-3PSID", "SAPISID"].includes(c?.name)
+          );
+          hasAccountsRefreshCookie = accCookies.some((c) =>
+            ["__Host-1PLSID", "__Host-3PLSID", "LSID"].includes(c?.name)
+          );
+        } catch {
+          // ignore cookie inspection errors
+        }
+      }
+
+      if (allowTransientRetry && this.context && (hasAccountsRefreshCookie || (isAboutPage && hasGoogleAuthCookie))) {
+        try {
+          const baseUrl = withEnglishLocaleUrl(
+            this.store.getState().settings.flowUrl || "https://flow.google.com"
+          );
+          const isGoogleHost = /^https:\/\/(?:flow\.google\.com|labs\.google)\b/i.test(baseUrl);
+          if (hasAccountsRefreshCookie && isGoogleHost) {
+            // Trigger Google's standard passive session check/cookie rotation without bypassing any auth/challenge
+            const passiveUrl = `https://accounts.google.com/ServiceLogin?passive=true&continue=${encodeURIComponent(baseUrl)}`;
+            await page.goto(passiveUrl, { waitUntil: "domcontentloaded", timeout: 25000 }).catch(() => {});
+            await page.waitForTimeout(2500);
+            const afterPassiveUrl = page.url() || "";
+            if (/^https:\/\/(?:flow\.google\.com|labs\.google)\b/i.test(afterPassiveUrl)) {
+              return this.detectChallengeOrAuthWall(page, { allowTransientRetry: false });
+            }
+          } else if (isAboutPage && hasGoogleAuthCookie) {
+            await page.waitForTimeout(1500);
+            await this._gotoTarget(page, baseUrl, 25000);
+            await page.waitForTimeout(1500);
+            return this.detectChallengeOrAuthWall(page, { allowTransientRetry: false });
+          }
+        } catch {
+          // fall through to AUTH_REQUIRED
+        }
+      }
+
+      // Leave heavy /about landing page so headless Chrome does not burn CPU playing background animations
+      if (isAboutPage) {
+        await page.goto("about:blank", { waitUntil: "domcontentloaded", timeout: 5000 }).catch(() => {});
+      }
+
+      const message =
+        hasGoogleAuthCookie && !hasAccountsRefreshCookie
+          ? "短期登录 Cookie 已过期（缺少 accounts.google.com 续期 Cookie）。建议使用「独立窗口登录」或同时导入 flow.google.com 与 accounts.google.com 的 Cookie 以长期保活。"
+          : "当前页面显示未登录 Google Flow，请从本地浏览器重新登录或导入最新 Cookie。";
+
       return {
         blocked: true,
         code: "AUTH_REQUIRED",
         authStatus: "logged_out",
         url,
         title,
-        message: "当前页面显示未登录 Google Flow，请从本地浏览器导入最新 Cookie。",
+        message,
       };
     }
 
@@ -1048,7 +1362,6 @@ export class FlowBrowserManager {
   }
 
   async _syncAccountFromFlowPage(page, { checkRecaptcha = false } = {}) {
-    const wiz = await this.readWizGlobalData(page);
     const probe = await this.detectChallengeOrAuthWall(page);
     if (probe.blocked) {
       const state = this.store.setAuthStatus({
@@ -1068,6 +1381,8 @@ export class FlowBrowserManager {
         state: this.store.getState(),
       };
     }
+
+    const wiz = await this.readWizGlobalData(page);
 
     const email = wiz.email || probe.email || this.store.getAccount().email || "";
     let credits = this.store.getAccount().credits;
@@ -1108,14 +1423,69 @@ export class FlowBrowserManager {
 
     const currentAccount = this.store.getAccount();
     let avatarDataUrl = currentAccount.avatarDataUrl || "";
+    let avatarRingDataUrl = currentAccount.avatarRingDataUrl || "";
     try {
-      const avatarSrc = await page
+      const { avatarSrc, ringSrc } = await page
         .evaluate(() => {
-          const img =
-            document.querySelector('a[aria-label*="Google Account"] img, button[aria-label*="Google Account"] img, img[src*="googleusercontent.com/ogw"], img[src*="googleusercontent.com/a/"]');
-          return img?.currentSrc || img?.src || "";
+          const isProfilePhotoUrl = (src) =>
+            /^https:\/\/[^/]*googleusercontent\.com\/(ogw|a\/|a-)/i.test(src);
+          const isDecorativeRing = (img, src) => {
+            const lower = String(src || "").toLowerCase();
+            if (
+              lower.includes("ring") ||
+              lower.includes("googleone") ||
+              lower.includes("badge") ||
+              lower.includes("gstatic.com")
+            ) {
+              return true;
+            }
+            const cls = String(img?.className || "").toLowerCase();
+            if (cls.includes("ring")) return true;
+            const alt = String(img?.getAttribute?.("alt") || "").toLowerCase();
+            if (alt.includes("ring") || alt.includes("google one")) return true;
+            return false;
+          };
+
+          const accountImgs = Array.from(
+            document.querySelectorAll(
+              'a[aria-label*="Google Account"] img, button[aria-label*="Google Account"] img'
+            )
+          );
+          const ringEl = accountImgs.find((img) => {
+            const src = img.currentSrc || img.src || "";
+            return /^https:\/\//i.test(src) && isDecorativeRing(img, src);
+          });
+          const ringUrl = ringEl?.currentSrc || ringEl?.src || "";
+
+          const accountPhoto = accountImgs.find((img) => {
+            const src = img.currentSrc || img.src || "";
+            return isProfilePhotoUrl(src) && !isDecorativeRing(img, src);
+          });
+          if (accountPhoto) {
+            return { avatarSrc: accountPhoto.currentSrc || accountPhoto.src || "", ringSrc: ringUrl };
+          }
+
+          const pagePhotos = Array.from(
+            document.querySelectorAll(
+              'img[src*="googleusercontent.com/ogw"], img[src*="googleusercontent.com/a/"], img[src*="googleusercontent.com/a-"]'
+            )
+          );
+          const matchedPhoto = pagePhotos.find((img) => {
+            const src = img.currentSrc || img.src || "";
+            return isProfilePhotoUrl(src) && !isDecorativeRing(img, src);
+          });
+          if (matchedPhoto) {
+            return { avatarSrc: matchedPhoto.currentSrc || matchedPhoto.src || "", ringSrc: ringUrl };
+          }
+
+          const fallback = accountImgs.find((img) => {
+            const src = img.currentSrc || img.src || "";
+            return /^https:\/\//i.test(src) && !isDecorativeRing(img, src);
+          });
+          return { avatarSrc: fallback?.currentSrc || fallback?.src || "", ringSrc: ringUrl };
         })
-        .catch(() => "");
+        .catch(() => ({ avatarSrc: "", ringSrc: "" }));
+
       if (avatarSrc && /^https:\/\//i.test(avatarSrc)) {
         const avResp = await this.downloadMedia(page, avatarSrc, { timeoutMs: 12000, retries: 0 }).catch(() => null);
         if (avResp?.ok && avResp.body && avResp.body.length > 0 && avResp.body.length <= 128 * 1024) {
@@ -1124,6 +1494,17 @@ export class FlowBrowserManager {
             avatarDataUrl = `data:${ct};base64,${avResp.body.toString("base64")}`;
           }
         }
+      }
+      if (ringSrc && /^https:\/\//i.test(ringSrc)) {
+        const ringResp = await this.downloadMedia(page, ringSrc, { timeoutMs: 12000, retries: 0 }).catch(() => null);
+        if (ringResp?.ok && ringResp.body && ringResp.body.length > 0 && ringResp.body.length <= 128 * 1024) {
+          const ct = (ringResp.headers?.["content-type"] || "image/png").split(";")[0].trim();
+          if (ct.startsWith("image/")) {
+            avatarRingDataUrl = `data:${ct};base64,${ringResp.body.toString("base64")}`;
+          }
+        }
+      } else {
+        avatarRingDataUrl = "";
       }
     } catch {
       // non-fatal
@@ -1134,7 +1515,10 @@ export class FlowBrowserManager {
       activeProjectId = projects[0].id;
     }
     const activeProject = projects.find((p) => p.id === activeProjectId);
-    const activeProjectTitle = activeProject?.title || currentAccount.activeProjectTitle || "";
+    const activeProjectTitle =
+      activeProject?.title ||
+      (activeProjectId === currentAccount.activeProjectId ? currentAccount.activeProjectTitle : "") ||
+      "";
 
     // Only evaluate recaptchaReady when explicitly inspecting a /project/<id> route
     let recaptchaReady = currentAccount.recaptchaReady;
@@ -1162,6 +1546,7 @@ export class FlowBrowserManager {
     const state = this.store.updateAccount({
       email,
       avatarDataUrl,
+      avatarRingDataUrl,
       credits,
       creditsResetAt,
       activeProjectId,
@@ -1244,11 +1629,28 @@ export class FlowBrowserManager {
     });
   }
 
-  async importCookiesAndVerify(rawText, targetUrl) {
-    const cookies = parseCookiesInput(rawText);
+  async importCookiesAndVerify(
+    rawText,
+    targetUrl,
+    { append = false, accountsCookiesText = "" } = {}
+  ) {
+    const primaryText = String(rawText || "").trim();
+    const extraText = String(accountsCookiesText || "").trim();
+    const cookies = [];
+    if (extraText) {
+      cookies.push(...parseCookiesInput(extraText, { defaultHost: "accounts.google.com" }));
+    }
+    if (primaryText) {
+      cookies.push(...parseCookiesInput(primaryText, { defaultHost: "flow.google.com" }));
+    }
+    if (cookies.length === 0) {
+      throw new FlowBrowserError("INVALID_ARGUMENT", "请至少粘贴一份有效的 Cookie 内容。");
+    }
     return this.runExclusive(async () => {
       const { context, page } = await this.ensureStarted();
-      await context.clearCookies().catch(() => {});
+      if (!append) {
+        await context.clearCookies().catch(() => {});
+      }
       let importedCount = 0;
       const errors = [];
 
@@ -1261,7 +1663,7 @@ export class FlowBrowserManager {
             await context.addCookies([c]);
             importedCount++;
           } catch (err) {
-            errors.push(err?.message || "invalid cookie");
+            errors.push(sanitizeErrorMessage(err?.message || "invalid cookie"));
           }
         }
       }
@@ -1273,6 +1675,16 @@ export class FlowBrowserManager {
         );
       }
 
+      const [flowCookies, accCookies] = await Promise.all([
+        context.cookies("https://flow.google.com").catch(() => []),
+        context.cookies("https://accounts.google.com").catch(() => []),
+      ]);
+      const hasFlowOsid = flowCookies.some((c) => ["OSID", "__Secure-OSID"].includes(c?.name));
+      const accountsRefreshCookieNames = accCookies
+        .map((c) => c?.name)
+        .filter((name) => ["__Host-1PLSID", "__Host-3PLSID", "LSID"].includes(name));
+      const hasAccountsRefreshCookies = accountsRefreshCookieNames.length > 0;
+
       const flowUrl = withEnglishLocaleUrl(
         targetUrl || this.store.getState().settings.flowUrl || "https://flow.google.com"
       );
@@ -1280,8 +1692,29 @@ export class FlowBrowserManager {
       await page.waitForTimeout(2000);
       const result = await this.inspectAuth(page);
 
+      if (result.auth?.status !== "logged_in") {
+        const missing = [];
+        if (!hasFlowOsid) missing.push("flow.google.com 的 OSID/__Secure-OSID");
+        if (!hasAccountsRefreshCookies) missing.push("accounts.google.com 的 LSID/__Host-1PLSID");
+        if (missing.length > 0) {
+          const hint = `导入的 Cookie 缺少 ${missing.join("、")}。请确认第 1 框从已进入工作台的 flow.google.com 导出，第 2 框从同一无痕窗口的 accounts.google.com/robots.txt 导出。`;
+          const updated = this.store.setAuthStatus({
+            status: result.auth?.status || "logged_out",
+            notes: hint,
+          });
+          this.store.updateAccount({ lastError: hint });
+          result.auth = updated.auth;
+          result.account = updated.account;
+          result.state = this.store.getState();
+        }
+      }
+
       return {
         importedCount,
+        append: Boolean(append),
+        hasFlowOsid,
+        hasAccountsRefreshCookies,
+        accountsRefreshCookieNames,
         url: result.url,
         title: result.title,
         auth: result.auth,
@@ -1312,6 +1745,14 @@ export class FlowBrowserManager {
 
   async clearProfile() {
     return this.runExclusive(async () => {
+      if (this._loginProc && this._loginProc.exitCode === null) {
+        try {
+          this._loginProc.kill("SIGTERM");
+        } catch {
+          // ignore
+        }
+        this._loginProc = null;
+      }
       await this.close();
       fs.rmSync(this.profileDir, { recursive: true, force: true });
       this.store.setAuthStatus({
@@ -1323,6 +1764,7 @@ export class FlowBrowserManager {
         email: "",
         displayName: "",
         avatarDataUrl: "",
+        avatarRingDataUrl: "",
         credits: null,
         creditsResetAt: null,
         recaptchaReady: null,
@@ -1401,7 +1843,10 @@ export class FlowBrowserManager {
         activeProjectId = projects[0].id;
       }
       const activeObj = projects.find((p) => p.id === activeProjectId);
-      const activeProjectTitle = activeObj?.title || cur.activeProjectTitle || "";
+      const activeProjectTitle =
+        activeObj?.title ||
+        (activeProjectId === cur.activeProjectId ? cur.activeProjectTitle : "") ||
+        "";
 
       const state = this.store.updateAccount({
         projects,
@@ -1433,6 +1878,20 @@ export class FlowBrowserManager {
         throw new FlowBrowserError(challenge.code, challenge.message);
       }
 
+      for (const sel of [
+        "flow-g1-promo-dialog button.close-button",
+        "flow-g1-promo-dialog button[aria-label='Close']",
+        "flow-change-log-modal button:has-text('Get started')",
+        "flow-change-log-modal button.close-button",
+        "flow-change-log-modal button[aria-label='Close']",
+      ]) {
+        const overlayBtn = page.locator(sel).first();
+        if (await overlayBtn.isVisible().catch(() => false)) {
+          await overlayBtn.click({ timeout: 1500 }).catch(() => {});
+          await page.waitForTimeout(200);
+        }
+      }
+
       const newBtn = page
         .locator('button:has-text("New project"), button[aria-label*="New project" i], a:has-text("New project")')
         .first();
@@ -1458,6 +1917,7 @@ export class FlowBrowserManager {
         await titleInput.click({ timeout: 2000 }).catch(() => {});
         await titleInput.fill(finalTitle).catch(() => {});
         await page.keyboard.press("Enter").catch(() => {});
+        await titleInput.blur().catch(() => {});
         await page.waitForTimeout(800);
       } else if (await titleInput.isVisible().catch(() => false)) {
         finalTitle = (await titleInput.inputValue().catch(() => "")).trim();
@@ -1530,169 +1990,713 @@ export class FlowBrowserManager {
         withEnglishLocaleUrl(st.settings.flowUrl || "https://flow.google.com")
       ).origin;
       const projectUrl = `${flowOrigin}/project/${targetProjectId}?hl=en`;
-      await this._gotoTarget(page, projectUrl, 30000);
-      await page.waitForTimeout(3500);
 
-      const challenge = await this.detectChallengeOrAuthWall(page);
-      if (challenge.blocked) {
-        this.store.setAuthStatus({ status: challenge.authStatus, notes: challenge.message });
-        throw new FlowBrowserError(challenge.code, challenge.message);
-      }
-
-      // Sync project title from editable header if visible
-      const titleInput = page.locator('input[aria-label="Editable text"]').first();
-      if (await titleInput.isVisible().catch(() => false)) {
-        const liveTitle = (await titleInput.inputValue().catch(() => "")).trim();
-        if (liveTitle) {
-          this.store.selectProject(targetProjectId, liveTitle);
-        }
-      }
-
-      // Scroll slightly to trigger lazy loading of tiles
-      for (let s = 0; s < 3; s++) {
-        await page.mouse.wheel(0, 700).catch(() => {});
-        await page.waitForTimeout(500);
-      }
-      await page.evaluate(() => window.scrollTo(0, 0)).catch(() => {});
-      await page.waitForTimeout(500);
-
-      // Collect video URLs via hover on flow-video-tile
-      const mediaItems = [];
-      const seenUrls = new Set();
-
-      const videoTiles = page.locator("flow-video-tile");
-      const vCount = await videoTiles.count().catch(() => 0);
-      for (let i = 0; i < Math.min(vCount, maxItems); i++) {
-        const tile = videoTiles.nth(i);
-        if (await tile.isVisible().catch(() => false)) {
-          await tile.hover({ timeout: 2000 }).catch(() => {});
-          await page.waitForTimeout(700);
-          const vidSrc = await tile
-            .locator("video, video source")
-            .first()
-            .evaluate((el) => {
-              const raw = el.currentSrc || el.src || el.getAttribute("src") || "";
-              if (!raw) return "";
-              try {
-                return new URL(raw, location.href).href;
-              } catch {
-                return raw;
+      const rpcUrlToMediaId = new Map();
+      const pendingRpcReads = [];
+      const onSyncResponse = (res) => {
+        try {
+          if (!res.url().includes("batchexecute") || res.request().method() !== "POST") return;
+          if (pendingRpcReads.length >= 25) return;
+          const p = res
+            .text()
+            .then((txt) => {
+              if (!txt || txt.length > 2 * 1024 * 1024) return;
+              const extracted = extractMediaIdMapFromBatchExecute(txt, targetProjectId);
+              for (const [k, v] of extracted.entries()) {
+                if (!rpcUrlToMediaId.has(k)) rpcUrlToMediaId.set(k, v);
               }
             })
-            .catch(() => "");
-          if (vidSrc && !seenUrls.has(vidSrc)) {
-            seenUrls.add(vidSrc);
-            mediaItems.push({ mode: "video", url: vidSrc, aspectRatio: "16:9", prompt: "" });
+            .catch(() => {});
+          pendingRpcReads.push(p);
+        } catch {
+          // non-fatal
+        }
+      };
+      page.on("response", onSyncResponse);
+
+      try {
+        await this._gotoTarget(page, projectUrl, 30000);
+        await page.waitForTimeout(3500);
+
+        const challenge = await this.detectChallengeOrAuthWall(page);
+        if (challenge.blocked) {
+          this.store.setAuthStatus({ status: challenge.authStatus, notes: challenge.message });
+          throw new FlowBrowserError(challenge.code, challenge.message);
+        }
+
+        // Sync project title from editable header if visible
+        const titleInput = page.locator('input[aria-label="Editable text"]').first();
+        if (await titleInput.isVisible().catch(() => false)) {
+          const liveTitle = (await titleInput.inputValue().catch(() => "")).trim();
+          if (liveTitle) {
+            this.store.selectProject(targetProjectId, liveTitle);
           }
         }
-      }
 
-      // Collect image URLs (excluding video tile thumbnails & icons)
-      const imgList = await page
-        .evaluate(() => {
-          const out = [];
-          const imgs = Array.from(document.querySelectorAll("img"));
-          for (const img of imgs) {
-            if (img.closest("flow-video-tile")) continue;
-            const raw = img.currentSrc || img.src || img.getAttribute("src") || "";
-            if (!raw) continue;
-            if (
-              raw.includes("zero_states") ||
-              raw.includes("googleusercontent.com/ogw") ||
-              raw.includes("googleusercontent.com/a/") ||
-              raw.includes("gstatic.com")
-            ) {
+        // Scroll slightly to trigger lazy loading of tiles
+        for (let s = 0; s < 3; s++) {
+          await page.mouse.wheel(0, 700).catch(() => {});
+          await page.waitForTimeout(500);
+        }
+        await page.evaluate(() => window.scrollTo(0, 0)).catch(() => {});
+        await page.waitForTimeout(500);
+        await Promise.allSettled(pendingRpcReads);
+
+        // Collect video URLs via hover on flow-video-tile
+        const mediaItems = [];
+        const seenUrls = new Set();
+
+        const videoTiles = page.locator("flow-video-tile");
+        const vCount = await videoTiles.count().catch(() => 0);
+        for (let i = 0; i < Math.min(vCount, maxItems); i++) {
+          const tile = videoTiles.nth(i);
+          await tile.scrollIntoViewIfNeeded().catch(() => {});
+          if (await tile.isVisible().catch(() => false)) {
+            await tile.hover({ timeout: 2000 }).catch(() => {});
+            await page.waitForTimeout(700);
+            const vidMeta = await tile
+              .evaluate((root, projId) => {
+                const excluded = String(projId || "").toLowerCase();
+                const uuidRe = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
+                const pickUuid = (str) => {
+                  const ms = String(str || "").match(uuidRe) || [];
+                  return ms.find((m) => m.toLowerCase() !== excluded) || "";
+                };
+                let vidSrc = "";
+                for (const el of root.querySelectorAll("video, source")) {
+                  const raw = el.currentSrc || el.src || el.getAttribute("src") || "";
+                  if (!raw || raw.startsWith("blob:")) continue;
+                  try {
+                    vidSrc = new URL(raw, location.href).href;
+                  } catch {
+                    vidSrc = raw;
+                  }
+                  if (vidSrc) break;
+                }
+                const img = root.querySelector("img");
+                const thumbSrc = img?.currentSrc || img?.src || img?.getAttribute("src") || "";
+                const w = img?.naturalWidth || 0;
+                const h = img?.naturalHeight || 0;
+                const ratio = w > 0 && h > 0 ? (w < h ? "9:16" : "16:9") : "16:9";
+                const alt = (img?.alt || "").trim();
+                const container = root.closest("[data-media-id], [data-id], [role='listitem']") || root;
+                const mediaId =
+                  pickUuid(vidSrc) ||
+                  pickUuid(thumbSrc) ||
+                  pickUuid(container.getAttribute?.("data-media-id")) ||
+                  pickUuid(container.getAttribute?.("data-id")) ||
+                  pickUuid(root.outerHTML?.slice(0, 4000));
+                return {
+                  vidSrc,
+                  thumbSrc,
+                  mediaId,
+                  aspectRatio: ratio,
+                  prompt: alt && !/^generated (image|video)/i.test(alt) ? alt : "",
+                };
+              }, targetProjectId)
+              .catch(() => ({ vidSrc: "", thumbSrc: "", mediaId: "", aspectRatio: "16:9", prompt: "" }));
+            if (vidMeta.vidSrc && !seenUrls.has(vidMeta.vidSrc)) {
+              seenUrls.add(vidMeta.vidSrc);
+              mediaItems.push({
+                mode: "video",
+                url: vidMeta.vidSrc,
+                thumbSrc: vidMeta.thumbSrc,
+                mediaId: vidMeta.mediaId,
+                aspectRatio: vidMeta.aspectRatio,
+                prompt: vidMeta.prompt,
+              });
+            }
+          }
+        }
+
+        // Collect image URLs (excluding video tile thumbnails & icons)
+        const imgList = await page
+          .evaluate((projId) => {
+            const excluded = String(projId || "").toLowerCase();
+            const uuidRe = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
+            const pickUuid = (str) => {
+              const ms = String(str || "").match(uuidRe) || [];
+              return ms.find((m) => m.toLowerCase() !== excluded) || "";
+            };
+            const out = [];
+            const imgs = Array.from(document.querySelectorAll("img"));
+            for (const img of imgs) {
+              if (img.closest("flow-video-tile")) continue;
+              const raw = img.currentSrc || img.src || img.getAttribute("src") || "";
+              if (!raw) continue;
+              if (
+                raw.includes("zero_states") ||
+                raw.includes("googleusercontent.com/ogw") ||
+                raw.includes("googleusercontent.com/a/") ||
+                raw.includes("gstatic.com")
+              ) {
+                continue;
+              }
+              const w = img.naturalWidth || 0;
+              const h = img.naturalHeight || 0;
+              if (w < 128 || h < 128) continue;
+              let absUrl = raw;
+              try {
+                absUrl = new URL(raw, location.href).href;
+              } catch {
+                // keep raw
+              }
+              const ratio = w === h ? "1:1" : w > h ? "16:9" : "9:16";
+              const alt = (img.alt || "").trim();
+              const tile =
+                img.closest("flow-image-tile, [data-media-id], [data-id], [role='listitem']") ||
+                img.parentElement;
+              const mediaId =
+                pickUuid(absUrl) ||
+                pickUuid(tile?.getAttribute?.("data-media-id")) ||
+                pickUuid(tile?.getAttribute?.("data-id")) ||
+                pickUuid(tile?.outerHTML?.slice(0, 4000));
+              out.push({
+                url: absUrl,
+                mediaId,
+                aspectRatio: ratio,
+                prompt: alt && !/^generated image/i.test(alt) ? alt : "",
+              });
+            }
+            return out;
+          }, targetProjectId)
+          .catch(() => []);
+
+        for (const item of imgList) {
+          if (mediaItems.length >= maxItems) break;
+          if (!seenUrls.has(item.url)) {
+            seenUrls.add(item.url);
+            mediaItems.push({ mode: "image", ...item });
+          }
+        }
+
+        const outputDir = this.store.getState().outputDir || this.store.defaultOutputDir;
+        fs.mkdirSync(outputDir, { recursive: true });
+
+        // Map content hashes of all existing local outputs to their job so we can deduplicate AND backfill missing mediaIds
+        const existingByContentHash = new Map();
+        const existingJobs = this.store.getState().jobs || [];
+        for (const j of existingJobs) {
+          const outs = Array.isArray(j.outputs) ? j.outputs : [];
+          for (let oi = 0; oi < outs.length; oi += 1) {
+            const p = outs[oi]?.path;
+            if (!p) continue;
+            try {
+              if (fs.existsSync(p)) {
+                const buf = fs.readFileSync(p);
+                if (buf.length > 0) {
+                  const h = crypto.createHash("sha256").update(buf).digest("hex");
+                  if (!existingByContentHash.has(h)) {
+                    existingByContentHash.set(h, { jobId: j.id, outputIdx: oi });
+                  }
+                }
+              }
+            } catch {
+              // ignore unreadable files
+            }
+          }
+        }
+
+        let syncedCount = 0;
+        let skippedCount = 0;
+        let failedCount = 0;
+
+        for (const item of mediaItems) {
+          const stableUrl = normalizeMediaUrlForSyncKey(item.url);
+          const stableThumbUrl = item.thumbSrc ? normalizeMediaUrlForSyncKey(item.thumbSrc) : "";
+          const resolvedMediaId =
+            item.mediaId ||
+            rpcUrlToMediaId.get(stableUrl) ||
+            (stableThumbUrl ? rpcUrlToMediaId.get(stableThumbUrl) : "") ||
+            extractUuidFromText(item.url, targetProjectId) ||
+            "";
+
+          const urlHash = crypto.createHash("sha256").update(stableUrl).digest("hex").slice(0, 12);
+          const rawUrlHash = crypto.createHash("sha256").update(item.url).digest("hex").slice(0, 12);
+          const existingSynced =
+            this.store.getSyncedJobByKey(urlHash) || this.store.getSyncedJobByKey(rawUrlHash);
+          if (existingSynced) {
+            if (resolvedMediaId) {
+              this.store.attachJobMediaId(existingSynced.id, resolvedMediaId);
+            }
+            skippedCount += 1;
+            continue;
+          }
+          try {
+            const resp = await this.downloadMedia(page, item.url, { timeoutMs: 60000, retries: 1 });
+            if (!resp.ok) {
+              failedCount += 1;
               continue;
             }
-            const w = img.naturalWidth || 0;
-            const h = img.naturalHeight || 0;
-            if (w < 128 || h < 128) continue;
-            let absUrl = raw;
-            try {
-              absUrl = new URL(raw, location.href).href;
-            } catch {
-              // keep raw
+            const ct = (resp.headers["content-type"] || "").toLowerCase();
+            if (ct.includes("text/html") || ct.includes("application/json")) {
+              failedCount += 1;
+              continue;
             }
-            const ratio = w === h ? "1:1" : w > h ? "16:9" : "9:16";
-            const alt = (img.alt || "").trim();
-            out.push({
-              url: absUrl,
-              aspectRatio: ratio,
-              prompt: alt && !/^generated image/i.test(alt) ? alt : "",
-            });
-          }
-          return out;
-        })
-        .catch(() => []);
+            const body = resp.body;
+            if (!body || body.length === 0) {
+              failedCount += 1;
+              continue;
+            }
 
-      for (const item of imgList) {
-        if (mediaItems.length >= maxItems) break;
-        if (!seenUrls.has(item.url)) {
-          seenUrls.add(item.url);
-          mediaItems.push({ mode: "image", ...item });
+            // Deduplicate by exact file content hash AND backfill mediaId onto matched local jobs
+            const fullContentHash = crypto.createHash("sha256").update(body).digest("hex");
+            const contentKey = fullContentHash.slice(0, 12);
+            const matchedLocal = existingByContentHash.get(fullContentHash);
+            const matchedSynced = this.store.getSyncedJobByKey(contentKey);
+            if (matchedLocal || matchedSynced) {
+              if (resolvedMediaId) {
+                if (matchedLocal) {
+                  this.store.attachJobMediaId(matchedLocal.jobId, resolvedMediaId, matchedLocal.outputIdx);
+                }
+                if (matchedSynced) {
+                  this.store.attachJobMediaId(matchedSynced.id, resolvedMediaId);
+                }
+              }
+              skippedCount += 1;
+              continue;
+            }
+
+            let ext = item.mode === "video" ? ".mp4" : ".png";
+            if (ct.includes("image/webp")) ext = ".webp";
+            else if (ct.includes("image/jpeg") || ct.includes("image/jpg")) ext = ".jpg";
+            else if (ct.includes("image/gif")) ext = ".gif";
+            else if (ct.includes("image/png")) ext = ".png";
+            else if (ct.includes("video/webm")) ext = ".webm";
+            else if (ct.includes("video/quicktime")) ext = ".mov";
+            else if (ct.includes("video/mp4")) ext = ".mp4";
+
+            const shortProj = targetProjectId.slice(0, 8);
+            const destPath = path.join(outputDir, `sync_${shortProj}_${contentKey}${ext}`);
+            fs.writeFileSync(destPath, body);
+
+            const syncedMediaIds = resolvedMediaId ? [resolvedMediaId] : [];
+            const upserted = this.store.upsertSyncedMediaJob({
+              syncKey: contentKey,
+              projectId: targetProjectId,
+              mode: item.mode,
+              outputPath: destPath,
+              prompt: item.prompt,
+              aspectRatio: item.aspectRatio,
+              mediaIds: syncedMediaIds,
+            });
+            existingByContentHash.set(fullContentHash, { jobId: upserted.job.id, outputIdx: 0 });
+            syncedCount += 1;
+          } catch {
+            failedCount += 1;
+          }
+        }
+
+        // Release heavy project page media decoders after sync completes
+        await page.goto("about:blank", { waitUntil: "domcontentloaded", timeout: 5000 }).catch(() => {});
+
+        return {
+          projectId: targetProjectId,
+          totalFound: mediaItems.length,
+          syncedCount,
+          skippedCount,
+          failedCount,
+          state: this.store.getState(),
+        };
+      } finally {
+        page.off("response", onSyncResponse);
+      }
+    });
+  }
+
+  async _deleteMediaTileViaUi(page, mediaId) {
+    const cleanId = String(mediaId || "").trim();
+    if (!cleanId) return { ok: false, found: false, error: "empty_media_id" };
+
+    const markTileById = async () =>
+      page
+        .evaluate((targetId) => {
+          for (const old of document.querySelectorAll("[data-gf-del-target]")) {
+            old.removeAttribute("data-gf-del-target");
+          }
+          const lower = targetId.toLowerCase();
+          const candidates = Array.from(
+            document.querySelectorAll(
+              "flow-image-tile, flow-video-tile, [data-media-id], [data-id], [role='listitem']"
+            )
+          );
+          for (const el of candidates) {
+            const attrMatch =
+              String(el.getAttribute("data-media-id") || "").toLowerCase().includes(lower) ||
+              String(el.getAttribute("data-id") || "").toLowerCase().includes(lower);
+            let mediaMatch = false;
+            if (!attrMatch) {
+              for (const m of el.querySelectorAll("img, video, source, a")) {
+                const val =
+                  m.currentSrc ||
+                  m.src ||
+                  m.href ||
+                  m.getAttribute("src") ||
+                  m.getAttribute("href") ||
+                  "";
+                if (val.toLowerCase().includes(lower)) {
+                  mediaMatch = true;
+                  break;
+                }
+              }
+            }
+            const htmlMatch =
+              !attrMatch && !mediaMatch && (el.outerHTML || "").toLowerCase().includes(lower);
+            if (attrMatch || mediaMatch || htmlMatch) {
+              el.setAttribute("data-gf-del-target", "1");
+              return true;
+            }
+          }
+          return false;
+        }, cleanId)
+        .catch(() => false);
+
+    let found = await markTileById();
+    if (!found) {
+      // Scroll through the project grid to locate lazy-loaded tiles
+      for (let s = 0; s < 4 && !found; s += 1) {
+        await page.mouse.wheel(0, 900).catch(() => {});
+        await page.waitForTimeout(450);
+        found = await markTileById();
+      }
+    }
+    if (!found) {
+      // Video tiles lazily attach <video src> on hover; probe visible video tiles briefly
+      const vTiles = page.locator("flow-video-tile");
+      const vCount = await vTiles.count().catch(() => 0);
+      for (let i = 0; i < Math.min(vCount, 12) && !found; i += 1) {
+        const vt = vTiles.nth(i);
+        await vt.scrollIntoViewIfNeeded().catch(() => {});
+        if (await vt.isVisible().catch(() => false)) {
+          await vt.hover({ timeout: 1500 }).catch(() => {});
+          await page.waitForTimeout(350);
+          found = await markTileById();
+        }
+      }
+    }
+
+    if (!found) {
+      return { ok: false, found: false, error: "tile_not_found_in_dom" };
+    }
+
+    const tile = page.locator('[data-gf-del-target="1"]').first();
+    const rpcResponses = [];
+    const onDeleteResp = (res) => {
+      try {
+        if (!res.url().includes("batchexecute") || res.request().method() !== "POST") return;
+        const p = res
+          .text()
+          .then((text) => ({
+            httpStatus: res.status(),
+            ok: res.ok(),
+            ...parseBatchExecuteResponse(text),
+          }))
+          .catch(() => null);
+        rpcResponses.push(p);
+      } catch {
+        // ignore
+      }
+    };
+    page.on("response", onDeleteResp);
+
+    try {
+      await tile.scrollIntoViewIfNeeded().catch(() => {});
+      await tile.hover({ timeout: 2500 }).catch(() => {});
+      await page.waitForTimeout(300);
+
+      // Try direct delete button inside tile first, otherwise open overflow menu (more_vert)
+      const directDeleteBtn = tile
+        .locator(
+          'button[aria-label*="Delete" i], button[title*="Delete" i], button:has(mat-icon:text-is("delete")), button:has(mat-icon:text-is("delete_outline"))'
+        )
+        .first();
+      let triggered = false;
+      if (await directDeleteBtn.isVisible().catch(() => false)) {
+        await directDeleteBtn.click({ timeout: 2500 });
+        triggered = true;
+      } else {
+        const moreBtn = tile
+          .locator(
+            'button[aria-label*="More" i], button[aria-haspopup="menu"], button:has(mat-icon:text-is("more_vert")), button:has(mat-icon:text-is("more_horiz"))'
+          )
+          .first();
+        if (await moreBtn.isVisible().catch(() => false)) {
+          await moreBtn.click({ timeout: 2500 });
+          await page.waitForTimeout(350);
+          const deleteMenuItem = page
+            .locator(
+              '[role="menuitem"]:has-text("Delete"), [role="menuitem"]:has-text("Remove"), .mat-mdc-menu-panel button:has-text("Delete"), .cdk-overlay-pane button:has-text("Delete"), .cdk-overlay-pane [role="menuitem"]:has(mat-icon:text-is("delete"))'
+            )
+            .first();
+          if (await deleteMenuItem.isVisible().catch(() => false)) {
+            await deleteMenuItem.click({ timeout: 2500 });
+            triggered = true;
+          }
         }
       }
 
-      const outputDir = this.store.getState().outputDir || this.store.defaultOutputDir;
-      fs.mkdirSync(outputDir, { recursive: true });
+      if (!triggered) {
+        await page.keyboard.press("Escape").catch(() => {});
+        return { ok: false, found: true, error: "delete_menu_not_found" };
+      }
 
-      let syncedCount = 0;
-      let skippedCount = 0;
-      let failedCount = 0;
+      // Confirm deletion dialog if Flow shows one
+      await page.waitForTimeout(400);
+      const confirmBtn = page
+        .locator(
+          '[role="dialog"] button:has-text("Delete"), [role="alertdialog"] button:has-text("Delete"), mat-dialog-container button:has-text("Delete"), [role="dialog"] button:has-text("Confirm"), [role="dialog"] button:has-text("Remove"), mat-dialog-container button:has-text("Confirm")'
+        )
+        .first();
+      if (await confirmBtn.isVisible().catch(() => false)) {
+        await confirmBtn.click({ timeout: 2500 });
+      }
 
-      for (const item of mediaItems) {
-        const hash = crypto.createHash("sha256").update(item.url).digest("hex").slice(0, 12);
-        const existing = this.store.getSyncedJobByKey(hash);
-        if (existing) {
-          skippedCount += 1;
-          continue;
+      // Wait for tile removal and RPC settlement
+      const deadline = Date.now() + 4500;
+      let detached = false;
+      while (Date.now() < deadline) {
+        const stillExists = await markTileById();
+        if (!stillExists) {
+          detached = true;
+          break;
         }
-        try {
-          const resp = await this.downloadMedia(page, item.url, { timeoutMs: 60000, retries: 1 });
-          if (!resp.ok) {
-            failedCount += 1;
-            continue;
-          }
-          const ct = (resp.headers["content-type"] || "").toLowerCase();
-          const body = resp.body;
-          if (!body || body.length === 0) {
-            failedCount += 1;
-            continue;
-          }
-          let ext = item.mode === "video" ? ".mp4" : ".png";
-          if (ct.includes("image/webp")) ext = ".webp";
-          else if (ct.includes("image/jpeg") || ct.includes("image/jpg")) ext = ".jpg";
-          else if (ct.includes("image/png")) ext = ".png";
-          else if (ct.includes("video/webm")) ext = ".webm";
-          else if (ct.includes("video/mp4")) ext = ".mp4";
+        await page.waitForTimeout(300);
+      }
 
-          const shortProj = targetProjectId.slice(0, 8);
-          const destPath = path.join(outputDir, `sync_${shortProj}_${hash}${ext}`);
-          fs.writeFileSync(destPath, body);
+      const settledRpcs = (await Promise.all(rpcResponses)).filter(Boolean);
+      for (const r of settledRpcs) {
+        const err = getBatchExecuteRpcError(r);
+        if (err) {
+          return { ok: false, found: true, error: `Flow 网页删除 RPC 失败：${err}` };
+        }
+      }
 
-          this.store.upsertSyncedMediaJob({
-            syncKey: hash,
+      if (detached) {
+        return { ok: true, found: true, method: "ui" };
+      }
+      return { ok: false, found: true, error: "点击网页删除后素材仍存在于项目中" };
+    } finally {
+      page.off("response", onDeleteResp);
+      await page
+        .evaluate(() => {
+          for (const old of document.querySelectorAll("[data-gf-del-target]")) {
+            old.removeAttribute("data-gf-del-target");
+          }
+        })
+        .catch(() => {});
+    }
+  }
+
+  async deleteProjectMedia({ projectId = "", mediaIds = [] } = {}) {
+    const account = this.store.getAccount();
+    const targetProjectId = String(projectId || account.activeProjectId || "").trim();
+    const uniqueIds = [
+      ...new Set(
+        (Array.isArray(mediaIds) ? mediaIds : [])
+          .map((id) => String(id || "").trim())
+          .filter((id) => UUID_RE.test(id) && id !== targetProjectId)
+      ),
+    ];
+    if (!targetProjectId || uniqueIds.length === 0) {
+      return {
+        ok: true,
+        attempted: false,
+        deletedCount: 0,
+        projectId: targetProjectId,
+        mediaIds: [],
+        reason: uniqueIds.length === 0 ? "no_remote_media_id" : "no_project_id",
+      };
+    }
+
+    return this.runExclusive(async () => {
+      const { page } = await this.ensureStarted();
+      const flowOrigin = new URL(
+        withEnglishLocaleUrl(this.store.getState().settings.flowUrl || "https://flow.google.com")
+      ).origin;
+      const projectUrl = `${flowOrigin}/project/${targetProjectId}?hl=en`;
+      if (!page.url().includes(`/project/${targetProjectId}`)) {
+        await this._gotoTarget(page, projectUrl, 30000);
+        await page.waitForTimeout(2200);
+      }
+
+      const authCheck = await this.detectChallengeOrAuthWall(page);
+      if (authCheck.blocked) {
+        return {
+          ok: false,
+          attempted: true,
+          deletedCount: 0,
+          code: authCheck.code,
+          error: authCheck.message,
+        };
+      }
+
+      const deletedIds = [];
+      const fallbackIds = [];
+      const uiErrors = [];
+
+      // 1. Prefer real Flow web UI delete (sends Flow's live RPC and verifies tile removal)
+      for (const id of uniqueIds) {
+        const uiRes = await this._deleteMediaTileViaUi(page, id).catch((err) => ({
+          ok: false,
+          found: false,
+          error: err?.message || String(err),
+        }));
+        if (uiRes.ok) {
+          deletedIds.push(id);
+        } else {
+          fallbackIds.push(id);
+          if (uiRes.error && uiRes.error !== "tile_not_found_in_dom") {
+            uiErrors.push(uiRes.error);
+          }
+        }
+      }
+
+      // 2. Fallback to pGCYOe RPC for any IDs not currently mounted in DOM, with strict RPC error checking
+      if (fallbackIds.length > 0) {
+        const entries = fallbackIds.map((id) => [id, null, null, [null, null, 1], targetProjectId]);
+        const res = await this.callBatchExecute(
+          page,
+          "pGCYOe",
+          [entries, [["metadata.archived"]]],
+          { sourcePath: `/project/${targetProjectId}` }
+        ).catch((err) => ({ ok: false, httpStatus: 0, errors: [err?.message || String(err)], frames: [] }));
+
+        const rpcErr = getBatchExecuteRpcError(res, "pGCYOe");
+        if (rpcErr) {
+          const detail = uiErrors.length > 0 ? `${uiErrors[0]}；回退 RPC (pGCYOe) ${rpcErr}` : `远端删除 RPC (pGCYOe) 失败：${rpcErr}`;
+          return {
+            ok: false,
+            attempted: true,
+            deletedCount: deletedIds.length,
             projectId: targetProjectId,
-            mode: item.mode,
-            outputPath: destPath,
-            prompt: item.prompt,
-            aspectRatio: item.aspectRatio,
-          });
-          syncedCount += 1;
-        } catch {
-          failedCount += 1;
+            mediaIds: deletedIds,
+            error: detail,
+          };
         }
+        deletedIds.push(...fallbackIds);
       }
 
       return {
+        ok: deletedIds.length > 0,
+        attempted: true,
+        deletedCount: deletedIds.length,
         projectId: targetProjectId,
-        totalFound: mediaItems.length,
-        syncedCount,
-        skippedCount,
-        failedCount,
-        state: this.store.getState(),
+        mediaIds: deletedIds,
       };
     });
+  }
+
+  async openLoginWindow(targetUrl) {
+    return this.runExclusive(async () => {
+      if (this._loginProc && this._loginProc.exitCode === null) {
+        return {
+          ok: true,
+          alreadyOpen: true,
+          pid: this._loginProc.pid,
+          message:
+            "独立 Chrome 登录窗口已打开，请在窗口中完成 Google Flow 登录后关闭窗口，然后点击「检测会话」。",
+        };
+      }
+
+      // Detect graphical display on Linux before releasing headless instance
+      const env = { ...process.env };
+      if (process.platform === "linux" && !env.DISPLAY && !env.WAYLAND_DISPLAY) {
+        let detectedDisplay = "";
+        let detectedWayland = "";
+        try {
+          const xEntries = fs.readdirSync("/tmp/.X11-unix").filter((f) => /^X\d+$/.test(f));
+          if (xEntries.length > 0) {
+            xEntries.sort();
+            detectedDisplay = `:${xEntries[0].slice(1)}`;
+          }
+        } catch {
+          // no X11 sockets
+        }
+        if (!detectedDisplay && env.XDG_RUNTIME_DIR) {
+          try {
+            const wEntries = fs
+              .readdirSync(env.XDG_RUNTIME_DIR)
+              .filter((f) => /^wayland-\d+$/.test(f));
+            if (wEntries.length > 0) {
+              wEntries.sort();
+              detectedWayland = wEntries[0];
+            }
+          } catch {
+            // no Wayland sockets
+          }
+        }
+        if (detectedDisplay) {
+          env.DISPLAY = detectedDisplay;
+        } else if (detectedWayland) {
+          env.WAYLAND_DISPLAY = detectedWayland;
+        } else {
+          throw new FlowBrowserError(
+            "NO_DISPLAY",
+            "当前服务器未检测到图形桌面环境（无 DISPLAY / WAYLAND_DISPLAY），无法弹出可视化 Chrome 窗口；请在带桌面/VNC 的环境使用，或改用 Cookie 导入。"
+          );
+        }
+      }
+
+      // Close headless browser cleanly so SingletonLock is released for the visible window
+      await this.close();
+      fs.mkdirSync(this.profileDir, { recursive: true });
+      const lockCheck = cleanupStaleSingletonLock(this.profileDir);
+      if (!lockCheck.cleaned && lockCheck.reason === "alive") {
+        throw new FlowBrowserError(
+          "BROWSER_LOCKED",
+          `Chrome profile 正在被另一进程 (PID ${lockCheck.pid}) 占用，请先关闭该窗口后重试。`
+        );
+      }
+
+      const chromePath = findChromeExecutable();
+      const settingsProxy = this.store.getState().settings.proxyServer || "";
+      const effectiveProxy = resolveProxyServer(settingsProxy);
+      const flowUrl = withEnglishLocaleUrl(
+        targetUrl || this.store.getState().settings.flowUrl || "https://flow.google.com"
+      );
+
+      const args = [
+        `--user-data-dir=${this.profileDir}`,
+        "--window-size=1200,820",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-blink-features=AutomationControlled",
+        "--lang=en-US",
+        ...(effectiveProxy ? [`--proxy-server=${effectiveProxy}`] : []),
+        flowUrl,
+      ];
+
+      const proc = spawn(chromePath, args, {
+        env,
+        stdio: "ignore",
+        detached: false,
+      });
+      this._loginProc = proc;
+      proc.once("exit", () => {
+        if (this._loginProc === proc) {
+          this._loginProc = null;
+        }
+      });
+
+      return {
+        ok: true,
+        alreadyOpen: false,
+        pid: proc.pid,
+        profileDir: this.profileDir,
+        url: flowUrl,
+        message:
+          "已启动独立 Chrome 登录窗口。请在窗口内完成 Google Flow 登录后关闭该窗口，然后点击「检测会话」即可长期保活。",
+      };
+    });
+  }
+}
+
+export function normalizeMediaUrlForSyncKey(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl || ""));
+    return `${u.origin}${u.pathname}`;
+  } catch {
+    return String(rawUrl || "").split("?")[0];
   }
 }
 

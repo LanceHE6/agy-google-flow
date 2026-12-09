@@ -278,8 +278,11 @@ function defaultModelsResponse() {
   return {
     content: [{ type: "text", text: "ok" }],
     structuredContent: {
-      image: ["Nano Banana 2.1", "Nano Banana 2 Lite", "Nano Banana Pro"],
-      video: ["Veo 3.1 - Lite", "Veo 3.1 - Fast", "Veo 3.1 - Quality", "Omni 1.2 Flash"],
+      image: ["Nano Banana 3", "Nano Banana 2.1", "Nano Banana 2 Lite"],
+      video: [
+        "Omni 1.2 Flash",
+        "Veo 3.1 - Lite",
+      ],
     },
   };
 }
@@ -666,13 +669,15 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
       await frame.locator("#btn-import-cookies").click();
       await frame.locator("#credits-pill").getByText("1,050 积分").waitFor({ state: "visible" });
 
-      // Settings drawer in narrow viewport: open & close via button, then reopen & save
-      await frame.locator("#btn-toggle-settings-drawer").click();
+      // Settings drawer in narrow viewport: open via sidebar button & close, then reopen & save
+      await frame.locator("#btn-toggle-sidebar").click();
+      await frame.locator("#btn-sidebar-settings").click();
       await frame.locator("#settings-drawer").waitFor({ state: "visible" });
       await frame.locator("#btn-close-settings-drawer").click();
       await frame.locator("#settings-drawer").waitFor({ state: "detached" });
 
-      await frame.locator("#btn-toggle-settings-drawer").click();
+      await frame.locator("#btn-toggle-sidebar").click();
+      await frame.locator("#btn-sidebar-settings").click();
       await frame.locator("#settings-drawer").waitFor({ state: "visible" });
       await frame.locator("#cfg-proxy").fill("http://127.0.0.1:7890");
       assert.equal(await frame.locator("#cfg-max-credits").count(), 0, "maxCredits setting should be removed");
@@ -715,17 +720,48 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
         assert.equal(inv.popoverOutOfBounds, null, `${vp.width}x${vp.height} params popover clipped: ${JSON.stringify(inv.popoverOutOfBounds)}`);
       }
 
-      // Switch to video mode inside params popover & verify model-specific duration controls
+      // Image models capability switching: Nano Banana 3 (1k/2k + thinking) vs 2.1 (thinking only) vs 2 Lite (count only)
+      await frame.locator("#model-picker-trigger").click();
+      await frame.locator("[data-select-model='Nano Banana 3']").click();
+      await frame.locator("[data-select-resolution='2k']").waitFor({ state: "visible" });
+      await frame.locator("[data-select-thinking='medium']").waitFor({ state: "visible" });
+      await frame.locator("#model-picker-trigger").click();
+      await frame.locator("[data-select-model='Nano Banana 2.1']").click();
+      assert.equal(await frame.locator("[data-select-resolution='2k']").count(), 0, "Nano Banana 2.1 must not show 1K/2K resolution");
+      await frame.locator("[data-select-thinking='high']").waitFor({ state: "visible" });
+      await frame.locator("#model-picker-trigger").click();
+      await frame.locator("[data-select-model='Nano Banana 2 Lite']").click();
+      assert.equal(await frame.locator("[data-select-thinking='medium']").count(), 0, "Nano Banana 2 Lite must not show thinking level");
+
+      // Image 14-ratio 2-column grid menu
+      await frame.locator("#ratio-picker-trigger").click();
+      assert.equal(await frame.locator("#ratio-picker-menu [data-select-ratio]").count(), 14, "Image ratio picker must render all 14 aspect ratios");
+      await frame.locator("[data-select-ratio='21:9']").click();
+
+      // Switch to video mode inside params popover & verify model-specific controls
       await frame.locator("#mode-video").click();
-      await frame.locator("[data-select-resolution='720p']").waitFor({ state: "visible" });
+      await frame.locator("#video-mode-frames").waitFor({ state: "visible" });
+      await frame.locator("#video-mode-ingredients").waitFor({ state: "visible" });
+      // Default Veo 3.1 - Lite from mock state: no resolution, no duration slider, 10 credits
+      assert.equal(await frame.locator("[data-select-resolution='720p']").count(), 0, "Veo 3.1 - Lite must not show resolution toggle");
       assert.equal(await frame.locator("#duration-slider").count(), 0, "Veo 3.1 series must not show duration slider");
-      await frame.locator("#model-select").selectOption("Omni 1.2 Flash");
+      await frame.locator("#params-credits-estimate").getByText("10 积分").waitFor({ state: "visible" });
+
+      // Verify only 2 video models are listed (Omni 1.2 Flash + Veo 3.1 - Lite)
+      await frame.locator("#model-picker-trigger").click();
+      assert.equal(
+        await frame.locator("#model-picker-menu [data-select-model]").count(),
+        2,
+        "Video model picker must list only Omni 1.2 Flash and Veo 3.1 - Lite"
+      );
+      await frame.locator("[data-select-model='Omni 1.2 Flash']").click();
+      await frame.locator("[data-select-resolution='360p']").waitFor({ state: "visible" });
+      await frame.locator("[data-select-resolution='720p']").waitFor({ state: "visible" });
       await frame.locator("#duration-slider").waitFor({ state: "visible" });
       assert.equal(await frame.locator("#duration-slider").getAttribute("min"), "3");
       assert.equal(await frame.locator("#duration-slider").getAttribute("max"), "15");
-      await frame.locator("#model-select").selectOption("Omni 1.1 Flash");
-      await frame.locator("[data-select-duration='4']").waitFor({ state: "visible" });
-      await frame.locator("[data-select-duration='10']").waitFor({ state: "visible" });
+      await frame.locator("#duration-slider").fill("15");
+      await frame.locator("#params-credits-estimate").getByText("60 积分").waitFor({ state: "visible" });
       {
         const inv = await inspectFrameInvariants(contentFrame);
         assert.equal(inv.overflowX, false, `${vp.width}x${vp.height} video params popover caused overflow`);
@@ -963,17 +999,22 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
 
     // Choose 1:1 via Flow-style params popover -> switch to Video -> must clamp to 16:9
     await frame.locator("#btn-popover-params").click();
-    await frame.locator("#ratio-select").selectOption("1:1");
-    assert.equal(await frame.locator("#ratio-select").inputValue(), "1:1");
+    await frame.locator("#ratio-picker-trigger").click();
+    await frame.locator("[data-select-ratio='1:1']").click();
+    await frame.locator("#ratio-picker-trigger").getByText("1:1").waitFor({ state: "visible" });
 
     await frame.locator("#mode-video").click();
-    assert.equal(await frame.locator("#ratio-select").inputValue(), "16:9");
-    // Veo 3.1 has no duration control; Omni 1.2 Flash has 3-15s slider; Omni 1.1 Flash has 4/6/8/10s tabs
+    assert.equal(
+      await frame.locator("[data-select-ratio='16:9']").getAttribute("aria-pressed"),
+      "true"
+    );
+    // Veo 3.1 has no resolution/duration control; Omni 1.2 Flash has 360p/720p + 3-15s slider
     assert.equal(await frame.locator("#duration-slider").count(), 0);
-    await frame.locator("#model-select").selectOption("Omni 1.2 Flash");
+    await frame.locator("#model-picker-trigger").click();
+    await frame.locator("[data-select-model='Omni 1.2 Flash']").click();
     await frame.locator("#duration-slider").waitFor({ state: "visible" });
     await frame.locator("#duration-slider").fill("12");
-    await frame.locator("#duration-slider-value").getByText("12s").waitFor({ state: "visible" });
+    await frame.locator("#duration-slider-value").getByText("12 秒").waitFor({ state: "visible" });
     await frame.locator("[data-select-resolution='720p']").waitFor({ state: "visible" });
     await frame.locator("#btn-popover-params").click();
 
@@ -1024,6 +1065,11 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
     assert.equal(genCall.params.arguments.aspectRatio, "16:9");
     assert.deepEqual(genCall.params.arguments.referenceImagePaths, ["/tmp/flow-uploads/start-frame.png"]);
     assert.equal(genCall.params.arguments.endFramePath, "/tmp/flow-uploads/end-frame.png");
+    assert.equal(
+      await frame.locator(".composer-attachments .chip").count(),
+      0,
+      "Reference and end-frame chips must clear from composer after successful submit"
+    );
 
     // Part B: Verify auto-translate checkbox & AI polish button are removed and inline clear X works
     assert.equal(await frame.locator("#translate-check").count(), 0, "auto-translate checkbox should be removed");
@@ -2015,7 +2061,7 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
       await frame.locator("img[alt='m3_1.png']").waitFor({ state: "visible" });
 
       // Modal stacking & Escape order: #settings-drawer -> #dir-browser-modal -> Escape closes #dir-browser-modal first -> Escape closes #settings-drawer
-      await frame.locator("#btn-toggle-settings-drawer").click();
+      await frame.locator("#btn-sidebar-settings").click();
       await frame.locator("#settings-drawer").waitFor({ state: "visible" });
       await frame.locator("#btn-browse-outdir").click();
       await frame.locator("#dir-browser-modal").waitFor({ state: "visible" });
@@ -2034,7 +2080,7 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
       await frame.locator("#settings-drawer").waitFor({ state: "detached" });
 
       // Enter key submission in #dir-new-folder-input
-      await frame.locator("#btn-toggle-settings-drawer").click();
+      await frame.locator("#btn-sidebar-settings").click();
       await frame.locator("#btn-browse-outdir").click();
       await frame.locator("#dir-new-folder-input").waitFor({ state: "visible" });
       await frame.locator("#dir-new-folder-input").fill("enter_created_folder");
@@ -2415,7 +2461,8 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
       );
 
       // #dir-browser-modal breadcrumb check for currentPath: "/home/hycer"
-      await frame360.locator("#btn-toggle-settings-drawer").click();
+      await frame360.locator("#btn-toggle-sidebar").click();
+      await frame360.locator("#btn-sidebar-settings").click();
       await frame360.locator("#settings-drawer").waitFor({ state: "visible" });
       await frame360.locator("#btn-browse-outdir").click();
       await frame360.locator("#dir-browser-modal").waitFor({ state: "visible" });
@@ -2446,5 +2493,542 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
       assert.deepEqual(errors360, []);
       await ctx360.close();
     }
+  });
+
+  // 10. Manual #btn-toggle-theme + localStorage persistence + Host Variable Conflict Guard
+  await t.test("Manual #btn-toggle-theme + localStorage persistence + Host Variable Conflict Guard", async () => {
+    const darkHostVars = {
+      "--color-background-primary": "rgb(14, 17, 23)",
+      "--color-background-secondary": "rgb(22, 27, 36)",
+      "--color-background-tertiary": "rgb(34, 41, 54)",
+      "--color-text-primary": "rgb(240, 244, 248)",
+      "--color-border-primary": "rgb(52, 62, 80)",
+    };
+
+    const makeMockState = () => ({
+      auth: { status: "logged_in", accountHint: "studio.user@example.com" },
+      account: { email: "studio.user@example.com", credits: 1240, recaptchaReady: true },
+      jobs: [
+        {
+          id: "job_theme_run",
+          mode: "video",
+          prompt: "主题冲突守护测试进行中任务",
+          model: "Veo 3.1 - Lite",
+          aspectRatio: "16:9",
+          duration: 8,
+          resolution: "720p",
+          count: 1,
+          status: "running",
+          progress: { stage: "generating", percent: 50, message: "正在渲染…" },
+          outputs: [],
+          createdAt: "2026-12-08T02:05:00.000Z",
+        },
+        {
+          id: "job_theme_done",
+          mode: "image",
+          prompt: "主题切换对比度校验作品",
+          model: "Nano Banana 2.1",
+          aspectRatio: "16:9",
+          count: 1,
+          status: "completed",
+          outputs: [
+            { path: "/tmp/flow-outputs/theme_guard_1.png", filename: "theme_guard_1.png", mimeType: "image/png", exists: true },
+          ],
+          createdAt: "2026-12-08T02:00:00.000Z",
+        },
+      ],
+    });
+
+    const inspectThemeAndContrast = async (contentFrame) =>
+      contentFrame.evaluate(() => {
+        const parseRgba = (str) => {
+          const m = String(str || "").match(
+            /rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)/i
+          );
+          if (!m) return null;
+          return {
+            r: Number(m[1]),
+            g: Number(m[2]),
+            b: Number(m[3]),
+            a: m[4] === undefined ? 1 : Number(m[4]),
+          };
+        };
+        const compositeOver = (fg, bg) => {
+          const a = fg.a ?? 1;
+          return {
+            r: fg.r * a + bg.r * (1 - a),
+            g: fg.g * a + bg.g * (1 - a),
+            b: fg.b * a + bg.b * (1 - a),
+            a: 1,
+          };
+        };
+        const effectiveBg = (el) => {
+          const chain = [];
+          let cur = el;
+          while (cur && cur.nodeType === 1) {
+            const bg = parseRgba(getComputedStyle(cur).backgroundColor);
+            if (bg && bg.a > 0) chain.unshift(bg);
+            cur = cur.parentElement;
+          }
+          let acc =
+            document.documentElement.getAttribute("data-theme") === "dark"
+              ? { r: 17, g: 19, b: 23, a: 1 }
+              : { r: 255, g: 255, b: 255, a: 1 };
+          for (const layer of chain) {
+            acc = compositeOver(layer, acc);
+          }
+          return acc;
+        };
+        const relLum = ({ r, g, b }) => {
+          const toLin = (c) => {
+            const s = c / 255;
+            return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+          };
+          return 0.2126 * toLin(r) + 0.7152 * toLin(g) + 0.0722 * toLin(b);
+        };
+        const measure = (selector) => {
+          const el = document.querySelector(selector);
+          if (!el) throw new Error(`Missing contrast target: ${selector}`);
+          const bg = effectiveBg(el);
+          const rawFg = parseRgba(getComputedStyle(el).color);
+          const fg = rawFg.a < 1 ? compositeOver(rawFg, bg) : rawFg;
+          const l1 = relLum(fg);
+          const l2 = relLum(bg);
+          return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+        };
+
+        const ratios = {};
+        for (const sel of [
+          "body",
+          ".studio-topbar",
+          "#studio-sidebar",
+          ".sidebar-label",
+          ".gallery-card",
+          ".gallery-meta-line",
+          ".credits-pill",
+          ".badge-accent",
+          ".btn-tinted",
+          ".composer-dock",
+        ]) {
+          ratios[sel] = measure(sel);
+        }
+
+        const rootStyle = document.documentElement.style;
+        return {
+          theme: document.documentElement.getAttribute("data-theme"),
+          storedPref: window.localStorage.getItem("gf-studio-theme-pref"),
+          inlineHostBgVar: rootStyle.getPropertyValue("--color-background-primary").trim(),
+          inlineHostFgVar: rootStyle.getPropertyValue("--color-text-primary").trim(),
+          bodyBg: getComputedStyle(document.body).backgroundColor,
+          bodyFg: getComputedStyle(document.body).color,
+          topbarBg: getComputedStyle(document.querySelector(".studio-topbar")).backgroundColor,
+          ratios,
+        };
+      });
+
+    const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const page = await context.newPage();
+    const errors = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") errors.push(`console.error: ${msg.text()}`);
+    });
+    page.on("pageerror", (err) => errors.push(`pageerror: ${err.message}`));
+
+    await page.goto(server.url);
+    await page.exposeFunction("__handleToolCall", (name, args) => {
+      if (name === "get_state") {
+        return { content: [{ type: "text", text: "ok" }], structuredContent: makeMockState() };
+      }
+      if (name === "flow_list_models") return defaultModelsResponse();
+      if (name === "get_media_preview") {
+        return {
+          content: [{ type: "text", text: "ok" }],
+          structuredContent: { path: args.path, mimeType: "image/png", previewable: true, dataUrl: TINY_PNG_DATA_URL },
+        };
+      }
+      return { content: [{ type: "text", text: "ok" }], structuredContent: { ok: true } };
+    });
+
+    await page.evaluate((vars) => {
+      window.__setMockConfig({
+        capabilities: { message: {}, openLinks: {}, serverTools: {} },
+        context: { theme: "dark", styles: { variables: vars } },
+      });
+      window.__mountStudio();
+    }, darkHostVars);
+
+    const frame = page.frameLocator("#studio-frame");
+    await frame.locator("img[alt='theme_guard_1.png']").waitFor({ state: "visible" });
+    const frameHandle = await page.$("#studio-frame");
+    const contentFrame = await frameHandle.contentFrame();
+
+    const initialDark = await inspectThemeAndContrast(contentFrame);
+    assert.equal(initialDark.theme, "dark");
+    assert.equal(initialDark.bodyBg, "rgb(14, 17, 23)");
+    for (const [sel, ratio] of Object.entries(initialDark.ratios)) {
+      assert.ok(ratio >= 4.5, `Initial dark ${sel} contrast >= 4.5 (got ${ratio.toFixed(2)})`);
+    }
+
+    // Click #btn-toggle-theme -> manual light override strips conflicting dark host CSS vars
+    await frame.locator("#btn-toggle-theme").click();
+    await contentFrame.waitForFunction(() => document.documentElement.getAttribute("data-theme") === "light");
+    await page.waitForTimeout(100);
+
+    const manualLight = await inspectThemeAndContrast(contentFrame);
+    assert.equal(manualLight.theme, "light");
+    assert.equal(manualLight.storedPref, "light");
+    assert.equal(manualLight.inlineHostBgVar, "", "Conflicting dark host bg var must be stripped");
+    assert.equal(manualLight.inlineHostFgVar, "", "Conflicting dark host fg var must be stripped");
+    assert.notEqual(manualLight.bodyBg, initialDark.bodyBg);
+    assert.notEqual(manualLight.topbarBg, initialDark.topbarBg);
+    for (const [sel, ratio] of Object.entries(manualLight.ratios)) {
+      assert.ok(ratio >= 4.5, `Manual light ${sel} contrast >= 4.5 (got ${ratio.toFixed(2)})`);
+    }
+
+    // Open new page in same context (persisted localStorage) with same dark host getHostContext()
+    const pageReloaded = await context.newPage();
+    pageReloaded.on("console", (msg) => {
+      if (msg.type() === "error") errors.push(`console.error: ${msg.text()}`);
+    });
+    pageReloaded.on("pageerror", (err) => errors.push(`pageerror: ${err.message}`));
+
+    await pageReloaded.goto(server.url);
+    await pageReloaded.exposeFunction("__handleToolCall", (name, args) => {
+      if (name === "get_state") {
+        return { content: [{ type: "text", text: "ok" }], structuredContent: makeMockState() };
+      }
+      if (name === "flow_list_models") return defaultModelsResponse();
+      if (name === "get_media_preview") {
+        return {
+          content: [{ type: "text", text: "ok" }],
+          structuredContent: { path: args.path, mimeType: "image/png", previewable: true, dataUrl: TINY_PNG_DATA_URL },
+        };
+      }
+      return { content: [{ type: "text", text: "ok" }], structuredContent: { ok: true } };
+    });
+
+    await pageReloaded.evaluate((vars) => {
+      window.__setMockConfig({
+        capabilities: { message: {}, openLinks: {}, serverTools: {} },
+        context: { theme: "dark", styles: { variables: vars } },
+      });
+      window.__mountStudio();
+    }, darkHostVars);
+
+    const frame2 = pageReloaded.frameLocator("#studio-frame");
+    await frame2.locator("img[alt='theme_guard_1.png']").waitFor({ state: "visible" });
+    const frameHandle2 = await pageReloaded.$("#studio-frame");
+    const contentFrame2 = await frameHandle2.contentFrame();
+
+    const reloadedLight = await inspectThemeAndContrast(contentFrame2);
+    assert.equal(reloadedLight.theme, "light", "Persisted localStorage manual light pref must win on reload");
+    assert.equal(reloadedLight.storedPref, "light");
+    assert.equal(reloadedLight.inlineHostBgVar, "");
+    for (const [sel, ratio] of Object.entries(reloadedLight.ratios)) {
+      assert.ok(ratio >= 4.5, `Reloaded light ${sel} contrast >= 4.5 (got ${ratio.toFixed(2)})`);
+    }
+
+    // Live onhostcontextchanged: light -> dark with variables overrides manual pref back to host dark
+    await pageReloaded.evaluate(() => {
+      window.__pushHostContext({ theme: "light", styles: { variables: {} } });
+    });
+    await pageReloaded.waitForTimeout(80);
+    const liveLight = await inspectThemeAndContrast(contentFrame2);
+    assert.equal(liveLight.theme, "light");
+    assert.equal(liveLight.storedPref, null, "Live host theme change clears manual localStorage override");
+    assert.equal(liveLight.inlineHostBgVar, "", "Live host light theme must strip stale dark host bg variable");
+    assert.equal(liveLight.inlineHostFgVar, "", "Live host light theme must strip stale dark host fg variable");
+    assert.notEqual(liveLight.bodyBg, initialDark.bodyBg, "Live host light theme bodyBg must differ from dark bodyBg");
+    assert.notEqual(liveLight.topbarBg, initialDark.topbarBg, "Live host light theme topbarBg must differ from dark topbarBg");
+    for (const [sel, ratio] of Object.entries(liveLight.ratios)) {
+      assert.ok(ratio >= 4.5, `Live light ${sel} contrast >= 4.5 (got ${ratio.toFixed(2)})`);
+    }
+
+    await pageReloaded.evaluate((vars) => {
+      window.__pushHostContext({ theme: "dark", styles: { variables: vars } });
+    }, darkHostVars);
+    await pageReloaded.waitForTimeout(80);
+    const liveDark = await inspectThemeAndContrast(contentFrame2);
+    assert.equal(liveDark.theme, "dark");
+    assert.equal(liveDark.storedPref, null);
+    assert.equal(liveDark.bodyBg, "rgb(14, 17, 23)");
+    for (const [sel, ratio] of Object.entries(liveDark.ratios)) {
+      assert.ok(ratio >= 4.5, `Live dark ${sel} contrast >= 4.5 (got ${ratio.toFixed(2)})`);
+    }
+
+    assert.deepEqual(errors, []);
+    await context.close();
+  });
+
+  // 11. Project switcher & multi-select batch download/delete flows
+  await t.test("Project switcher (refresh, select, create, sync) & multi-select batch download/delete", async () => {
+    const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const page = await context.newPage();
+    const errors = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") errors.push(`console.error: ${msg.text()}`);
+    });
+    page.on("pageerror", (err) => errors.push(`pageerror: ${err.message}`));
+
+    await page.goto(server.url);
+
+    let projectsState = [{ id: "proj_1", title: "Project One" }];
+    let activeProjectId = "proj_1";
+    let activeProjectTitle = "Project One";
+    let jobsState = [
+      {
+        id: "job_b_img",
+        mode: "image",
+        prompt: "批量测试图片任务",
+        model: "Nano Banana 2.1",
+        aspectRatio: "16:9",
+        count: 2,
+        status: "completed",
+        outputs: [
+          { path: "/tmp/flow-outputs/batch_1.png", filename: "batch_1.png", mimeType: "image/png", exists: true },
+          { path: "/tmp/flow-outputs/batch_2.png", filename: "batch_2.png", mimeType: "image/png", exists: true },
+        ],
+        createdAt: "2026-12-08T02:00:00.000Z",
+      },
+      {
+        id: "job_b_vid",
+        mode: "video",
+        prompt: "批量测试视频任务",
+        model: "Veo 3.1 - Lite",
+        aspectRatio: "16:9",
+        duration: 8,
+        resolution: "720p",
+        count: 1,
+        status: "completed",
+        outputs: [
+          { path: "/tmp/flow-outputs/batch_3.mp4", filename: "batch_3.mp4", mimeType: "video/mp4", exists: true },
+        ],
+        createdAt: "2026-12-08T02:01:00.000Z",
+      },
+    ];
+
+    const buildAccountState = () => ({
+      email: "studio.user@example.com",
+      credits: 1240,
+      recaptchaReady: true,
+      activeProjectId,
+      activeProjectTitle,
+      projects: projectsState,
+    });
+
+    await page.exposeFunction("__handleToolCall", (name, args) => {
+      if (name === "get_state") {
+        return {
+          content: [{ type: "text", text: "ok" }],
+          structuredContent: {
+            auth: { status: "logged_in", accountHint: "studio.user@example.com" },
+            account: buildAccountState(),
+            settings: {
+              flowUrl: "https://flow.google.com",
+              defaultMode: "image",
+              defaultImageModel: "Nano Banana 2.1",
+              defaultVideoModel: "Veo 3.1 - Lite",
+              defaultAspectRatio: "16:9",
+              defaultCount: 1,
+              outputDir: "/tmp/flow-outputs",
+            },
+            jobs: jobsState,
+            outputDir: "/tmp/flow-outputs",
+          },
+        };
+      }
+      if (name === "flow_list_models") return defaultModelsResponse();
+      if (name === "get_media_preview") {
+        if (args.path.endsWith(".mp4")) {
+          return {
+            content: [{ type: "text", text: "ok" }],
+            structuredContent: {
+              path: args.path,
+              mimeType: "video/mp4",
+              previewable: Boolean(args.includeVideoDataUrl),
+              dataUrl: args.includeVideoDataUrl ? TINY_VIDEO_DATA_URL : null,
+            },
+          };
+        }
+        return {
+          content: [{ type: "text", text: "ok" }],
+          structuredContent: { path: args.path, mimeType: "image/png", previewable: true, dataUrl: TINY_PNG_DATA_URL },
+        };
+      }
+      if (name === "flow_list_projects") {
+        projectsState = [
+          { id: "proj_1", title: "Project One" },
+          { id: "proj_2", title: "Project Two" },
+        ];
+        return {
+          content: [{ type: "text", text: "ok" }],
+          structuredContent: {
+            ok: true,
+            projects: projectsState,
+            state: { account: buildAccountState() },
+          },
+        };
+      }
+      if (name === "flow_select_project") {
+        activeProjectId = args.projectId;
+        activeProjectTitle =
+          projectsState.find((p) => p.id === args.projectId)?.title || args.projectId;
+        return {
+          content: [{ type: "text", text: "ok" }],
+          structuredContent: {
+            ok: true,
+            activeProjectId,
+            activeProjectTitle,
+            state: { account: buildAccountState() },
+          },
+        };
+      }
+      if (name === "flow_create_project") {
+        const title = args.title || "New Project";
+        projectsState = [{ id: "proj_3", title }, ...projectsState];
+        activeProjectId = "proj_3";
+        activeProjectTitle = title;
+        return {
+          content: [{ type: "text", text: "ok" }],
+          structuredContent: {
+            ok: true,
+            activeProjectId,
+            activeProjectTitle,
+            state: { account: buildAccountState() },
+          },
+        };
+      }
+      if (name === "flow_sync_project_media") {
+        jobsState = [
+          {
+            id: "sync_media_1",
+            mode: "image",
+            prompt: "同步自 Google Flow 的图片",
+            model: "Flow Image (Synced)",
+            aspectRatio: "16:9",
+            count: 1,
+            projectId: activeProjectId,
+            status: "completed",
+            outputs: [
+              { path: "/tmp/flow-outputs/synced_1.png", filename: "synced_1.png", mimeType: "image/png", exists: true },
+            ],
+            createdAt: "2026-12-08T02:05:00.000Z",
+          },
+          ...jobsState,
+        ];
+        return {
+          content: [{ type: "text", text: "ok" }],
+          structuredContent: {
+            ok: true,
+            syncedCount: 1,
+            skippedCount: 0,
+            failedCount: 0,
+            state: { jobs: jobsState },
+          },
+        };
+      }
+      if (name === "browse_directories") {
+        return {
+          content: [{ type: "text", text: "ok" }],
+          structuredContent: {
+            ok: true,
+            currentPath: "/tmp/flow-exports",
+            parentPath: "/tmp",
+            shortcuts: [{ label: "导出目录", path: "/tmp/flow-exports" }],
+            directories: [],
+          },
+        };
+      }
+      if (name === "save_media_copy") {
+        return {
+          content: [{ type: "text", text: "ok" }],
+          structuredContent: {
+            ok: true,
+            savedPath: args.targetPath || `/tmp/flow-exports/${path.basename(args.sourcePath)}`,
+          },
+        };
+      }
+      if (name === "delete_media") {
+        jobsState = jobsState
+          .map((j) =>
+            j.id === args.jobId || !args.jobId
+              ? { ...j, outputs: (j.outputs || []).filter((o) => o.path !== args.path) }
+              : j
+          )
+          .filter((j) => !(j.status === "completed" && j.outputs.length === 0));
+        return {
+          content: [{ type: "text", text: "ok" }],
+          structuredContent: {
+            ok: true,
+            deleted: true,
+            deletedFile: true,
+            state: { jobs: jobsState },
+          },
+        };
+      }
+      return { content: [{ type: "text", text: "ok" }], structuredContent: { ok: true } };
+    });
+
+    await page.evaluate(() => window.__mountStudio());
+    const frame = page.frameLocator("#studio-frame");
+
+    await frame.locator("img[alt='batch_1.png']").waitFor({ state: "visible" });
+    assert.equal(await frame.locator("#project-select").inputValue(), "proj_1");
+
+    // 1. Refresh projects -> select proj_2 -> create proj_3 -> sync project media
+    await frame.locator("#btn-sidebar-refresh-projects").click();
+    await frame.locator("#project-select option[value='proj_2']").waitFor({ state: "attached" });
+
+    await frame.locator("#project-select").selectOption("proj_2");
+    await frame.locator(".alert-banner").getByText("Project Two").waitFor({ state: "visible" });
+    assert.equal(await frame.locator("#project-select").inputValue(), "proj_2");
+
+    await frame.locator("#btn-sidebar-new-project").click();
+    await frame.locator("#create-project-modal").waitFor({ state: "visible" });
+    await frame.locator("#new-project-title-input").fill("Autumn Campaign");
+    await frame.locator("#btn-confirm-create-project").click();
+    await frame.locator("#create-project-modal").waitFor({ state: "detached" });
+    assert.equal(await frame.locator("#project-select").inputValue(), "proj_3");
+
+    await frame.locator("#btn-sidebar-sync-media").click();
+    await frame.locator("img[alt='synced_1.png']").waitFor({ state: "visible" });
+    assert.equal(await frame.locator(".gallery-card").count(), 4);
+
+    // 2. Multi-select: select all -> clear -> select all -> batch download -> batch delete
+    await frame.locator("#btn-toggle-multiselect").click();
+    await frame.locator("#btn-select-all-media").waitFor({ state: "visible" });
+    await frame.locator("#btn-select-all-media").click();
+    await frame.locator("#btn-batch-download").getByText("批量下载 (4)").waitFor({ state: "visible" });
+    await frame.locator("#btn-batch-delete").getByText("批量删除 (4)").waitFor({ state: "visible" });
+
+    await frame.locator("#btn-clear-selected-media").click();
+    assert.equal(await frame.locator("#btn-batch-download").isDisabled(), true);
+
+    await frame.locator("#btn-select-all-media").click();
+    await frame.locator("#btn-batch-download").click();
+    await frame.locator("#dir-browser-modal").waitFor({ state: "visible" });
+    await frame.locator("#btn-dir-confirm").click();
+    await frame.locator("#dir-browser-modal").waitFor({ state: "detached" });
+    await frame.locator(".alert-banner").getByText(/4/).waitFor({ state: "visible" });
+
+    await frame.locator("#btn-batch-delete").click();
+    await frame.locator("#confirm-modal").waitFor({ state: "visible" });
+    await frame.locator("#btn-confirm-ok").click();
+    await frame.locator("#confirm-modal").waitFor({ state: "detached" });
+    await frame.locator(".empty-state").waitFor({ state: "visible" });
+    assert.equal(await frame.locator(".gallery-card").count(), 0);
+    assert.equal(await frame.locator("#btn-select-all-media").count(), 0);
+
+    const calls = await page.evaluate(() => window.__mcpCalls);
+    const toolCalls = calls.filter((c) => c.method === "tools/call").map((c) => c.params);
+    assert.ok(toolCalls.some((p) => p.name === "flow_list_projects"));
+    assert.ok(toolCalls.some((p) => p.name === "flow_select_project" && p.arguments?.projectId === "proj_2"));
+    assert.ok(toolCalls.some((p) => p.name === "flow_create_project" && p.arguments?.title === "Autumn Campaign"));
+    assert.ok(toolCalls.some((p) => p.name === "flow_sync_project_media" && p.arguments?.projectId === "proj_3"));
+    assert.equal(toolCalls.filter((p) => p.name === "save_media_copy").length, 4);
+    assert.equal(toolCalls.filter((p) => p.name === "delete_media").length, 4);
+
+    assert.deepEqual(errors, []);
+    await context.close();
   });
 });

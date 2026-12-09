@@ -1,12 +1,11 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
   <defs>
-    <linearGradient id="g" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#4285F4"/>
-      <stop offset="50%" stop-color="#9B72CB"/>
-      <stop offset="100%" stop-color="#D96570"/>
+    <linearGradient id="gf-studio-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#18181b"/>
+      <stop offset="100%" stop-color="#27272a"/>
     </linearGradient>
   </defs>
-  <rect x="14" y="14" width="100" height="100" rx="24" fill="url(#g)"/>
-  <path d="M40 46h48v10H52v12h28v10H52v18H40V46z" fill="#ffffff"/>
-  <circle cx="86" cy="84" r="8" fill="#ffffff"/>
+  <rect x="10" y="10" width="108" height="108" rx="28" fill="url(#gf-studio-grad)" stroke="rgba(255,255,255,0.12)" stroke-width="1.5"/>
+  <path d="M40 42h48v10H52v14h28v10H52v22H40V42z" fill="#ffffff"/>
+  <circle cx="86" cy="86" r="8.5" fill="#60a5fa"/>
 </svg>
