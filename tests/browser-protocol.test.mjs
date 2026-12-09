@@ -511,4 +511,17 @@ test("getBatchExecuteRpcError detects HTTP 200 RPC-level errors and extractMedia
   ].join("\n");
   const urlMap = extractMediaIdMapFromBatchExecute(projLoadRaw, projId);
   assert.equal(urlMap.get(opaqueUrl), mediaId);
+
+  // Nested video tuple where mediaId sits inside a child array [["<mediaId>"], ..., "https://storage.googleapis.com/..."]
+  const vidMediaId = "7fc38157-f735-5eg1-9380-115254376759".replace("g", "f");
+  const gcsVideoUrl = "https://storage.googleapis.com/ai-sandbox-videofx/video/opaque-clip.mp4";
+  const nestedVidRaw = [
+    ")]}'",
+    "",
+    JSON.stringify([
+      ["wrb.fr", "vidRpc", JSON.stringify([[[vidMediaId], null, [`${gcsVideoUrl}?Expires=999`]]]), null, null, null, "generic"],
+    ]),
+  ].join("\n");
+  const vidUrlMap = extractMediaIdMapFromBatchExecute(nestedVidRaw, projId);
+  assert.equal(vidUrlMap.get(gcsVideoUrl), vidMediaId);
 });

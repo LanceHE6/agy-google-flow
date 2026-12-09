@@ -1284,6 +1284,20 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
         outputs: [],
         createdAt: "2026-12-07T12:06:00.000Z",
       },
+      {
+        id: "job_g_failed",
+        mode: "video",
+        prompt: "失败任务重试校验提示词",
+        model: "Omni 1.2 Flash",
+        aspectRatio: "16:9",
+        resolution: "720p",
+        duration: 8,
+        count: 1,
+        status: "failed",
+        error: "网络超时，请重试",
+        outputs: [],
+        createdAt: "2026-12-07T12:07:00.000Z",
+      },
     ];
 
     await page.exposeFunction("__handleToolCall", async (name, args) => {
@@ -1336,6 +1350,16 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
             ok: true,
             deleted: true,
             deletedFile: args.path !== "/tmp/flow-outputs/g_missing.png",
+            state: { jobs: jobsState },
+          },
+        };
+      }
+      if (name === "flow_generate") {
+        return {
+          content: [{ type: "text", text: "queued" }],
+          structuredContent: {
+            ok: true,
+            job: { id: "job_retried_1" },
             state: { jobs: jobsState },
           },
         };
@@ -1399,14 +1423,19 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
     assert.equal(await frame.locator("#mode-image").getAttribute("aria-selected"), "true");
     await frame.locator("#btn-popover-params").click();
 
-    // Verify Queue & History view shows thumbnails and prompt viewer modal
+    // Verify Queue & History view shows thumbnails, Retry button on failed job, and prompt viewer modal
     await frame.locator("#sidebar-filter-queue").click();
     await frame.locator(".job-thumbs .job-thumb-item").first().waitFor({ state: "visible" });
+    await frame.locator("[data-retry-job='job_g_failed']").waitFor({ state: "visible" });
     await frame.locator("[data-view-prompt='job_g_img']").click();
     await frame.locator("#prompt-modal").waitFor({ state: "visible" });
     await frame.locator("#prompt-modal").getByText("玻璃温室阳光植物").waitFor({ state: "visible" });
     await frame.locator("#btn-close-prompt-modal").click();
     await frame.locator("#sidebar-filter-all").click();
+
+    // Failed job in gallery also exposes Retry button and resubmits via flow_generate
+    await frame.locator("[data-job-card='job_g_failed'] [data-retry-job='job_g_failed']").click();
+    await frame.locator(".alert-banner").getByText("job_retried_1").waitFor({ state: "visible" });
 
     // Reopen image lightbox -> 另存副本 with custom path & 侧边栏打开 & 删除
     await frame.locator("[data-lightbox-path='/tmp/flow-outputs/g_1.png']").first().click();
@@ -1427,8 +1456,23 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
       "metadata"
     );
 
-    // Open video lightbox via Flow hover caption -> displays <video controls>, NO 设为参考图/设为尾帧 buttons!
+    // Open video lightbox via top-left hover caption (must NOT cover bottom <video controls> bar) -> displays <video controls>, NO 设为参考图/设为尾帧 buttons!
     await frame.locator("[data-media-path='/tmp/flow-outputs/g_v1.mp4']").hover();
+    {
+      const frameHandle = await page.$("#studio-frame");
+      const cf = await frameHandle.contentFrame();
+      const geom = await cf.evaluate(() => {
+        const card = document.querySelector("[data-media-path='/tmp/flow-outputs/g_v1.mp4'] .gallery-media-wrap");
+        const cap = document.querySelector("[data-media-path='/tmp/flow-outputs/g_v1.mp4'] .gallery-hover-caption");
+        const cr = card.getBoundingClientRect();
+        const tr = cap.getBoundingClientRect();
+        return { cardTop: cr.top, cardBottom: cr.bottom, capTop: tr.top, capBottom: tr.bottom };
+      });
+      assert.ok(
+        geom.capBottom <= geom.cardBottom - 64,
+        `Video hover caption must sit at top and leave >=64px clear at bottom for native <video controls> (${JSON.stringify(geom)})`
+      );
+    }
     await frame.locator("[data-media-path='/tmp/flow-outputs/g_v1.mp4'] [data-lightbox-path='/tmp/flow-outputs/g_v1.mp4']").first().click();
     await frame.locator("#lightbox-modal video").waitFor({ state: "visible" });
     assert.equal(await frame.locator("#btn-lightbox-set-ref").count(), 0, "设为参考图 must NOT appear on video outputs");
@@ -1441,6 +1485,16 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
     assert.ok(calls.some((c) => c.method === "tools/call" && c.params?.name === "delete_media" && c.params?.arguments?.path === "/tmp/flow-outputs/g_missing.png"));
     assert.ok(calls.some((c) => c.method === "tools/call" && c.params?.name === "delete_media" && c.params?.arguments?.path === "/tmp/flow-outputs/g_1.png"));
     assert.ok(calls.some((c) => c.method === "tools/call" && c.params?.name === "delete_job" && c.params?.arguments?.jobId === "job_g_empty"));
+    assert.ok(
+      calls.some(
+        (c) =>
+          c.method === "tools/call" &&
+          c.params?.name === "flow_generate" &&
+          c.params?.arguments?.prompt === "失败任务重试校验提示词" &&
+          c.params?.arguments?.mode === "video"
+      ),
+      "Clicking Retry on failed job must call flow_generate with original prompt and mode"
+    );
     assert.ok(previewCalls.some((p) => p.path === "/tmp/flow-outputs/g_v1.mp4" && p.includeVideoDataUrl === true));
 
     assert.deepEqual(errors, []);
@@ -3084,8 +3138,9 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
     await frame.locator("#confirm-modal").waitFor({ state: "visible" });
     await frame.locator("#btn-confirm-ok").click();
     await frame.locator("#confirm-modal").waitFor({ state: "detached" });
-    // Only batch-delete button shows loading text; batch-download must NOT show "下载中…"
+    // Only batch-delete button shows loading text & deleting cards show frosted loading overlay
     await frame.locator("#btn-batch-delete").getByText("删除中…").waitFor({ state: "visible" });
+    await frame.locator(".gallery-deleting-overlay").first().waitFor({ state: "visible" });
     const batchDownloadDuringDelete = (await frame.locator("#btn-batch-download").innerText()).trim();
     assert.ok(
       !batchDownloadDuringDelete.includes("下载中"),

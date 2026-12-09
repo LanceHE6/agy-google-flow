@@ -42,6 +42,8 @@ export const I18N_MESSAGES = {
     delete: "删除",
     download: "下载",
     details: "详情",
+    retry: "重试",
+    retrying: "重试中…",
     reuse: "复用",
     reusePrompt: "复用提示词",
     openInSidePane: "侧边栏打开",
@@ -108,6 +110,8 @@ export const I18N_MESSAGES = {
     playVideo: "播放",
     selectItem: "选中此项",
     unselectItem: "取消选中",
+    deletingMedia: "正在删除…",
+    deletingRemoteMedia: "正在同步删除…",
 
     // Composer & Params
     genParams: "生成参数",
@@ -274,6 +278,8 @@ export const I18N_MESSAGES = {
     delete: "Delete",
     download: "Download",
     details: "Details",
+    retry: "Retry",
+    retrying: "Retrying…",
     reuse: "Reuse",
     reusePrompt: "Reuse prompt",
     openInSidePane: "Open in side pane",
@@ -340,6 +346,8 @@ export const I18N_MESSAGES = {
     playVideo: "Play",
     selectItem: "Select item",
     unselectItem: "Unselect item",
+    deletingMedia: "Deleting…",
+    deletingRemoteMedia: "Deleting from Flow…",
 
     // Composer & Params
     genParams: "Settings",

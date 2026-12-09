@@ -441,13 +441,37 @@ server.registerTool(
       runner.cancel(jobId, "任务已删除");
     }
     let remoteDelete = null;
-    if (deleteRemote && existingJob?.mediaIds?.length > 0) {
-      remoteDelete = await browserMgr
-        .deleteProjectMedia({
-          projectId: existingJob.projectId || "",
-          mediaIds: existingJob.mediaIds,
-        })
-        .catch((err) => ({ ok: false, attempted: true, deletedCount: 0, error: err?.message || String(err) }));
+    if (deleteRemote && existingJob) {
+      if (Array.isArray(existingJob.mediaIds) && existingJob.mediaIds.length > 0) {
+        remoteDelete = await browserMgr
+          .deleteProjectMedia({
+            projectId: existingJob.projectId || "",
+            mediaIds: existingJob.mediaIds,
+          })
+          .catch((err) => ({ ok: false, attempted: true, deletedCount: 0, error: err?.message || String(err) }));
+      } else if (Array.isArray(existingJob.outputs) && existingJob.outputs.length > 0) {
+        let deletedCount = 0;
+        let lastErr = "";
+        for (const out of existingJob.outputs) {
+          if (!out?.path) continue;
+          const outMode = out.mimeType?.startsWith("video/") || existingJob.mode === "video" ? "video" : "image";
+          const r = await browserMgr
+            .deleteProjectMediaByContent({
+              projectId: existingJob.projectId || "",
+              filePath: out.path,
+              mode: outMode,
+            })
+            .catch((err) => ({ ok: false, attempted: true, deletedCount: 0, error: err?.message || String(err) }));
+          deletedCount += r.deletedCount || 0;
+          if (!r.ok && r.error) lastErr = r.error;
+        }
+        remoteDelete = {
+          ok: !lastErr,
+          attempted: true,
+          deletedCount,
+          ...(lastErr ? { error: lastErr } : {}),
+        };
+      }
     }
     const res = store.deleteJob(jobId, { deleteFiles: Boolean(deleteFiles) });
     runner.notifyJobChanged(jobId);
@@ -940,7 +964,23 @@ server.registerTool(
           })
           .catch((err) => ({ ok: false, attempted: true, deletedCount: 0, error: err?.message || String(err) }));
       } else {
-        remoteDelete = { ok: true, attempted: false, deletedCount: 0, reason: "no_remote_media_id" };
+        // Fallback: match the local media file by exact SHA-256 against the Flow project's remote tiles before unlinking
+        const matchedOutput = Array.isArray(targetJob?.outputs)
+          ? targetJob.outputs.find((o) => o && o.path === filePath)
+          : null;
+        const inferredMode =
+          matchedOutput?.mimeType?.startsWith("video/") ||
+          /\.(mp4|webm|mov)$/i.test(filePath) ||
+          targetJob?.mode === "video"
+            ? "video"
+            : "image";
+        remoteDelete = await browserMgr
+          .deleteProjectMediaByContent({
+            projectId: targetJob?.projectId || "",
+            filePath,
+            mode: inferredMode,
+          })
+          .catch((err) => ({ ok: false, attempted: true, deletedCount: 0, error: err?.message || String(err) }));
       }
     }
     const res = store.deleteMedia({

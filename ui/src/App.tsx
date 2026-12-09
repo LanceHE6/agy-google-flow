@@ -171,6 +171,10 @@ export const App: React.FC = () => {
   const [busySyncMedia, setBusySyncMedia] = React.useState(false);
   const [syncProgress, setSyncProgress] = React.useState<SyncProgress | null>(null);
   const [busyBatchAction, setBusyBatchAction] = React.useState<BatchActionKind>(null);
+  const [deletingMediaMap, setDeletingMediaMap] = React.useState<
+    Record<string, "local" | "remote">
+  >({});
+  const [retryingJobIds, setRetryingJobIds] = React.useState<Record<string, boolean>>({});
   const [language, setLanguage] = React.useState<UiLanguage>(() => loadInitialLanguage());
 
   const [bannerMessage, setBannerMessage] = React.useState<{
@@ -828,6 +832,18 @@ export const App: React.FC = () => {
     async (filePath: string, jobId: string, deleteRemote = false) => {
       const app = appRef.current;
       if (!app) return;
+      const mode: "local" | "remote" = deleteRemote ? "remote" : "local";
+      setDeletingMediaMap((prev) => (prev[filePath] ? prev : { ...prev, [filePath]: mode }));
+      setBanner(
+        deleteRemote
+          ? language === "en"
+            ? "Deleting media and syncing removal with Google Flow…"
+            : "正在删除并同步移出 Google Flow 网页项目…"
+          : language === "en"
+            ? "Deleting media…"
+            : "正在删除媒体文件…",
+        "info"
+      );
       try {
         const args: Record<string, unknown> = { path: filePath, deleteFile: true };
         if (jobId) args.jobId = jobId;
@@ -869,9 +885,11 @@ export const App: React.FC = () => {
               `已删除本地文件；但网页端同步删除失败：${rd.error || "未知错误"}`,
               "warn"
             );
+          } else if (rd.reason === "not_found_on_remote") {
+            setBanner("已删除本地文件（Google Flow 网页项目中未找到对应素材，可能已提前移除）。", "info");
           } else {
             setBanner(
-              "已删除本地文件（该历史记录缺少远端媒体 ID，未同步删除网页端；历史作品可先点击「同步项目媒体」补全 ID）。",
+              "已删除本地文件（该历史记录缺少远端媒体 ID，未同步删除网页端；历史作品可先点击「同步项目素材」补全 ID）。",
               "warn"
             );
           }
@@ -883,9 +901,16 @@ export const App: React.FC = () => {
           `删除媒体失败：${err instanceof Error ? err.message : String(err)}`,
           "err"
         );
+      } finally {
+        setDeletingMediaMap((prev) => {
+          if (!prev[filePath]) return prev;
+          const next = { ...prev };
+          delete next[filePath];
+          return next;
+        });
       }
     },
-    [applyIncomingState, refreshState, setBanner]
+    [applyIncomingState, language, refreshState, setBanner]
   );
 
   const handleBatchDeleteMedia = React.useCallback(
@@ -893,11 +918,28 @@ export const App: React.FC = () => {
       const app = appRef.current;
       if (!app || items.length === 0) return;
       setBusyBatchAction("delete");
+      const mode: "local" | "remote" = deleteRemote ? "remote" : "local";
+      setDeletingMediaMap((prev) => {
+        const next = { ...prev };
+        for (const it of items) next[it.path] = mode;
+        return next;
+      });
+      setBanner(
+        deleteRemote
+          ? language === "en"
+            ? `Deleting ${items.length} items and syncing with Google Flow…`
+            : `正在批量删除 ${items.length} 项并同步移出 Google Flow…`
+          : language === "en"
+            ? `Deleting ${items.length} items…`
+            : `正在批量删除 ${items.length} 个媒体文件…`,
+        "info"
+      );
       let okCount = 0;
       let failCount = 0;
       let remoteOkCount = 0;
       let remoteFailCount = 0;
       let remoteSkippedCount = 0;
+      let remoteNotFoundCount = 0;
       const deletedPaths: string[] = [];
       try {
         for (const item of items) {
@@ -909,16 +951,28 @@ export const App: React.FC = () => {
             if (item.jobId) args.jobId = item.jobId;
             if (deleteRemote) args.deleteRemote = true;
             const res = await callServerTool<{
-              remoteDelete?: { ok?: boolean; attempted?: boolean; deletedCount?: number };
-            }>(app, "delete_media", args);
+              remoteDelete?: {
+                ok?: boolean;
+                attempted?: boolean;
+                deletedCount?: number;
+                reason?: string;
+              };
+            }>(app, "delete_media", args, deleteRemote ? { timeout: 180000 } : undefined);
             if (res.ok) {
               okCount += 1;
               deletedPaths.push(item.path);
               const rd = res.data?.remoteDelete;
               if (deleteRemote && rd) {
                 if (rd.attempted) {
-                  if (rd.ok) remoteOkCount += rd.deletedCount || 1;
-                  else remoteFailCount += 1;
+                  if (rd.ok && (rd.deletedCount || 0) > 0) {
+                    remoteOkCount += rd.deletedCount || 1;
+                  } else if (rd.reason === "not_found_on_remote") {
+                    remoteNotFoundCount += 1;
+                  } else if (!rd.ok) {
+                    remoteFailCount += 1;
+                  } else {
+                    remoteSkippedCount += 1;
+                  }
                 } else {
                   remoteSkippedCount += 1;
                 }
@@ -928,6 +982,13 @@ export const App: React.FC = () => {
             }
           } catch {
             failCount += 1;
+          } finally {
+            setDeletingMediaMap((prev) => {
+              if (!prev[item.path]) return prev;
+              const next = { ...prev };
+              delete next[item.path];
+              return next;
+            });
           }
         }
         if (deletedPaths.length > 0) {
@@ -947,6 +1008,7 @@ export const App: React.FC = () => {
         const remoteParts: string[] = [];
         if (deleteRemote) {
           if (remoteOkCount > 0) remoteParts.push(`已同步移出网页项目 ${remoteOkCount} 项`);
+          if (remoteNotFoundCount > 0) remoteParts.push(`${remoteNotFoundCount} 项网页端已不存在`);
           if (remoteFailCount > 0) remoteParts.push(`${remoteFailCount} 项远端删除失败`);
           if (remoteSkippedCount > 0) {
             remoteParts.push(`${remoteSkippedCount} 项缺少远端 ID 未同步删除`);
@@ -959,9 +1021,14 @@ export const App: React.FC = () => {
         );
       } finally {
         setBusyBatchAction(null);
+        setDeletingMediaMap((prev) => {
+          const next = { ...prev };
+          for (const it of items) delete next[it.path];
+          return next;
+        });
       }
     },
-    [refreshState, setBanner]
+    [language, refreshState, setBanner]
   );
 
   const handleCancelJob = React.useCallback(
@@ -1044,6 +1111,108 @@ export const App: React.FC = () => {
       }
     },
     [applyIncomingState, refreshState, setBanner]
+  );
+
+  const handleRetryJob = React.useCallback(
+    async (jobId: string) => {
+      const app = appRef.current;
+      if (!app) return;
+      const job = (stateRef.current.jobs || []).find((j) => j.id === jobId);
+      if (!job) return;
+      setRetryingJobIds((prev) => (prev[jobId] ? prev : { ...prev, [jobId]: true }));
+      try {
+        const mode: JobMode = job.mode === "video" ? "video" : "image";
+        const models = getModelsForMode(stateRef.current.models, mode);
+        const fallbackModel =
+          mode === "video"
+            ? stateRef.current.settings.defaultVideoModel || "Omni 1.2 Flash"
+            : stateRef.current.settings.defaultImageModel || "Nano Banana 3";
+        const effectiveModel = sanitizeModelChoice(models, job.model, fallbackModel);
+        const args: Record<string, unknown> = {
+          mode,
+          prompt: job.prompt,
+          model: effectiveModel,
+          aspectRatio: job.aspectRatio || "16:9",
+          count: Math.max(1, Number(job.count || 1)),
+          wait: false,
+        };
+        if (job.optimizedPrompt && job.optimizedPrompt.trim()) {
+          args.optimizedPrompt = job.optimizedPrompt.trim();
+        }
+        if (job.projectId) {
+          args.projectId = job.projectId;
+        }
+        const refs =
+          Array.isArray(job.referenceImagePaths) && job.referenceImagePaths.length > 0
+            ? [...job.referenceImagePaths]
+            : job.referenceImagePath
+              ? [job.referenceImagePath]
+              : [];
+        if (refs.length > 0) {
+          args.referenceImagePaths = refs;
+          args.referenceImagePath = refs[0];
+        }
+        if (mode === "video") {
+          args.videoMode = job.endFramePath?.trim()
+            ? "frames"
+            : job.videoMode === "ingredients"
+              ? "ingredients"
+              : "frames";
+          if (supportsVideoResolution(effectiveModel) && job.resolution) {
+            args.resolution = job.resolution;
+          }
+          if (getVideoDurationControlKind(effectiveModel) !== "none" && job.duration) {
+            args.duration = Number(job.duration);
+          }
+          if (job.endFramePath?.trim()) {
+            args.endFramePath = job.endFramePath.trim();
+          }
+        } else {
+          if (supportsImageResolution(effectiveModel) && job.resolution) {
+            args.resolution = job.resolution;
+          }
+          if (supportsThinkingLevel(effectiveModel) && job.thinkingLevel) {
+            args.thinkingLevel = job.thinkingLevel;
+          }
+        }
+
+        const res = await callServerTool<{
+          job?: { id?: string };
+          state?: Record<string, unknown>;
+        }>(app, "flow_generate", args);
+        if (!res.ok) {
+          setBanner(
+            `重试任务失败：${extractToolError(res.raw, "请检查参数或登录状态")}`,
+            "err"
+          );
+          return;
+        }
+        if (res.data?.state) {
+          applyIncomingState(res.data);
+        } else {
+          await refreshState({ silent: true });
+        }
+        setBanner(
+          language === "en"
+            ? `Task resubmitted${res.data?.job?.id ? ` (${res.data.job.id})` : ""}.`
+            : `已重新提交任务${res.data?.job?.id ? ` (${res.data.job.id})` : ""}，正在后台渲染…`,
+          "info"
+        );
+      } catch (err) {
+        setBanner(
+          `重试任务失败：${err instanceof Error ? err.message : String(err)}`,
+          "err"
+        );
+      } finally {
+        setRetryingJobIds((prev) => {
+          if (!prev[jobId]) return prev;
+          const next = { ...prev };
+          delete next[jobId];
+          return next;
+        });
+      }
+    },
+    [applyIncomingState, language, refreshState, setBanner]
   );
 
   const handleReuseJob = React.useCallback(
@@ -2290,6 +2459,8 @@ export const App: React.FC = () => {
               multiSelectMode={multiSelectMode}
               selectedMediaMap={selectedMediaMap}
               busyBatchAction={busyBatchAction}
+              deletingMediaMap={deletingMediaMap}
+              retryingJobIds={retryingJobIds}
               onSelectFilter={handleSelectFilter}
               onToggleMultiselect={() => {
                 setMultiSelectMode((prev) => {
@@ -2346,6 +2517,7 @@ export const App: React.FC = () => {
               }
               onViewPrompt={(jid) => setPromptModalJobId(jid)}
               onCancelJob={handleCancelJob}
+              onRetryJob={handleRetryJob}
               onReuseJob={handleReuseJob}
               onSetRef={(p) => {
                 setDraft((prev) => {
@@ -2588,6 +2760,7 @@ export const App: React.FC = () => {
           job={lightboxJob}
           navSequence={navSequence}
           cachedPreview={lightboxMedia ? previewCache[lightboxMedia.path] : undefined}
+          deletingMode={lightboxMedia ? deletingMediaMap[lightboxMedia.path] || null : null}
           saveCopyDraft={lightboxSaveCopyDraft}
           onChangeSaveCopyDraft={setLightboxSaveCopyDraft}
           onSelectMedia={handleOpenLightbox}

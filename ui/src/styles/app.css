@@ -1726,6 +1726,30 @@
     z-index: 35;
   }
 
+  .gallery-card.flow-media-tile.is-deleting .gallery-hover-actions {
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  .gallery-deleting-overlay {
+    position: absolute;
+    inset: 0;
+    z-index: 15;
+    border-radius: inherit;
+    background: rgba(15, 18, 24, 0.72);
+    backdrop-filter: blur(4px);
+    color: #ffffff;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    font-size: 12.5px;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+    pointer-events: auto;
+  }
+
   .gallery-card:hover {
     border-color: var(--border-strong);
   }
@@ -1927,14 +1951,35 @@
     transition: opacity 0.16s ease;
   }
 
-  .gallery-hover-caption.above-video-controls {
-    bottom: 40px;
-    padding: 14px 12px 6px;
+  .gallery-hover-caption.video-top-caption {
+    top: 0;
+    left: 0;
+    right: 118px;
+    bottom: auto;
+    width: auto;
+    padding: 15px 10px 16px 12px;
     background: linear-gradient(
-      to top,
-      rgba(0, 0, 0, 0.56) 0%,
+      to bottom,
+      rgba(0, 0, 0, 0.72) 0%,
+      rgba(0, 0, 0, 0.24) 65%,
       rgba(0, 0, 0, 0) 100%
     );
+  }
+
+  .gallery-select-check ~ .gallery-hover-caption.video-top-caption {
+    padding-left: 42px;
+  }
+
+  @media (max-width: 420px) {
+    .gallery-hover-caption.video-top-caption {
+      right: 98px;
+      padding: 11px 6px 12px 10px;
+    }
+
+    .gallery-pill-btn {
+      width: 26px;
+      height: 26px;
+    }
   }
 
   .gallery-card.flow-media-tile:hover .gallery-hover-caption,

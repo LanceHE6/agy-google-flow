@@ -7,11 +7,13 @@ import {
   Eye,
   Film,
   Image as ImageIcon,
+  Loader2,
   MoreVertical,
   PanelRightOpen,
   Play,
   PlayCircle,
   Plus,
+  RotateCcw,
   Trash2,
 } from "lucide-react";
 import { cn } from "../../lib/cn";
@@ -30,6 +32,7 @@ export interface GalleryMediaCardProps {
   isFocus: boolean;
   multiSelectMode: boolean;
   isSelected: boolean;
+  deletingMode?: "local" | "remote" | null;
   cachedPreview?: MediaPreviewEntry;
   onToggleSelect: (path: string, jobId: string) => void;
   onOpenLightbox: (path: string, jobId: string) => void;
@@ -47,6 +50,7 @@ export const GalleryMediaCard: React.FC<GalleryMediaCardProps> = ({
   isFocus,
   multiSelectMode,
   isSelected,
+  deletingMode = null,
   cachedPreview,
   onToggleSelect,
   onOpenLightbox,
@@ -100,7 +104,8 @@ export const GalleryMediaCard: React.FC<GalleryMediaCardProps> = ({
         isFocus && "highlight",
         multiSelectMode && isSelected && "is-selected",
         menuOpen && "menu-open",
-        isMissing && "is-missing"
+        isMissing && "is-missing",
+        deletingMode && "is-deleting"
       )}
       data-media-path={out.path}
       data-job-id={job.id}
@@ -218,12 +223,12 @@ export const GalleryMediaCard: React.FC<GalleryMediaCardProps> = ({
           </span>
         ) : null}
 
-        {/* Bottom inside-media hover caption overlay (matching Google Flow; clickable to open details) */}
+        {/* Hover caption overlay: bottom on images (Flow-style), top-left on videos so native <video controls> stay 100% clickable */}
         {!isMissing ? (
           <button
             className={cn(
               "gallery-hover-caption",
-              isVideo && hasInlinePreview && "above-video-controls"
+              isVideo && hasInlinePreview && "video-top-caption"
             )}
             type="button"
             data-lightbox-path={out.path}
@@ -246,6 +251,20 @@ export const GalleryMediaCard: React.FC<GalleryMediaCardProps> = ({
             )}
             <span className="gallery-caption-text">{displayTitle}</span>
           </button>
+        ) : null}
+        {/* Deleting / Remote sync-delete loading overlay */}
+        {deletingMode ? (
+          <div
+            className="gallery-deleting-overlay"
+            role="status"
+            aria-live="polite"
+            data-deleting-media={out.path}
+          >
+            <Loader2 size={18} strokeWidth={2} className="is-spinning" aria-hidden="true" />
+            <span>
+              {deletingMode === "remote" ? t("deletingRemoteMedia") : t("deletingMedia")}
+            </span>
+          </div>
         ) : null}
       </div>
 
@@ -443,6 +462,8 @@ export const GalleryMediaCard: React.FC<GalleryMediaCardProps> = ({
 export interface GalleryStatusCardProps {
   job: Job;
   isFocus: boolean;
+  retrying?: boolean;
+  onRetryJob?: (jobId: string) => void;
   onReuseJob: (jobId: string) => void;
   onDeleteJob: (jobId: string) => void;
 }
@@ -450,12 +471,27 @@ export interface GalleryStatusCardProps {
 export const GalleryStatusCard: React.FC<GalleryStatusCardProps> = ({
   job,
   isFocus,
+  retrying = false,
+  onRetryJob,
   onReuseJob,
   onDeleteJob,
 }) => {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const badge = jobBadgeInfo(job.status);
+  const badgeLabel =
+    lang === "en"
+      ? job.status === "failed"
+        ? t("statusFailed")
+        : job.status === "cancelled"
+          ? t("statusCancelled")
+          : job.status === "completed"
+            ? t("statusSucceeded")
+            : badge.label
+      : badge.label;
   const modeLabel = job.mode === "video" ? t("modeVideo") : t("modeImage");
+  const canRetry = Boolean(
+    onRetryJob && (job.status === "failed" || job.status === "cancelled")
+  );
 
   return (
     <article
@@ -465,7 +501,7 @@ export const GalleryStatusCard: React.FC<GalleryStatusCardProps> = ({
       <div className="row-between">
         <div className="row">
           <span className="badge badge-muted">{modeLabel}</span>
-          <span className={cn("badge", badge.cls)}>{badge.label}</span>
+          <span className={cn("badge", badge.cls)}>{badgeLabel}</span>
         </div>
         <span className="muted-text tabular-nums">{formatTime(job.createdAt)}</span>
       </div>
@@ -478,6 +514,22 @@ export const GalleryStatusCard: React.FC<GalleryStatusCardProps> = ({
         </div>
       )}
       <div className="media-actions">
+        {canRetry ? (
+          <button
+            className="btn btn-xs btn-secondary"
+            data-retry-job={job.id}
+            type="button"
+            disabled={retrying}
+            onClick={() => onRetryJob?.(job.id)}
+          >
+            {retrying ? (
+              <Loader2 size={12} strokeWidth={2} className="is-spinning" aria-hidden="true" />
+            ) : (
+              <RotateCcw size={12} strokeWidth={1.85} aria-hidden="true" />
+            )}
+            <span>{retrying ? t("retrying") : t("retry")}</span>
+          </button>
+        ) : null}
         <button
           className="btn btn-xs"
           data-reuse-job={job.id}

@@ -1298,6 +1298,18 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
           "视频生成超时（超过 10 分钟仍未返回成品链接）。"
         );
       }
+
+      if (mediaIds.length === 0 && mediaUrls.length > 0) {
+        const extractedFromUrls = [
+          ...new Set(mediaUrls.map((u) => extractUuidFromText(u, projectId)).filter(Boolean)),
+        ];
+        if (extractedFromUrls.length > 0) {
+          mediaIds = extractedFromUrls;
+          if (store.getJob(job.id)) {
+            store.updateJob({ jobId: job.id, mediaIds });
+          }
+        }
+      }
     }
 
     // Image async polling & fallback URL resolution (as29s / jwpduf / DOM tiles / redirect endpoint)

@@ -1,6 +1,6 @@
 import * as React from "react";
 import { motion } from "motion/react";
-import { ChevronLeft, ChevronRight, Sparkles, X } from "lucide-react";
+import { ChevronLeft, ChevronRight, Loader2, Sparkles, X } from "lucide-react";
 import {
   formatTime,
   getThinkingLevelLabel,
@@ -17,6 +17,7 @@ export interface LightboxModalProps {
   job: Job | null;
   navSequence: Array<{ path: string; jobId: string }>;
   cachedPreview?: MediaPreviewEntry;
+  deletingMode?: "local" | "remote" | null;
   saveCopyDraft: string;
   onChangeSaveCopyDraft: (val: string) => void;
   onSelectMedia: (path: string, jobId: string) => void;
@@ -38,6 +39,7 @@ export const LightboxModal: React.FC<LightboxModalProps> = ({
   job,
   navSequence,
   cachedPreview,
+  deletingMode = null,
   saveCopyDraft,
   onChangeSaveCopyDraft,
   onSelectMedia,
@@ -330,9 +332,19 @@ export const LightboxModal: React.FC<LightboxModalProps> = ({
             className="btn btn-sm btn-danger"
             id="btn-lightbox-delete"
             type="button"
+            disabled={Boolean(deletingMode)}
             onClick={() => onRequestDelete(media.path, media.jobId)}
           >
-            {t("delete")}
+            {deletingMode ? (
+              <>
+                <Loader2 size={13} strokeWidth={2} className="is-spinning" aria-hidden="true" />
+                <span>
+                  {deletingMode === "remote" ? t("deletingRemoteMedia") : t("deletingMedia")}
+                </span>
+              </>
+            ) : (
+              t("delete")
+            )}
           </button>
 
           <div className="lightbox-footer-actions">

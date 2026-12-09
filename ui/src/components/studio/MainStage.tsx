@@ -21,6 +21,8 @@ export interface MainStageProps {
   multiSelectMode: boolean;
   selectedMediaMap: Map<string, SelectedMediaItem>;
   busyBatchAction: BatchActionKind;
+  deletingMediaMap: Record<string, "local" | "remote">;
+  retryingJobIds: Record<string, boolean>;
   onSelectFilter: (filter: FilterView) => void;
   onToggleMultiselect: () => void;
   onSelectAllMedia: () => void;
@@ -34,6 +36,7 @@ export interface MainStageProps {
   onDownloadMedia: (path: string) => void;
   onViewPrompt: (jobId: string) => void;
   onCancelJob: (jobId: string) => void;
+  onRetryJob: (jobId: string) => void;
   onReuseJob: (jobId: string) => void;
   onSetRef: (path: string) => void;
   onDeleteJob: (jobId: string) => void;
@@ -49,6 +52,8 @@ export const MainStage: React.FC<MainStageProps> = ({
   multiSelectMode,
   selectedMediaMap,
   busyBatchAction,
+  deletingMediaMap,
+  retryingJobIds,
   onSelectFilter,
   onToggleMultiselect,
   onSelectAllMedia,
@@ -62,6 +67,7 @@ export const MainStage: React.FC<MainStageProps> = ({
   onDownloadMedia,
   onViewPrompt,
   onCancelJob,
+  onRetryJob,
   onReuseJob,
   onSetRef,
   onDeleteJob,
@@ -232,10 +238,12 @@ export const MainStage: React.FC<MainStageProps> = ({
                   key={job.id}
                   job={job}
                   isFocus={Boolean(focusJobId && focusJobId === job.id)}
+                  retrying={Boolean(retryingJobIds[job.id])}
                   previewCache={previewCache}
                   onOpenLightbox={onOpenLightbox}
                   onViewPrompt={onViewPrompt}
                   onCancelJob={onCancelJob}
+                  onRetryJob={onRetryJob}
                   onReuseJob={onReuseJob}
                   onDeleteJob={onDeleteJob}
                 />
@@ -257,6 +265,7 @@ export const MainStage: React.FC<MainStageProps> = ({
                   isFocus={Boolean(focusJobId && focusJobId === item.job.id)}
                   multiSelectMode={multiSelectMode}
                   isSelected={multiSelectMode && selectedMediaMap.has(item.out.path)}
+                  deletingMode={deletingMediaMap[item.out.path] || null}
                   cachedPreview={previewCache[item.out.path]}
                   onToggleSelect={onToggleSelectMedia}
                   onOpenLightbox={onOpenLightbox}
@@ -272,6 +281,8 @@ export const MainStage: React.FC<MainStageProps> = ({
                   key={item.key}
                   job={item.job}
                   isFocus={Boolean(focusJobId && focusJobId === item.job.id)}
+                  retrying={Boolean(retryingJobIds[item.job.id])}
+                  onRetryJob={onRetryJob}
                   onReuseJob={onReuseJob}
                   onDeleteJob={onDeleteJob}
                 />

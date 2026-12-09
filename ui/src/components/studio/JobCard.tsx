@@ -1,5 +1,5 @@
 import * as React from "react";
-import { Image as ImageIcon, Play, Sparkles } from "lucide-react";
+import { Image as ImageIcon, Loader2, Play, RotateCcw, Sparkles } from "lucide-react";
 import { cn } from "../../lib/cn";
 import {
   basenameOf,
@@ -17,10 +17,12 @@ import { useI18n } from "../../lib/i18n";
 export interface JobCardProps {
   job: Job;
   isFocus: boolean;
+  retrying?: boolean;
   previewCache: Record<string, MediaPreviewEntry>;
   onOpenLightbox: (path: string, jobId: string) => void;
   onViewPrompt: (jobId: string) => void;
   onCancelJob: (jobId: string) => void;
+  onRetryJob?: (jobId: string) => void;
   onReuseJob: (jobId: string) => void;
   onDeleteJob: (jobId: string) => void;
 }
@@ -28,10 +30,12 @@ export interface JobCardProps {
 export const JobCard: React.FC<JobCardProps> = ({
   job,
   isFocus,
+  retrying = false,
   previewCache,
   onOpenLightbox,
   onViewPrompt,
   onCancelJob,
+  onRetryJob,
   onReuseJob,
   onDeleteJob,
 }) => {
@@ -135,14 +139,32 @@ export const JobCard: React.FC<JobCardProps> = ({
               {t("cancel")}
             </button>
           ) : (
-            <button
-              className="btn btn-xs"
-              data-reuse-job={job.id}
-              type="button"
-              onClick={() => onReuseJob(job.id)}
-            >
-              {t("reuse")}
-            </button>
+            <>
+              {onRetryJob && (job.status === "failed" || job.status === "cancelled") ? (
+                <button
+                  className="btn btn-xs btn-secondary"
+                  data-retry-job={job.id}
+                  type="button"
+                  disabled={retrying}
+                  onClick={() => onRetryJob(job.id)}
+                >
+                  {retrying ? (
+                    <Loader2 size={12} strokeWidth={2} className="is-spinning" aria-hidden="true" />
+                  ) : (
+                    <RotateCcw size={12} strokeWidth={1.85} aria-hidden="true" />
+                  )}
+                  <span>{retrying ? t("retrying") : t("retry")}</span>
+                </button>
+              ) : null}
+              <button
+                className="btn btn-xs"
+                data-reuse-job={job.id}
+                type="button"
+                onClick={() => onReuseJob(job.id)}
+              >
+                {t("reuse")}
+              </button>
+            </>
           )}
           <button
             className="btn btn-xs btn-danger"

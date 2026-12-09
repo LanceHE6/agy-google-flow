@@ -333,6 +333,16 @@ export function extractMediaIdMapFromBatchExecute(rawText, projectId = "") {
           localUuid = item;
           break;
         }
+        if (
+          Array.isArray(item) &&
+          item.length > 0 &&
+          typeof item[0] === "string" &&
+          UUID_RE.test(item[0]) &&
+          item[0].toLowerCase() !== excluded
+        ) {
+          localUuid = item[0];
+          break;
+        }
       }
       for (const item of node) {
         if (item && (typeof item === "string" || typeof item === "object")) {
@@ -2084,7 +2094,7 @@ export class FlowBrowserManager {
       const onSyncResponse = (res) => {
         try {
           if (!res.url().includes("batchexecute") || res.request().method() !== "POST") return;
-          if (pendingRpcReads.length >= 25) return;
+          if (pendingRpcReads.length >= 60) return;
           const p = res
             .text()
             .then((txt) => {
@@ -2186,13 +2196,49 @@ export class FlowBrowserManager {
                   const h = img?.naturalHeight || 0;
                   const ratio = w > 0 && h > 0 ? (w < h ? "9:16" : "16:9") : "16:9";
                   const alt = (img?.alt || "").trim();
-                  const container = root.closest("[data-media-id], [data-id], [role='listitem']") || root;
+                  const container = root.closest("[data-media-id], [data-id], [role='listitem'], a[href]") || root;
+                  const linkHrefs = [
+                    root.closest("a[href]")?.getAttribute?.("href") || "",
+                    ...Array.from(root.querySelectorAll("a[href]")).map((a) => a.getAttribute("href") || ""),
+                  ].join(" ");
+                  let ngUuid = "";
+                  try {
+                    const ctx = root.__ngContext__ || container.__ngContext__;
+                    if (Array.isArray(ctx)) {
+                      const scanNg = (val, depth) => {
+                        if (ngUuid || !val || depth > 2) return;
+                        if (typeof val === "string") {
+                          const u = pickUuid(val);
+                          if (u) ngUuid = u;
+                          return;
+                        }
+                        if (Array.isArray(val)) {
+                          for (let k = 0; k < Math.min(val.length, 60) && !ngUuid; k += 1) {
+                            scanNg(val[k], depth + 1);
+                          }
+                        } else if (typeof val === "object" && !(val instanceof Node)) {
+                          const keys = Object.keys(val);
+                          for (let k = 0; k < Math.min(keys.length, 30) && !ngUuid; k += 1) {
+                            const key = keys[k];
+                            if (/id|media|name|url|src|asset|clip/i.test(key)) {
+                              scanNg(val[key], depth + 1);
+                            }
+                          }
+                        }
+                      };
+                      scanNg(ctx, 0);
+                    }
+                  } catch {
+                    // ignore Angular internals
+                  }
                   const mediaId =
                     pickUuid(vidSrc) ||
                     pickUuid(thumbSrc) ||
+                    pickUuid(linkHrefs) ||
                     pickUuid(container.getAttribute?.("data-media-id")) ||
                     pickUuid(container.getAttribute?.("data-id")) ||
-                    pickUuid(root.outerHTML?.slice(0, 4000));
+                    ngUuid ||
+                    pickUuid(root.outerHTML?.slice(0, 6000));
                   return {
                     vidSrc,
                     thumbSrc,
@@ -2217,6 +2263,9 @@ export class FlowBrowserManager {
             }
           }
         }
+
+        // Wait for any hover-triggered batchexecute RPCs (e.g. video mediaId <-> URL resolution)
+        await Promise.allSettled(pendingRpcReads);
 
         // Collect image URLs (excluding video tile thumbnails & icons)
         const imgList = await page
@@ -2635,7 +2684,7 @@ export class FlowBrowserManager {
           await page.waitForTimeout(350);
           const deleteMenuItem = page
             .locator(
-              '[role="menuitem"]:has-text("Delete"), [role="menuitem"]:has-text("Remove"), .mat-mdc-menu-panel button:has-text("Delete"), .cdk-overlay-pane button:has-text("Delete"), .cdk-overlay-pane [role="menuitem"]:has(mat-icon:text-is("delete"))'
+              '[role="menuitem"]:has-text("Move to trash"), [role="menuitem"]:has-text("Delete"), [role="menuitem"]:has-text("Remove"), .mat-mdc-menu-panel button:has-text("Move to trash"), .mat-mdc-menu-panel button:has-text("Delete"), .cdk-overlay-pane button:has-text("Move to trash"), .cdk-overlay-pane button:has-text("Delete"), .cdk-overlay-pane [role="menuitem"]:has(mat-icon:text-is("delete")), .cdk-overlay-pane [role="menuitem"]:has(mat-icon:text-is("delete_outline"))'
             )
             .first();
           if (await deleteMenuItem.isVisible().catch(() => false)) {
@@ -2654,7 +2703,7 @@ export class FlowBrowserManager {
       await page.waitForTimeout(400);
       const confirmBtn = page
         .locator(
-          '[role="dialog"] button:has-text("Delete"), [role="alertdialog"] button:has-text("Delete"), mat-dialog-container button:has-text("Delete"), [role="dialog"] button:has-text("Confirm"), [role="dialog"] button:has-text("Remove"), mat-dialog-container button:has-text("Confirm")'
+          '[role="dialog"] button:has-text("Move to trash"), [role="dialog"] button:has-text("Delete"), [role="alertdialog"] button:has-text("Delete"), mat-dialog-container button:has-text("Move to trash"), mat-dialog-container button:has-text("Delete"), [role="dialog"] button:has-text("Confirm"), [role="dialog"] button:has-text("Remove"), mat-dialog-container button:has-text("Confirm")'
         )
         .first();
       if (await confirmBtn.isVisible().catch(() => false)) {
@@ -2793,6 +2842,362 @@ export class FlowBrowserManager {
         projectId: targetProjectId,
         mediaIds: deletedIds,
       };
+    });
+  }
+
+  async deleteProjectMediaByContent({ projectId = "", filePath = "", mode = "video" } = {}) {
+    const account = this.store.getAccount();
+    const targetProjectId = String(projectId || account.activeProjectId || "").trim();
+    if (!targetProjectId) {
+      return {
+        ok: true,
+        attempted: false,
+        deletedCount: 0,
+        projectId: "",
+        mediaIds: [],
+        reason: "no_project_id",
+      };
+    }
+    if (!filePath || !fs.existsSync(filePath)) {
+      return {
+        ok: true,
+        attempted: false,
+        deletedCount: 0,
+        projectId: targetProjectId,
+        mediaIds: [],
+        reason: "no_remote_media_id",
+      };
+    }
+
+    let targetHash = "";
+    try {
+      const localBuf = fs.readFileSync(filePath);
+      if (localBuf.length > 0) {
+        targetHash = crypto.createHash("sha256").update(localBuf).digest("hex");
+      }
+    } catch {
+      // unreadable local file
+    }
+    if (!targetHash) {
+      return {
+        ok: true,
+        attempted: false,
+        deletedCount: 0,
+        projectId: targetProjectId,
+        mediaIds: [],
+        reason: "no_remote_media_id",
+      };
+    }
+
+    return this.runExclusive(async () => {
+      const { page } = await this.ensureStarted();
+      const flowOrigin = new URL(
+        withEnglishLocaleUrl(this.store.getState().settings.flowUrl || "https://flow.google.com")
+      ).origin;
+      const projectUrl = `${flowOrigin}/project/${targetProjectId}?hl=en`;
+
+      const rpcUrlToMediaId = new Map();
+      const pendingRpcReads = [];
+      const onResp = (res) => {
+        try {
+          if (!res.url().includes("batchexecute") || res.request().method() !== "POST") return;
+          if (pendingRpcReads.length >= 60) return;
+          const p = res
+            .text()
+            .then((txt) => {
+              if (!txt || txt.length > 2 * 1024 * 1024) return;
+              const extracted = extractMediaIdMapFromBatchExecute(txt, targetProjectId);
+              for (const [k, v] of extracted.entries()) {
+                if (!rpcUrlToMediaId.has(k)) rpcUrlToMediaId.set(k, v);
+              }
+            })
+            .catch(() => {});
+          pendingRpcReads.push(p);
+        } catch {
+          // ignore
+        }
+      };
+      page.on("response", onResp);
+
+      try {
+        await this._gotoTarget(page, projectUrl, 30000);
+        await page.waitForTimeout(2500);
+
+        const authCheck = await this.detectChallengeOrAuthWall(page);
+        if (authCheck.blocked) {
+          return {
+            ok: false,
+            attempted: true,
+            deletedCount: 0,
+            code: authCheck.code,
+            error: authCheck.message,
+          };
+        }
+
+        for (let s = 0; s < 3; s += 1) {
+          await page.mouse.wheel(0, 750).catch(() => {});
+          await page.waitForTimeout(400);
+        }
+        await page.evaluate(() => window.scrollTo(0, 0)).catch(() => {});
+        await page.waitForTimeout(400);
+
+        const candidates = [];
+        const seen = new Set();
+
+        if (mode === "video") {
+          const videoTiles = page.locator("flow-video-tile");
+          const vCount = await videoTiles.count().catch(() => 0);
+          for (let i = 0; i < Math.min(vCount, 30); i += 1) {
+            const tile = videoTiles.nth(i);
+            await tile.scrollIntoViewIfNeeded().catch(() => {});
+            if (!(await tile.isVisible().catch(() => false))) continue;
+            await tile.hover({ timeout: 1800 }).catch(() => {});
+            let info = { vidSrc: "", thumbSrc: "", mediaId: "" };
+            for (let tick = 0; tick < 6; tick += 1) {
+              await page.waitForTimeout(120);
+              info = await tile
+                .evaluate((root, projId) => {
+                  const excluded = String(projId || "").toLowerCase();
+                  const uuidRe = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
+                  const pickUuid = (str) => {
+                    const ms = String(str || "").match(uuidRe) || [];
+                    return ms.find((m) => m.toLowerCase() !== excluded) || "";
+                  };
+                  let vidSrc = "";
+                  for (const el of root.querySelectorAll("video, source")) {
+                    const raw = el.currentSrc || el.src || el.getAttribute("src") || "";
+                    if (!raw || raw.startsWith("blob:")) continue;
+                    try {
+                      vidSrc = new URL(raw, location.href).href;
+                    } catch {
+                      vidSrc = raw;
+                    }
+                    if (vidSrc) break;
+                  }
+                  const img = root.querySelector("img");
+                  const thumbSrc = img?.currentSrc || img?.src || img?.getAttribute("src") || "";
+                  const container =
+                    root.closest("[data-media-id], [data-id], [role='listitem'], a[href]") || root;
+                  const mediaId =
+                    pickUuid(vidSrc) ||
+                    pickUuid(thumbSrc) ||
+                    pickUuid(container.getAttribute?.("data-media-id")) ||
+                    pickUuid(container.getAttribute?.("data-id")) ||
+                    pickUuid(root.outerHTML?.slice(0, 6000));
+                  return { vidSrc, thumbSrc, mediaId };
+                }, targetProjectId)
+                .catch(() => ({ vidSrc: "", thumbSrc: "", mediaId: "" }));
+              if (info.vidSrc) break;
+            }
+            if (info.vidSrc && !seen.has(info.vidSrc)) {
+              seen.add(info.vidSrc);
+              candidates.push({
+                tileIndex: i,
+                url: info.vidSrc,
+                thumbSrc: info.thumbSrc,
+                mediaId: info.mediaId,
+              });
+            }
+          }
+        } else {
+          const imgs = await page
+            .evaluate((projId) => {
+              const excluded = String(projId || "").toLowerCase();
+              const uuidRe = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
+              const pickUuid = (str) => {
+                const ms = String(str || "").match(uuidRe) || [];
+                return ms.find((m) => m.toLowerCase() !== excluded) || "";
+              };
+              const list = [];
+              const nodes = Array.from(document.querySelectorAll("img"));
+              for (const img of nodes) {
+                if (img.closest("flow-video-tile")) continue;
+                const raw = img.currentSrc || img.src || img.getAttribute("src") || "";
+                if (
+                  !raw ||
+                  raw.includes("zero_states") ||
+                  raw.includes("googleusercontent.com/ogw") ||
+                  raw.includes("googleusercontent.com/a/") ||
+                  raw.includes("gstatic.com")
+                ) {
+                  continue;
+                }
+                if ((img.naturalWidth || 0) < 128 || (img.naturalHeight || 0) < 128) continue;
+                let absUrl = raw;
+                try {
+                  absUrl = new URL(raw, location.href).href;
+                } catch {
+                  // keep raw
+                }
+                const tile =
+                  img.closest("flow-image-tile, [data-media-id], [data-id], [role='listitem']") ||
+                  img.parentElement;
+                const mediaId =
+                  pickUuid(absUrl) ||
+                  pickUuid(tile?.getAttribute?.("data-media-id")) ||
+                  pickUuid(tile?.getAttribute?.("data-id")) ||
+                  pickUuid(tile?.outerHTML?.slice(0, 4000));
+                list.push({ url: absUrl, mediaId });
+              }
+              return list;
+            }, targetProjectId)
+            .catch(() => []);
+          for (const item of imgs) {
+            if (item.url && !seen.has(item.url)) {
+              seen.add(item.url);
+              candidates.push(item);
+            }
+          }
+        }
+
+        await Promise.allSettled(pendingRpcReads);
+
+        // Find exact SHA-256 match against the local file
+        let matched = null;
+        if (candidates.length > 0) {
+          const sharedReqCtx = await this._createMediaRequestContext(page);
+          let cursor = 0;
+          const worker = async () => {
+            while (!matched && cursor < candidates.length) {
+              const idx = cursor;
+              cursor += 1;
+              const c = candidates[idx];
+              try {
+                const resp = await this._downloadWithContext(sharedReqCtx, c.url, {
+                  timeoutMs: 30000,
+                  retries: 0,
+                });
+                if (!resp.ok || !resp.body || resp.body.length === 0) continue;
+                const h = crypto.createHash("sha256").update(resp.body).digest("hex");
+                if (h === targetHash) {
+                  const stableUrl = normalizeMediaUrlForSyncKey(c.url);
+                  const stableThumb = c.thumbSrc ? normalizeMediaUrlForSyncKey(c.thumbSrc) : "";
+                  const resolvedId =
+                    c.mediaId ||
+                    rpcUrlToMediaId.get(stableUrl) ||
+                    (stableThumb ? rpcUrlToMediaId.get(stableThumb) : "") ||
+                    extractUuidFromText(c.url, targetProjectId) ||
+                    "";
+                  matched = { ...c, resolvedId };
+                  return;
+                }
+              } catch {
+                // skip candidate
+              }
+            }
+          };
+          try {
+            const count = Math.min(4, candidates.length);
+            await Promise.all(Array.from({ length: count }, () => worker()));
+          } finally {
+            await sharedReqCtx.dispose().catch(() => {});
+          }
+        }
+
+        if (!matched) {
+          return {
+            ok: true,
+            attempted: true,
+            deletedCount: 0,
+            projectId: targetProjectId,
+            mediaIds: [],
+            reason: "not_found_on_remote",
+          };
+        }
+
+        // 1. If we resolved a mediaId, try UI delete by ID then pGCYOe fallback
+        if (matched.resolvedId) {
+          const uiRes = await this._deleteMediaTileViaUi(page, matched.resolvedId).catch(() => ({
+            ok: false,
+          }));
+          if (uiRes.ok) {
+            return {
+              ok: true,
+              attempted: true,
+              deletedCount: 1,
+              projectId: targetProjectId,
+              mediaIds: [matched.resolvedId],
+              matchedBy: "sha256",
+            };
+          }
+          const entries = [[matched.resolvedId, null, null, [null, null, 1], targetProjectId]];
+          const rpcRes = await this.callBatchExecute(
+            page,
+            "pGCYOe",
+            [entries, [["metadata.archived"]]],
+            { sourcePath: `/project/${targetProjectId}` }
+          ).catch(() => null);
+          const rpcErr = getBatchExecuteRpcError(rpcRes, "pGCYOe");
+          if (!rpcErr) {
+            return {
+              ok: true,
+              attempted: true,
+              deletedCount: 1,
+              projectId: targetProjectId,
+              mediaIds: [matched.resolvedId],
+              matchedBy: "sha256",
+            };
+          }
+        }
+
+        // 2. Direct DOM UI delete on the matched tile (works even if tile exposes no UUID!)
+        const targetTile =
+          mode === "video" && typeof matched.tileIndex === "number"
+            ? page.locator("flow-video-tile").nth(matched.tileIndex)
+            : page.locator(`img[src="${matched.url.replace(/"/g, '\\"')}"]`).first().locator("xpath=ancestor::*[self::flow-image-tile or @role='listitem'][1]");
+
+        if (await targetTile.isVisible().catch(() => false)) {
+          await targetTile.scrollIntoViewIfNeeded().catch(() => {});
+          await targetTile.hover({ timeout: 2500 }).catch(() => {});
+          await page.waitForTimeout(300);
+          const moreBtn = targetTile
+            .locator(
+              'button[aria-label*="More" i], button[aria-haspopup="menu"], button:has(mat-icon:text-is("more_vert")), button:has(mat-icon:text-is("more_horiz"))'
+            )
+            .first();
+          if (await moreBtn.isVisible().catch(() => false)) {
+            await moreBtn.click({ timeout: 2500 });
+            await page.waitForTimeout(350);
+            const deleteMenuItem = page
+              .locator(
+                '[role="menuitem"]:has-text("Move to trash"), [role="menuitem"]:has-text("Delete"), [role="menuitem"]:has-text("Remove"), .mat-mdc-menu-panel button:has-text("Move to trash"), .mat-mdc-menu-panel button:has-text("Delete"), .cdk-overlay-pane button:has-text("Move to trash"), .cdk-overlay-pane button:has-text("Delete")'
+              )
+              .first();
+            if (await deleteMenuItem.isVisible().catch(() => false)) {
+              await deleteMenuItem.click({ timeout: 2500 });
+              await page.waitForTimeout(450);
+              const confirmBtn = page
+                .locator(
+                  '[role="dialog"] button:has-text("Move to trash"), [role="dialog"] button:has-text("Delete"), [role="alertdialog"] button:has-text("Delete"), mat-dialog-container button:has-text("Move to trash"), mat-dialog-container button:has-text("Delete"), [role="dialog"] button:has-text("Confirm")'
+                )
+                .first();
+              if (await confirmBtn.isVisible().catch(() => false)) {
+                await confirmBtn.click({ timeout: 2500 });
+              }
+              await page.waitForTimeout(1000);
+              return {
+                ok: true,
+                attempted: true,
+                deletedCount: 1,
+                projectId: targetProjectId,
+                mediaIds: matched.resolvedId ? [matched.resolvedId] : [],
+                matchedBy: "sha256-ui",
+              };
+            }
+          }
+        }
+
+        return {
+          ok: false,
+          attempted: true,
+          deletedCount: 0,
+          projectId: targetProjectId,
+          mediaIds: [],
+          error: "已匹配到远端素材，但未能触发网页端删除按钮。",
+        };
+      } finally {
+        page.off("response", onResp);
+      }
     });
   }
 
