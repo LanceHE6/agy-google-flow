@@ -66,8 +66,10 @@ description: >-
 3. **长耗时 Veo 视频的 `waitTimeoutMs` 轮询模式**：
    - 由于主机单次 MCP 工具调用通常有 ~60s 超时限制，当 `flow_generate` 在 `waitTimeoutMs`（默认 `50000` ms，最大可设 `600000` ms）内尚未渲染完成时，会**正常返回** `{ ok: true, timedOutWhileWaiting: true, job, state }`，而不是报错。
    - 收到 `timedOutWhileWaiting: true` 后，间隔几秒调用 `flow_get_job({ jobId: job.id })` 轮询进度，直到 `job.status` 变为 `"completed"`、`"failed"` 或 `"cancelled"`；若用户要求终止，则调用 `flow_cancel_job({ jobId: job.id })`。
-4. **结果与异常处理**：
-   - 成功后调用 `open_studio({ focusJobId: job.id })` 同步画廊预览，并在对话中简洁给出输出文件绝对路径、消耗积分与剩余积分。
+4. **结果回显（聊天栏直显 + 侧边栏同步）与异常处理**：
+   - 先调用 `open_studio({ focusJobId: job.id })` 同步并聚焦侧边栏画廊。
+   - **图片任务**：将 `outputPaths`（或 `job.outputs[].path`）中的生成图片复制到当前对话的 artifact 目录（`<appDataDir>/brain/<conversation-id>/`），在回复中用 `![生成结果](/绝对路径/文件名)` 直接内联展示每张成图，并附带原始输出文件的 `file://` 可点击链接、使用模型、消耗积分与剩余积分。
+   - **视频任务**：在回复中给出视频文件的 `file://` 可点击链接、模型/画幅/时长与消耗积分，并提示用户已在侧边栏工作台聚焦该视频可直接播放。
    - 若遇 `RECAPTCHA_UNAVAILABLE`，提示用户在侧边栏「设置」填写 `Proxy Server`（如 `http://127.0.0.1:7890`）或设置 `GOOGLE_FLOW_PROXY` / `HTTPS_PROXY`。
    - 若遇 `INSUFFICIENT_CREDITS` 或 `CREDIT_CAP_EXCEEDED`，明确告知当前预估积分与上限/余额，不要强行重试。
    - 若遇 `AUTH_REQUIRED` / `CAPTCHA_OR_CHALLENGE`，立即暂停并请用户手动登录验证或更新 Cookie。

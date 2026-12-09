@@ -12,6 +12,14 @@ import { applyPluginUpdate, checkPluginUpdate, getPluginInfo } from "./updater.m
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = path.resolve(__dirname, "..");
+const PLUGIN_VERSION = (() => {
+  try {
+    const manifest = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, "plugin.json"), "utf8"));
+    return String(manifest.version || "1.0.0").trim();
+  } catch {
+    return "1.0.0";
+  }
+})();
 const APP_URI = "ui://google-flow/studio.html";
 const APP_MIME = "text/html;profile=mcp-app";
 
@@ -72,7 +80,7 @@ process.stdin.on("close", () => {
 const server = new McpServer(
   {
     name: "google-flow-studio",
-    version: "1.0.0",
+    version: PLUGIN_VERSION,
   },
   {
     capabilities: {
@@ -745,17 +753,19 @@ server.registerTool(
       };
     }
 
-    const files = (waitRes.job.outputs || []).map((o) => o.path).join(", ");
+    const outputPaths = (waitRes.job.outputs || []).map((o) => o.path).filter(Boolean);
+    const files = outputPaths.join(", ");
     return {
       content: [
         {
           type: "text",
-          text: `任务 ${job.id} 生成完成（${waitRes.job.outputs.length} 个输出）：${files}`,
+          text: `任务 ${job.id}（${waitRes.job.mode} / ${waitRes.job.model}）生成完成（${outputPaths.length} 个输出）：${files}`,
         },
       ],
       structuredContent: {
         ok: true,
         timedOutWhileWaiting: false,
+        outputPaths,
         job: waitRes.job,
         state: waitRes.state,
       },
@@ -778,15 +788,21 @@ server.registerTool(
     if (!job) {
       throw new FlowStoreError("NOT_FOUND", `Job not found: ${jobId}`);
     }
+    const outputPaths = (job.outputs || []).map((o) => o.path).filter(Boolean);
+    const outputsSuffix =
+      job.status === "completed" && outputPaths.length > 0
+        ? `，输出文件：${outputPaths.join(", ")}`
+        : "";
     return {
       content: [
         {
           type: "text",
-          text: `任务 ${job.id}：状态=${job.status}（${job.progress?.stage || ""} ${job.progress?.percent ?? 0}%）${job.error ? `，错误：${job.error}` : ""}`,
+          text: `任务 ${job.id}：状态=${job.status}（${job.progress?.stage || ""} ${job.progress?.percent ?? 0}%）${outputsSuffix}${job.error ? `，错误：${job.error}` : ""}`,
         },
       ],
       structuredContent: {
         ok: true,
+        outputPaths,
         job,
         state: store.getState(),
       },
