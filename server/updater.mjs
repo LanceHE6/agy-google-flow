@@ -85,6 +85,17 @@ function fileHashSafe(filePath) {
   }
 }
 
+function runtimeDepsFingerprint(pluginDir) {
+  const pkg = readJsonSafe(path.join(pluginDir, "package.json"));
+  const depsJson = JSON.stringify({
+    dependencies: pkg.dependencies || {},
+    optionalDependencies: pkg.optionalDependencies || {},
+  });
+  const depsHash = crypto.createHash("sha256").update(depsJson).digest("hex");
+  const lockHash = fileHashSafe(path.join(pluginDir, "package-lock.json"));
+  return `${depsHash}:${lockHash}`;
+}
+
 export async function getPluginInfo(pluginDir, { execCmd = runExec } = {}) {
   const manifest = readJsonSafe(path.join(pluginDir, "plugin.json"));
   const pkg = readJsonSafe(path.join(pluginDir, "package.json"));
@@ -286,7 +297,11 @@ export async function checkPluginUpdate({
   };
 }
 
-export async function applyPluginUpdate({ pluginDir, execCmd = runExec } = {}) {
+export async function applyPluginUpdate({
+  pluginDir,
+  execCmd = runExec,
+  platform = process.platform,
+} = {}) {
   const before = await getPluginInfo(pluginDir, { execCmd });
   if (!before.isGitRepo) {
     throw new FlowStoreError(
@@ -314,9 +329,7 @@ export async function applyPluginUpdate({ pluginDir, execCmd = runExec } = {}) {
     );
   }
 
-  const pkgPath = path.join(pluginDir, "package.json");
-  const lockPath = path.join(pluginDir, "package-lock.json");
-  const beforePkgHash = `${fileHashSafe(pkgPath)}:${fileHashSafe(lockPath)}`;
+  const beforeDepsHash = runtimeDepsFingerprint(pluginDir);
 
   try {
     await execCmd("git", ["fetch", "--tags", "origin"], pluginDir, 30000);
@@ -329,14 +342,19 @@ export async function applyPluginUpdate({ pluginDir, execCmd = runExec } = {}) {
   }
 
   const after = await getPluginInfo(pluginDir, { execCmd });
-  const afterPkgHash = `${fileHashSafe(pkgPath)}:${fileHashSafe(lockPath)}`;
+  const afterDepsHash = runtimeDepsFingerprint(pluginDir);
   const nodeModulesMissing = !fs.existsSync(path.join(pluginDir, "node_modules"));
   let dependenciesUpdated = false;
 
-  if (beforePkgHash !== afterPkgHash || nodeModulesMissing) {
-    const npmBin = process.platform === "win32" ? "npm.cmd" : "npm";
+  if (beforeDepsHash !== afterDepsHash || nodeModulesMissing) {
     try {
-      await execCmd(npmBin, ["install", "--omit=dev"], pluginDir, 120000);
+      if (platform === "win32") {
+        // Node.js >=18.20/20.12/22+ throws EINVAL when execFile spawns .cmd directly (CVE-2024-27980)
+        const comspec = process.env.ComSpec || "cmd.exe";
+        await execCmd(comspec, ["/d", "/s", "/c", "npm", "install", "--omit=dev"], pluginDir, 120000);
+      } else {
+        await execCmd("npm", ["install", "--omit=dev"], pluginDir, 120000);
+      }
       dependenciesUpdated = true;
     } catch (err) {
       throw new FlowStoreError(

@@ -1,7 +1,7 @@
 {
   "name": "google-flow",
   "displayName": "Google Flow Studio",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "homepage": "https://github.com/LanceHE6/agy-google-flow",
   "repository": "https://github.com/LanceHE6/agy-google-flow",
   "description": "在 Antigravity 侧边栏直接操作 Google Flow：支持无头 Linux Playwright 自动化、实时账号与剩余积分查询、Cookie 导入/检测、Nano Banana 图片与 Omni/Veo 视频生成、任务队列与本地素材库管理。",

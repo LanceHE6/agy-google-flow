@@ -161,11 +161,12 @@ test("applyPluginUpdate refuses non-git or dirty worktrees and fast-forward pull
     (err) => err instanceof FlowStoreError && err.code === "DIRTY_WORKTREE"
   );
 
-  // 3. Clean fast-forward pull updates version and triggers npm install when package.json changes
+  // 3. Clean fast-forward pull updates version and triggers npm install ONLY when dependencies change (via cmd.exe on win32)
   let pulled = false;
   const commands = [];
   const res = await applyPluginUpdate({
     pluginDir: dir,
+    platform: "win32",
     execCmd: async (cmd, args) => {
       commands.push([cmd, ...args]);
       if (args[0] === "status") return { stdout: "", stderr: "" };
@@ -189,7 +190,10 @@ test("applyPluginUpdate refuses non-git or dirty worktrees and fast-forward pull
             repository: "https://github.com/LanceHE6/agy-google-flow",
           })
         );
-        fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "x", version: "1.2.0" }));
+        fs.writeFileSync(
+          path.join(dir, "package.json"),
+          JSON.stringify({ name: "x", version: "1.2.0", dependencies: { zod: "^3.25.0" } })
+        );
         return { stdout: "Fast-forward", stderr: "" };
       }
       return { stdout: "", stderr: "" };
@@ -203,10 +207,60 @@ test("applyPluginUpdate refuses non-git or dirty worktrees and fast-forward pull
   assert.equal(res.dependenciesUpdated, true);
   assert.equal(res.needsReload, true);
   assert.ok(commands.some((c) => c[0] === "git" && c[1] === "pull" && c[2] === "--ff-only"));
-  assert.ok(commands.some((c) => c[0].startsWith("npm") && c[1] === "install" && c[2] === "--omit=dev"));
+  assert.ok(
+    commands.some((c) => /cmd/i.test(c[0]) && c.includes("/c") && c.includes("npm") && c.includes("--omit=dev")),
+    "win32 must invoke npm via cmd.exe /d /s /c to avoid spawn EINVAL"
+  );
+
+  // 4. Version-only bump with unchanged dependencies skips npm install
+  let pulledPatch = false;
+  const patchCmds = [];
+  const patchRes = await applyPluginUpdate({
+    pluginDir: dir,
+    platform: "win32",
+    execCmd: async (cmd, args) => {
+      patchCmds.push([cmd, ...args]);
+      if (args[0] === "status") return { stdout: "", stderr: "" };
+      if (args[0] === "remote") return { stdout: "origin", stderr: "" };
+      if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: "main", stderr: "" };
+      if (args[0] === "rev-parse" && args[1] === "HEAD") {
+        return {
+          stdout: pulledPatch
+            ? "ccccccc333333333333333333333333333333333"
+            : "bbbbbbb222222222222222222222222222222222",
+          stderr: "",
+        };
+      }
+      if (args[0] === "pull") {
+        pulledPatch = true;
+        fs.writeFileSync(
+          path.join(dir, "plugin.json"),
+          JSON.stringify({
+            name: "google-flow",
+            version: "1.2.1",
+            repository: "https://github.com/LanceHE6/agy-google-flow",
+          })
+        );
+        fs.writeFileSync(
+          path.join(dir, "package.json"),
+          JSON.stringify({ name: "x", version: "1.2.1", dependencies: { zod: "^3.25.0" } })
+        );
+        return { stdout: "Fast-forward", stderr: "" };
+      }
+      return { stdout: "", stderr: "" };
+    },
+  });
+  assert.equal(patchRes.ok, true);
+  assert.equal(patchRes.updated, true);
+  assert.equal(patchRes.dependenciesUpdated, false);
+  assert.equal(
+    patchCmds.some((c) => c.includes("npm")),
+    false,
+    "unchanged dependencies must not invoke npm install"
+  );
 
   const info = await getPluginInfo(dir, {
-    execCmd: async (_c, args) => ({ stdout: args.includes("HEAD") ? "bbbbbbb222" : "main", stderr: "" }),
+    execCmd: async (_c, args) => ({ stdout: args.includes("HEAD") ? "ccccccc333" : "main", stderr: "" }),
   });
-  assert.equal(info.version, "1.2.0");
+  assert.equal(info.version, "1.2.1");
 });
