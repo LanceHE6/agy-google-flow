@@ -4,8 +4,10 @@ import crypto from "node:crypto";
 import { FlowStoreError, validateMediaInputPaths } from "./store.mjs";
 import { sanitizeErrorMessage } from "./browser.mjs";
 import { extractVideoFrame } from "./frame-extractor.mjs";
+import { concatVideos } from "./video-concat.mjs";
 import {
   getNodePortSpec,
+  normalizeVideoConcatSlots,
   renderTemplate,
   validateWorkflowGraph,
 } from "./workflow-schemas.mjs";
@@ -64,6 +66,9 @@ function getOutputFilePaths(nodeType, outputs) {
     case "frame_extract":
       pushStr(outputs.frame);
       break;
+    case "video_concat":
+      pushStr(outputs.video);
+      break;
     case "output":
       pushArr(outputs.items);
       break;
@@ -117,6 +122,7 @@ export class FlowWorkflowRunner {
     jobRunner,
     browserMgr = null,
     frameExtractor = extractVideoFrame,
+    videoConcatenator = concatVideos,
   } = {}) {
     if (!store) throw new Error("FlowWorkflowRunner requires store");
     if (!workflowStore) throw new Error("FlowWorkflowRunner requires workflowStore");
@@ -127,6 +133,7 @@ export class FlowWorkflowRunner {
     this.jobRunner = jobRunner;
     this.browserMgr = browserMgr;
     this.frameExtractor = frameExtractor;
+    this.videoConcatenator = videoConcatenator;
     this.activeRuns = new Map();
     this.waiters = new Map();
     this._shuttingDown = false;
@@ -496,6 +503,55 @@ export class FlowWorkflowRunner {
         kind: "completed",
         outputs: {
           frame: res?.outputPath || outputPath,
+        },
+      }));
+    }
+
+    if (node.type === "video_concat") {
+      const slots = normalizeVideoConcatSlots(cfg.slots);
+      const videoPaths = [];
+      for (const slotId of slots) {
+        const { value } = getSingleInput(slotId);
+        const vp = typeof value === "string" ? value.trim() : "";
+        if (vp) {
+          videoPaths.push(vp);
+        }
+      }
+      if (videoPaths.length < 2) {
+        throw new FlowStoreError(
+          "INVALID_ARGUMENT",
+          "视频拼接节点至少需要连接 2 段上游视频"
+        );
+      }
+      const safeRunId =
+        String(run.id || "run")
+          .replace(/[^a-zA-Z0-9_-]/g, "_")
+          .slice(0, 64) || "run";
+      const safeNodeId =
+        String(node.id || "node")
+          .replace(/[^a-zA-Z0-9_-]/g, "_")
+          .slice(0, 64) || "node";
+      const outFilename = `concat_${safeRunId}_${safeNodeId}_${Date.now().toString(36)}_${crypto
+        .randomBytes(2)
+        .toString("hex")}.mp4`;
+      const videosDir = path.resolve(this.workflowStore.workflowVideosDir);
+      const outputPath = path.resolve(videosDir, outFilename);
+      const videosPrefix = videosDir.endsWith(path.sep) ? videosDir : videosDir + path.sep;
+      if (!outputPath.startsWith(videosPrefix)) {
+        throw new FlowStoreError("INVALID_ARGUMENT", "视频拼接输出路径越界");
+      }
+      return this.videoConcatenator({
+        videoPaths,
+        outputPath,
+        transition: cfg.transition || "none",
+        transitionDuration: cfg.transitionDuration ?? 0.5,
+        signal,
+      }).then((res) => ({
+        kind: "completed",
+        outputs: {
+          video: res?.outputPath || outputPath,
+          clipCount: videoPaths.length,
+          transition: res?.transition || cfg.transition || "none",
         },
       }));
     }

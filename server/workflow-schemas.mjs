@@ -25,6 +25,7 @@ export const NODE_TYPES = /** @type {const} */ ([
   "video_gen",
   "picker",
   "frame_extract",
+  "video_concat",
   "output",
 ]);
 
@@ -185,6 +186,43 @@ export const FrameExtractConfigSchema = z
   })
   .default({ mode: "last", percent: 50 });
 
+export function normalizeVideoConcatSlots(slots) {
+  const cleaned = [];
+  const seen = new Set();
+  if (Array.isArray(slots)) {
+    for (const item of slots) {
+      const id = String(item || "").trim();
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        cleaned.push(id);
+      }
+    }
+  }
+  let idx = 1;
+  while (cleaned.length < 2) {
+    const candidate = `clip_${idx}`;
+    if (!seen.has(candidate)) {
+      seen.add(candidate);
+      cleaned.push(candidate);
+    }
+    idx += 1;
+  }
+  return cleaned.slice(0, 10);
+}
+
+export const VideoConcatConfigSchema = z
+  .object({
+    slots: z.array(z.string().trim().min(1)).default(["clip_1", "clip_2"]),
+    transition: z.enum(["none", "fade", "fadeblack"]).default("none"),
+    transitionDuration: z.number().min(0.2).max(2.0).default(0.5),
+  })
+  .default({ slots: ["clip_1", "clip_2"], transition: "none", transitionDuration: 0.5 })
+  .transform((cfg) => ({
+    slots: normalizeVideoConcatSlots(cfg.slots),
+    transition: cfg.transition,
+    transitionDuration: Math.round(cfg.transitionDuration * 10) / 10,
+  }));
+
 export const OutputConfigSchema = z
   .object({
     label: z.string().default(""),
@@ -220,6 +258,7 @@ export const WorkflowNodeSchema = z.discriminatedUnion("type", [
   makeNodeSchema("video_gen", VideoGenConfigSchema),
   makeNodeSchema("picker", PickerConfigSchema),
   makeNodeSchema("frame_extract", FrameExtractConfigSchema),
+  makeNodeSchema("video_concat", VideoConcatConfigSchema),
   makeNodeSchema("output", OutputConfigSchema),
 ]);
 
@@ -362,6 +401,19 @@ export function getNodePortSpec(node) {
         multiple: false,
       })),
       outputs: [{ id: "out", type: "text" }],
+    };
+  }
+  if (node.type === "video_concat") {
+    const cfg = node.data?.config || {};
+    const slots = normalizeVideoConcatSlots(cfg.slots);
+    return {
+      inputs: slots.map((slotId) => ({
+        id: slotId,
+        type: "video",
+        accepts: ["video"],
+        multiple: false,
+      })),
+      outputs: [{ id: "video", type: "video" }],
     };
   }
   return STATIC_PORT_SPECS[node.type] || { inputs: [], outputs: [] };

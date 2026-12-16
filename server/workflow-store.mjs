@@ -65,11 +65,13 @@ export class FlowWorkflowStore {
     this.runsFile = path.join(this.dataDir, "workflow-runs.json");
     this.uploadsDir = path.join(this.dataDir, "uploads");
     this.workflowFramesDir = path.join(this.dataDir, "workflow-frames");
+    this.workflowVideosDir = path.join(this.dataDir, "workflow-videos");
     this._workflowsRevision = 0;
     this._runsRevision = 0;
     fs.mkdirSync(this.dataDir, { recursive: true });
     fs.mkdirSync(this.uploadsDir, { recursive: true });
     fs.mkdirSync(this.workflowFramesDir, { recursive: true });
+    fs.mkdirSync(this.workflowVideosDir, { recursive: true });
     this._ensureFiles();
     this._recoverInterruptedRuns();
   }
@@ -496,6 +498,14 @@ export class FlowWorkflowStore {
 
     // (c) Extracted PNG frame strictly inside workflow-frames/
     if (isInsideRealDir(realTarget, this.workflowFramesDir) && ext === ".png") {
+      return true;
+    }
+
+    // (d) Concatenated video strictly inside workflow-videos/
+    if (
+      isInsideRealDir(realTarget, this.workflowVideosDir) &&
+      (ext === ".mp4" || ext === ".webm" || ext === ".mov")
+    ) {
       return true;
     }
 

@@ -91,12 +91,13 @@ description: >-
      - `preset_t2i_pick_i2v`：文生图 → 选图 → 图生视频
      - `preset_first_last_frames`：首尾帧转场视频
      - `preset_character_multiscene`：角色一致多场景套图（含 `media` + `template` 变量拼接）
-     - `preset_continuous_shot`：连续镜头续拍（`video_gen` → `frame_extract(末帧)` → `video_gen`）
-   - 需要修改预设时，调用 `flow_save_workflow({ duplicateFromId: "preset_...", name: ... })` 复制为可编辑的自定义工作流；节点支持 `prompt`、`template`、`media`、`image_gen`、`video_gen`、`picker`、`frame_extract`、`output`（4 种强类型端口：`text`、`image`、`images`、`video`，其中 `images` 连入 `image` 口会自动取第 1 张降级）。
+     - `preset_continuous_shot`：连续镜头续拍与拼接（`video_gen` → `frame_extract(末帧)` → `video_gen` → `video_concat`）
+   - 需要修改预设时，调用 `flow_save_workflow({ duplicateFromId: "preset_...", name: ... })` 复制为可编辑的自定义工作流；节点支持 `prompt`、`template`、`media`、`image_gen`、`video_gen`、`picker`、`frame_extract`、`video_concat`、`output`（4 种强类型端口：`text`、`image`、`images`、`video`，其中 `images` 连入 `image` 口会自动取第 1 张降级）。
    - 调用 `open_studio({ view: "workflow", workflowId })` 可在侧边栏工作台直接打开并聚焦对应画布。
 2. **执行、选图卡点（`picker`）与跨运行断点续跑**：
    - 调用 `flow_run_workflow({ workflowId, granularity?, startNodeId?, wait: true })` 启动执行。
    - 若遇到开启「暂停等待选择」的 `picker` 节点，`flow_run_workflow` 会立即唤醒并返回 `{ ok: true, waitingForInput: true, waitingNodeId, candidates, run }`。将候选图路径/编号展示给用户确认后，调用 `flow_resume_workflow_run({ runId: run.id, selectedIndices: [...] })`（或传 `selectedPaths`）继续执行下游节点。
    - 若返回 `timedOutWhileWaiting: true`，间隔轮询 `flow_get_workflow_run({ runId: run.id })` 直至终态或 `waiting_input`；若后续节点因临时错误或风控中断，已完成的上游节点缓存会保留在 `workflow-runs.json` 中，待问题解决后可直接调用 `flow_resume_workflow_run({ runId: run.id })` 续跑。
    - `frame_extract` 节点优先使用系统 `ffmpeg` 抽帧；若宿主未安装 `ffmpeg`，会自动回退到插件内置 Playwright/Chromium 离屏 `<video>` + `<canvas>` 截帧并落盘 PNG 至 `<dataDir>/workflow-frames/`，无需额外系统依赖。
+   - `video_concat` 节点支持动态多路有序 `video` 输入（`clip_1`, `clip_2`, ...）及转场效果（`none` 硬切 / `fade` 交叉淡化 / `fadeblack` 渐黑过渡，时长 `0.2–2.0s`），依赖系统 `ffmpeg` 拼接并落盘 MP4 至 `<dataDir>/workflow-videos/`。
    - 若工作流执行期间遇到 `AUTH_REQUIRED`、`NEEDS_ATTENTION` 或 `CAPTCHA_OR_CHALLENGE`，工作流会立即失败/中止并保留上游缓存，**绝不尝试绕过**，应提示用户手动完成验证后恢复运行。

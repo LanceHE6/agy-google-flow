@@ -359,8 +359,8 @@ const RAW_PRESETS = [
   },
   {
     id: "preset_continuous_shot",
-    name: "连续镜头续拍",
-    description: "先生成第一段镜头视频，自动抽取末帧 PNG 作为下一段视频的首帧，无缝续拍连续镜头。",
+    name: "连续镜头续拍与拼接",
+    description: "生成前段镜头视频 → 自动抽取末帧作为下段首帧续拍 → 自动拼接两段视频输出完整成片。",
     nodes: [
       {
         id: "p1",
@@ -433,12 +433,25 @@ const RAW_PRESETS = [
         },
       },
       {
+        id: "concat1",
+        type: "video_concat",
+        position: { x: 1400, y: 140 },
+        data: {
+          label: "拼接成片",
+          config: {
+            slots: ["clip_1", "clip_2"],
+            transition: "none",
+            transitionDuration: 0.5,
+          },
+        },
+      },
+      {
         id: "out1",
         type: "output",
-        position: { x: 1400, y: 160 },
+        position: { x: 1760, y: 160 },
         data: {
-          label: "续拍成片",
-          config: { label: "续拍成片" },
+          label: "完整成片",
+          config: { label: "完整成片" },
         },
       },
     ],
@@ -447,7 +460,9 @@ const RAW_PRESETS = [
       { id: "e_vid1_ext1", source: "vid1", sourceHandle: "video", target: "ext1", targetHandle: "video" },
       { id: "e_ext1_vid2", source: "ext1", sourceHandle: "frame", target: "vid2", targetHandle: "startFrame" },
       { id: "e_p2_vid2", source: "p2", sourceHandle: "out", target: "vid2", targetHandle: "prompt" },
-      { id: "e_vid2_out1", source: "vid2", sourceHandle: "video", target: "out1", targetHandle: "media" },
+      { id: "e_vid1_concat1", source: "vid1", sourceHandle: "video", target: "concat1", targetHandle: "clip_1" },
+      { id: "e_vid2_concat1", source: "vid2", sourceHandle: "video", target: "concat1", targetHandle: "clip_2" },
+      { id: "e_concat1_out1", source: "concat1", sourceHandle: "video", target: "out1", targetHandle: "media" },
     ],
   },
 ];

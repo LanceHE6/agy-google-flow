@@ -14,7 +14,7 @@ function makeTempDir(prefix = "flow-wf-runner-test-") {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
-function setupEnv(t, { executor, frameExtractor } = {}) {
+function setupEnv(t, { executor, frameExtractor, videoConcatenator } = {}) {
   const dir = makeTempDir();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
@@ -71,14 +71,23 @@ function setupEnv(t, { executor, frameExtractor } = {}) {
     return { outputPath, method: "mock" };
   };
 
+  const concatCalls = [];
+  const defaultVideoConcatenator = async ({ videoPaths, outputPath, transition, transitionDuration }) => {
+    concatCalls.push({ videoPaths, outputPath, transition, transitionDuration });
+    fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+    fs.writeFileSync(outputPath, Buffer.from(`concat:${videoPaths.length}:${transition}`));
+    return { outputPath, engine: "mock", clipCount: videoPaths.length, transition };
+  };
+
   const runner = new FlowWorkflowRunner({
     store,
     workflowStore,
     jobRunner,
     frameExtractor: frameExtractor || defaultFrameExtractor,
+    videoConcatenator: videoConcatenator || defaultVideoConcatenator,
   });
 
-  return { dir, store, workflowStore, jobRunner, runner, calls };
+  return { dir, store, workflowStore, jobRunner, runner, calls, concatCalls };
 }
 
 test("validateWorkflowGraph enforces topo sort, cycle detection, self-loop, port compatibility, and single/multi edge rules", () => {
@@ -184,6 +193,9 @@ test("full workflow execution runs preset_continuous_shot end-to-end, records jo
   const extState = waited.run.nodeStates.ext1;
   assert.equal(extState.status, "completed");
   assert.ok(workflowStore.isRecordedWorkflowMedia(extState.outputs.frame));
+  const concatState = waited.run.nodeStates.concat1;
+  assert.equal(concatState.status, "completed");
+  assert.ok(workflowStore.isRecordedWorkflowMedia(concatState.outputs.video));
   assert.equal(waited.run.nodeStates.out1.outputs.mediaType, "video");
 
   const storedJob = store.getJob(waited.run.nodeStates.vid1.jobId);

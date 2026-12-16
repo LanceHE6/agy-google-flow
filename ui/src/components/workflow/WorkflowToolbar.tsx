@@ -10,6 +10,7 @@ import {
   Clock,
   Copy,
   Download,
+  Film,
   FolderOpen,
   Images,
   Loader2,
@@ -83,6 +84,7 @@ const NODE_PALETTE: Array<{
   { type: "video_gen", labelKey: "wfNodeVideoGen", Icon: Clapperboard },
   { type: "picker", labelKey: "wfNodePicker", Icon: CheckSquare },
   { type: "frame_extract", labelKey: "wfNodeFrameExtract", Icon: Scissors },
+  { type: "video_concat", labelKey: "wfNodeVideoConcat", Icon: Film },
   { type: "output", labelKey: "wfNodeOutput", Icon: MonitorPlay },
 ];
 
@@ -119,6 +121,7 @@ const NODE_TYPE_LABEL_KEY: Record<WorkflowNodeType, I18nKey> = {
   video_gen: "wfNodeVideoGen",
   picker: "wfNodePicker",
   frame_extract: "wfNodeFrameExtract",
+  video_concat: "wfNodeVideoConcat",
   output: "wfNodeOutput",
 };
 

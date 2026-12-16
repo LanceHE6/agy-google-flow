@@ -18,6 +18,7 @@ export type WorkflowNodeType =
   | "video_gen"
   | "picker"
   | "frame_extract"
+  | "video_concat"
   | "output";
 
 export type WorkflowRunStatus =
@@ -97,6 +98,14 @@ export interface FrameExtractNodeConfig {
   percent: number;
 }
 
+export type VideoConcatTransition = "none" | "fade" | "fadeblack";
+
+export interface VideoConcatNodeConfig {
+  slots: string[];
+  transition: VideoConcatTransition;
+  transitionDuration: number;
+}
+
 export interface OutputNodeConfig {
   label: string;
 }
@@ -109,6 +118,7 @@ export type WorkflowNodeConfig =
   | VideoGenNodeConfig
   | PickerNodeConfig
   | FrameExtractNodeConfig
+  | VideoConcatNodeConfig
   | OutputNodeConfig;
 
 export interface WorkflowNodeData extends Record<string, unknown> {

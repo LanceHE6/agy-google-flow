@@ -49,6 +49,7 @@ import { ImageGenNode } from "./nodes/ImageGenNode";
 import { VideoGenNode } from "./nodes/VideoGenNode";
 import { PickerNode } from "./nodes/PickerNode";
 import { FrameExtractNode } from "./nodes/FrameExtractNode";
+import { VideoConcatNode } from "./nodes/VideoConcatNode";
 import { OutputNode } from "./nodes/OutputNode";
 
 const NODE_TYPES: NodeTypes = {
@@ -59,6 +60,7 @@ const NODE_TYPES: NodeTypes = {
   video_gen: VideoGenNode as NodeTypes[string],
   picker: PickerNode as NodeTypes[string],
   frame_extract: FrameExtractNode as NodeTypes[string],
+  video_concat: VideoConcatNode as NodeTypes[string],
   output: OutputNode as NodeTypes[string],
 };
 

@@ -5246,4 +5246,96 @@
     margin-left: auto;
     flex-shrink: 0;
   }
+
+  /* Video Concat Node */
+  .wf-concat-slot-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .wf-concat-slot-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 6px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--bg);
+    font-size: 11.5px;
+  }
+
+  .wf-concat-slot-index {
+    font-weight: 700;
+    color: var(--fg-2);
+    min-width: 18px;
+  }
+
+  .wf-concat-slot-name {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--fg);
+  }
+
+  .wf-concat-slot-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+  }
+
+  .wf-slot-icon-btn {
+    appearance: none;
+    width: 20px;
+    height: 20px;
+    border-radius: var(--radius-xs, 4px);
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--fg-2);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    padding: 0;
+  }
+
+  .wf-slot-icon-btn:hover:not(:disabled) {
+    background: var(--bg-hover);
+    color: var(--fg);
+  }
+
+  .wf-slot-icon-btn.is-danger:hover:not(:disabled) {
+    color: var(--err, #ef4444);
+  }
+
+  .wf-slot-icon-btn:disabled {
+    opacity: 0.35;
+    cursor: not-allowed;
+  }
+
+  .wf-video-result-box {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 6px 8px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--bg);
+  }
+
+  .wf-video-result-name {
+    font-size: 11px;
+    color: var(--fg);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .wf-video-result-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
 }

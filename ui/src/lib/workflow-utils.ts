@@ -5,6 +5,7 @@ import type {
   NodePortSpec,
   PortType,
   TemplateNodeConfig,
+  VideoConcatNodeConfig,
   WorkflowDefinition,
   WorkflowEdge,
   WorkflowNode,
@@ -76,7 +77,7 @@ export function syncTemplateVariablesFromText(templateText: string): string[] {
   return extractTemplateVariables(templateText);
 }
 
-const STATIC_PORT_SPECS: Record<Exclude<WorkflowNodeType, "template">, NodePortSpec> = {
+const STATIC_PORT_SPECS: Record<Exclude<WorkflowNodeType, "template" | "video_concat">, NodePortSpec> = {
   prompt: {
     inputs: [],
     outputs: [{ id: "out", type: "text" }],
@@ -124,6 +125,30 @@ const STATIC_PORT_SPECS: Record<Exclude<WorkflowNodeType, "template">, NodePortS
   },
 };
 
+export function normalizeVideoConcatSlots(slots?: string[]): string[] {
+  const cleaned: string[] = [];
+  const seen = new Set<string>();
+  if (Array.isArray(slots)) {
+    for (const item of slots) {
+      const id = String(item || "").trim();
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        cleaned.push(id);
+      }
+    }
+  }
+  let idx = 1;
+  while (cleaned.length < 2) {
+    const candidate = `clip_${idx}`;
+    if (!seen.has(candidate)) {
+      seen.add(candidate);
+      cleaned.push(candidate);
+    }
+    idx += 1;
+  }
+  return cleaned.slice(0, 10);
+}
+
 export function getNodePortSpec(
   node: Pick<WorkflowNode, "type" | "data"> | { type?: string; data?: { config?: unknown } }
 ): NodePortSpec {
@@ -141,8 +166,21 @@ export function getNodePortSpec(
       outputs: [{ id: "out", type: "text" }],
     };
   }
+  if (node.type === "video_concat") {
+    const cfg = (node.data?.config || {}) as Partial<VideoConcatNodeConfig>;
+    const slots = normalizeVideoConcatSlots(cfg.slots);
+    return {
+      inputs: slots.map((slotId) => ({
+        id: slotId,
+        type: "video",
+        accepts: ["video"],
+        multiple: false,
+      })),
+      outputs: [{ id: "video", type: "video" }],
+    };
+  }
   return (
-    STATIC_PORT_SPECS[node.type as Exclude<WorkflowNodeType, "template">] || {
+    STATIC_PORT_SPECS[node.type as Exclude<WorkflowNodeType, "template" | "video_concat">] || {
       inputs: [],
       outputs: [],
     }
@@ -274,6 +312,8 @@ export function getDefaultNodeConfig(type: WorkflowNodeType): WorkflowNodeConfig
       return { pauseForSelection: true, selectedIndices: [0] };
     case "frame_extract":
       return { mode: "last", percent: 50 };
+    case "video_concat":
+      return { slots: ["clip_1", "clip_2"], transition: "none", transitionDuration: 0.5 };
     case "output":
       return { label: "" };
   }
@@ -288,6 +328,7 @@ export function getDefaultNodeLabel(type: WorkflowNodeType, lang: "zh-CN" | "en"
     video_gen: "视频生成",
     picker: "选图卡点",
     frame_extract: "视频截帧",
+    video_concat: "视频拼接",
     output: "结果预览",
   };
   const en: Record<WorkflowNodeType, string> = {
@@ -298,6 +339,7 @@ export function getDefaultNodeLabel(type: WorkflowNodeType, lang: "zh-CN" | "en"
     video_gen: "Video Gen",
     picker: "Picker",
     frame_extract: "Frame Extract",
+    video_concat: "Video Concat",
     output: "Output",
   };
   return lang === "en" ? en[type] : zh[type];
@@ -315,6 +357,7 @@ export function generateUniqueNodeId(
     video_gen: "vid",
     picker: "pick",
     frame_extract: "frame",
+    video_concat: "concat",
     output: "out",
   };
   const prefix = prefixMap[type] || "node";
