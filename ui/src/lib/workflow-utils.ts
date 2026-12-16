@@ -300,6 +300,7 @@ export function getDefaultNodeConfig(type: WorkflowNodeType): WorkflowNodeConfig
     case "video_gen":
       return {
         prompt: "",
+        musicPrompt: "",
         videoMode: "frames",
         model: "Omni 1.2 Flash",
         aspectRatio: "16:9",
@@ -313,7 +314,15 @@ export function getDefaultNodeConfig(type: WorkflowNodeType): WorkflowNodeConfig
     case "frame_extract":
       return { mode: "last", percent: 50 };
     case "video_concat":
-      return { slots: ["clip_1", "clip_2"], transition: "none", transitionDuration: 0.5 };
+      return {
+        slots: ["clip_1", "clip_2"],
+        transition: "none",
+        transitionDuration: 0.5,
+        bgmPath: "",
+        bgmVolume: 0.35,
+        muteOriginalAudio: false,
+        bgmFadeOut: 1.0,
+      };
     case "output":
       return { label: "" };
   }

@@ -234,20 +234,30 @@ function canUseStreamCopy(metas) {
 /**
  * Build ffmpeg filter_complex arguments for normalized concat or xfade/acrossfade transitions.
  */
-export function buildConcatFilterComplex(metas, { transition = "none", transitionDuration = 0.5 } = {}) {
+export function buildConcatFilterComplex(
+  metas,
+  {
+    transition = "none",
+    transitionDuration = 0.5,
+    hasBgm = false,
+    bgmVolume = 0.35,
+    muteOriginalAudio = false,
+    bgmFadeOut = 1.0,
+  } = {}
+) {
   const n = metas.length;
   const firstWithDims = metas.find((m) => m.width && m.height) || { width: 1280, height: 720 };
   // Ensure even dimensions for libx264 yuv420p
   const targetW = Math.max(2, Math.floor(firstWithDims.width / 2) * 2);
   const targetH = Math.max(2, Math.floor(firstWithDims.height / 2) * 2);
-  const anyAudio = metas.some((m) => m.hasAudio);
+  const anyOriginalAudio = !muteOriginalAudio && metas.some((m) => m.hasAudio);
 
   const filters = [];
   for (let i = 0; i < n; i += 1) {
     filters.push(
       `[${i}:v]scale=${targetW}:${targetH}:force_original_aspect_ratio=decrease,pad=${targetW}:${targetH}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,setpts=PTS-STARTPTS,fps=30,format=yuv420p[v${i}]`
     );
-    if (anyAudio) {
+    if (anyOriginalAudio) {
       if (metas[i].hasAudio) {
         filters.push(
           `[${i}:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,asetpts=PTS-STARTPTS[a${i}]`
@@ -266,51 +276,87 @@ export function buildConcatFilterComplex(metas, { transition = "none", transitio
     effTransition !== "none" &&
     metas.every((m) => typeof m.duration === "number" && Number.isFinite(m.duration) && m.duration > 0.3);
 
+  let effectiveTransition = "none";
+  let effectiveDuration = 0;
+  let totalVideoDuration = metas.every((m) => typeof m.duration === "number" && m.duration > 0)
+    ? metas.reduce((acc, m) => acc + m.duration, 0)
+    : null;
+  const origAudioLabel = hasBgm && anyOriginalAudio ? "[aorig]" : "[aout]";
+
   if (!canXfade) {
     const concatInputs = [];
     for (let i = 0; i < n; i += 1) {
       concatInputs.push(`[v${i}]`);
-      if (anyAudio) concatInputs.push(`[a${i}]`);
+      if (anyOriginalAudio) concatInputs.push(`[a${i}]`);
     }
-    filters.push(`${concatInputs.join("")}concat=n=${n}:v=1:a=${anyAudio ? 1 : 0}[vout]${anyAudio ? "[aout]" : ""}`);
-    return {
-      filterComplex: filters.join(";"),
-      videoMap: "[vout]",
-      audioMap: anyAudio ? "[aout]" : null,
-      effectiveTransition: "none",
-      effectiveDuration: 0,
-    };
+    filters.push(
+      `${concatInputs.join("")}concat=n=${n}:v=1:a=${anyOriginalAudio ? 1 : 0}[vout]${anyOriginalAudio ? origAudioLabel : ""}`
+    );
+  } else {
+    // Clamp transition duration so xfade offset never goes negative even on short clips
+    const minDur = Math.min(...metas.map((m) => m.duration));
+    const effDur = Math.max(
+      0.15,
+      Math.min(normalizeTransitionDuration(transitionDuration), Number((minDur * 0.4).toFixed(3)))
+    );
+    effectiveTransition = effTransition;
+    effectiveDuration = effDur;
+
+    let prevV = "[v0]";
+    let prevA = "[a0]";
+    let timelineDur = metas[0].duration;
+
+    for (let i = 1; i < n; i += 1) {
+      const offset = Math.max(0, Number((timelineDur - effDur).toFixed(3)));
+      const nextV = i === n - 1 ? "[vout]" : `[vx${i}]`;
+      filters.push(
+        `${prevV}[v${i}]xfade=transition=${effTransition}:duration=${effDur.toFixed(3)}:offset=${offset.toFixed(3)}${nextV}`
+      );
+      if (anyOriginalAudio) {
+        const nextA = i === n - 1 ? origAudioLabel : `[ax${i}]`;
+        filters.push(`${prevA}[a${i}]acrossfade=d=${effDur.toFixed(3)}:c1=tri:c2=tri${nextA}`);
+        prevA = nextA;
+      }
+      prevV = nextV;
+      timelineDur = Math.max(0.1, timelineDur + metas[i].duration - effDur);
+    }
+    totalVideoDuration = Number(timelineDur.toFixed(3));
   }
 
-  // Clamp transition duration so xfade offset never goes negative even on short clips
-  const minDur = Math.min(...metas.map((m) => m.duration));
-  const effDur = Math.max(0.15, Math.min(normalizeTransitionDuration(transitionDuration), Number((minDur * 0.4).toFixed(3))));
-
-  let prevV = "[v0]";
-  let prevA = "[a0]";
-  let timelineDur = metas[0].duration;
-
-  for (let i = 1; i < n; i += 1) {
-    const offset = Math.max(0, Number((timelineDur - effDur).toFixed(3)));
-    const nextV = i === n - 1 ? "[vout]" : `[vx${i}]`;
-    filters.push(
-      `${prevV}[v${i}]xfade=transition=${effTransition}:duration=${effDur.toFixed(3)}:offset=${offset.toFixed(3)}${nextV}`
-    );
-    if (anyAudio) {
-      const nextA = i === n - 1 ? "[aout]" : `[ax${i}]`;
-      filters.push(`${prevA}[a${i}]acrossfade=d=${effDur.toFixed(3)}:c1=tri:c2=tri${nextA}`);
-      prevA = nextA;
+  let audioMap = anyOriginalAudio ? "[aout]" : null;
+  if (hasBgm) {
+    const bgmIdx = n;
+    const clampedVol = Math.max(0, Math.min(2, Number.isFinite(Number(bgmVolume)) ? Number(bgmVolume) : 0.35));
+    const bgmChain = [
+      `[${bgmIdx}:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo`,
+      `volume=${clampedVol.toFixed(2)}`,
+    ];
+    if (totalVideoDuration && totalVideoDuration > 0) {
+      bgmChain.push(`atrim=0:${totalVideoDuration.toFixed(3)}`);
+      const reqFade = Math.max(0, Math.min(5, Number.isFinite(Number(bgmFadeOut)) ? Number(bgmFadeOut) : 1.0));
+      const effFade = Math.min(reqFade, Number((totalVideoDuration * 0.5).toFixed(3)));
+      if (effFade >= 0.05) {
+        const fadeStart = Math.max(0, Number((totalVideoDuration - effFade).toFixed(3)));
+        bgmChain.push(`afade=t=out:st=${fadeStart.toFixed(3)}:d=${effFade.toFixed(3)}`);
+      }
     }
-    prevV = nextV;
-    timelineDur = Math.max(0.1, timelineDur + metas[i].duration - effDur);
+    bgmChain.push("asetpts=PTS-STARTPTS");
+
+    if (anyOriginalAudio) {
+      filters.push(`${bgmChain.join(",")}[abgm]`);
+      filters.push(`${origAudioLabel}[abgm]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]`);
+    } else {
+      filters.push(`${bgmChain.join(",")}[aout]`);
+    }
+    audioMap = "[aout]";
   }
 
   return {
     filterComplex: filters.join(";"),
     videoMap: "[vout]",
-    audioMap: anyAudio ? "[aout]" : null,
-    effectiveTransition: effTransition,
-    effectiveDuration: effDur,
+    audioMap,
+    effectiveTransition,
+    effectiveDuration,
   };
 }
 
@@ -328,11 +374,20 @@ export async function concatVideos({
   outputPath,
   transition = "none",
   transitionDuration = 0.5,
+  bgmPath = "",
+  bgmVolume = 0.35,
+  muteOriginalAudio = false,
+  bgmFadeOut = 1.0,
   signal,
   execFileFn = nodeExecFile,
   ffmpegBin,
 } = {}) {
   checkAborted(signal);
+  const resolvedBgm = String(bgmPath || "").trim() ? path.resolve(String(bgmPath).trim()) : "";
+  if (resolvedBgm && !fs.existsSync(resolvedBgm)) {
+    throw new FlowStoreError("NOT_FOUND", `找不到背景音乐文件：${resolvedBgm}`);
+  }
+  const hasBgm = Boolean(resolvedBgm);
   const effectiveFfmpegBin =
     typeof ffmpegBin === "string" && ffmpegBin.trim()
       ? ffmpegBin.trim()
@@ -365,8 +420,8 @@ export async function concatVideos({
     metas.push(await probeVideoMeta(vp, { signal, execFileFn, ffmpegBin: effectiveFfmpegBin }));
   }
 
-  // Fast path: lossless stream copy when no transition and specs appear compatible
-  if (effTransition === "none" && canUseStreamCopy(metas)) {
+  // Fast path: lossless stream copy when no transition, no BGM, and specs appear compatible
+  if (effTransition === "none" && !hasBgm && !muteOriginalAudio && canUseStreamCopy(metas)) {
     const listFile = path.join(
       os.tmpdir(),
       `flow-concat-${process.pid}-${crypto.randomBytes(4).toString("hex")}.txt`
@@ -426,15 +481,22 @@ export async function concatVideos({
     }
   }
 
-  // Normalized re-encode (required for transitions or mismatched input streams)
+  // Normalized re-encode (required for transitions, BGM mixing, or mismatched input streams)
   const plan = buildConcatFilterComplex(metas, {
     transition: effTransition,
     transitionDuration: effDur,
+    hasBgm,
+    bgmVolume,
+    muteOriginalAudio,
+    bgmFadeOut,
   });
 
   const args = ["-hide_banner", "-loglevel", "error", "-y"];
   for (const vp of resolvedInputs) {
     args.push("-i", vp);
+  }
+  if (hasBgm) {
+    args.push("-stream_loop", "-1", "-i", resolvedBgm);
   }
   args.push("-filter_complex", plan.filterComplex);
   args.push("-map", plan.videoMap);
@@ -453,6 +515,9 @@ export async function concatVideos({
   );
   if (plan.audioMap) {
     args.push("-c:a", "aac", "-b:a", "192k");
+    if (hasBgm) {
+      args.push("-shortest");
+    }
   } else {
     args.push("-an");
   }

@@ -206,4 +206,25 @@ test("concatVideos integrates with bundled/system ffmpeg (hard cut, fade & fadeb
   assert.equal(blackRes.transition, "fadeblack");
   assert.equal(blackRes.engine, "ffmpeg-fadeblack");
   assert.ok(fs.statSync(outBlack).size > 1000);
+
+  // Mix a generated BGM audio track with fade-out onto concatenated clips
+  const bgmWav = path.join(dir, "bgm.wav");
+  execFileSync(
+    ffmpegBin,
+    ["-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=3", "-c:a", "pcm_s16le", bgmWav],
+    { stdio: "ignore", timeout: 20000 }
+  );
+  const outBgm = path.join(dir, "merged_bgm.mp4");
+  const bgmRes = await concatVideos({
+    videoPaths: [clip1, clip2],
+    outputPath: outBgm,
+    transition: "fade",
+    transitionDuration: 0.3,
+    bgmPath: bgmWav,
+    bgmVolume: 0.4,
+    muteOriginalAudio: false,
+    bgmFadeOut: 0.5,
+  });
+  assert.equal(bgmRes.clipCount, 2);
+  assert.ok(fs.statSync(outBgm).size > 2000);
 });

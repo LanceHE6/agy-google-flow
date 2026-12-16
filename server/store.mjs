@@ -42,6 +42,15 @@ export const SUPPORTED_MEDIA_INPUT_EXTS = new Set([
   ".avif",
 ]);
 
+export const SUPPORTED_AUDIO_INPUT_EXTS = new Set([
+  ".mp3",
+  ".wav",
+  ".m4a",
+  ".aac",
+  ".ogg",
+  ".flac",
+]);
+
 const EXT_BY_IMAGE_MIME = {
   "image/png": ".png",
   "image/jpeg": ".jpg",
@@ -51,6 +60,20 @@ const EXT_BY_IMAGE_MIME = {
   "image/heic": ".heic",
   "image/heif": ".heic",
   "image/avif": ".avif",
+};
+
+const EXT_BY_AUDIO_MIME = {
+  "audio/mpeg": ".mp3",
+  "audio/mp3": ".mp3",
+  "audio/wav": ".wav",
+  "audio/x-wav": ".wav",
+  "audio/wave": ".wav",
+  "audio/mp4": ".m4a",
+  "audio/x-m4a": ".m4a",
+  "audio/m4a": ".m4a",
+  "audio/aac": ".aac",
+  "audio/ogg": ".ogg",
+  "audio/flac": ".flac",
 };
 
 export const IMAGE_MODELS = [
@@ -145,6 +168,12 @@ const MIME_BY_EXT = {
   ".mp4": "video/mp4",
   ".webm": "video/webm",
   ".mov": "video/quicktime",
+  ".mp3": "audio/mpeg",
+  ".wav": "audio/wav",
+  ".m4a": "audio/mp4",
+  ".aac": "audio/aac",
+  ".ogg": "audio/ogg",
+  ".flac": "audio/flac",
 };
 
 export function guessMimeType(filePath) {
@@ -770,6 +799,7 @@ export class FlowStore {
     videoMode,
     prompt,
     optimizedPrompt,
+    musicPrompt,
     model,
     aspectRatio,
     duration,
@@ -823,6 +853,7 @@ export class FlowStore {
       videoMode: resolvedVideoMode,
       prompt: String(prompt || "").trim(),
       optimizedPrompt: optimizedPrompt ? String(optimizedPrompt).trim() : "",
+      musicPrompt: normalizedMode === "video" && musicPrompt ? String(musicPrompt).trim() : "",
       model: resolvedModel,
       aspectRatio:
         aspectRatio && String(aspectRatio).trim()
@@ -1229,7 +1260,7 @@ export class FlowStore {
     };
   }
 
-  saveUploadedReference({ filename, mimeType, dataBase64 } = {}) {
+  saveUploadedReference({ filename, mimeType, dataBase64, allowAudio = false } = {}) {
     if (typeof filename !== "string" || !filename.trim() || filename.includes("\0")) {
       throw new FlowStoreError("INVALID_ARGUMENT", "Invalid filename for uploaded reference.");
     }
@@ -1278,12 +1309,15 @@ export class FlowStore {
 
     const baseRaw = path.basename(trimmedFilename.replace(/\\/g, "/"));
     const rawExt = path.extname(baseRaw).toLowerCase();
+    const allowedExts = allowAudio
+      ? new Set([...SUPPORTED_MEDIA_INPUT_EXTS, ...SUPPORTED_AUDIO_INPUT_EXTS])
+      : SUPPORTED_MEDIA_INPUT_EXTS;
     let ext = "";
     if (rawExt !== "") {
-      if (!SUPPORTED_MEDIA_INPUT_EXTS.has(rawExt)) {
+      if (!allowedExts.has(rawExt)) {
         throw new FlowStoreError(
           "INVALID_ARGUMENT",
-          `Unsupported uploaded reference extension "${rawExt}". Supported: ${[...SUPPORTED_MEDIA_INPUT_EXTS].join(", ")}`
+          `Unsupported uploaded reference extension "${rawExt}". Supported: ${[...allowedExts].join(", ")}`
         );
       }
       ext = rawExt;
@@ -1292,11 +1326,13 @@ export class FlowStore {
         .trim()
         .toLowerCase()
         .split(";")[0];
-      ext = EXT_BY_IMAGE_MIME[effectiveMime] || "";
-      if (!ext || !SUPPORTED_MEDIA_INPUT_EXTS.has(ext)) {
+      ext =
+        EXT_BY_IMAGE_MIME[effectiveMime] ||
+        (allowAudio ? EXT_BY_AUDIO_MIME[effectiveMime] || "" : "");
+      if (!ext || !allowedExts.has(ext)) {
         throw new FlowStoreError(
           "INVALID_ARGUMENT",
-          `Cannot determine supported image extension from filename or mimeType (${effectiveMime || "none"}).`
+          `Cannot determine supported ${allowAudio ? "media" : "image"} extension from filename or mimeType (${effectiveMime || "none"}).`
         );
       }
     }

@@ -221,6 +221,21 @@ export const VideoGenNode: React.FC<NodeProps<RfWorkflowNode>> = ({ id, data, se
           />
         </div>
 
+        <div className="wf-field">
+          <label>{t("wfMusicPromptLabel")}</label>
+          <input
+            type="text"
+            className="wf-input-sm"
+            value={cfg.musicPrompt || ""}
+            placeholder={t("wfMusicPromptPlaceholder")}
+            aria-label={t("wfMusicPromptLabel")}
+            onChange={(e) => {
+              const val = e.target.value;
+              runtime.onUpdateNodeConfig(id, (prev) => ({ ...prev, musicPrompt: val }));
+            }}
+          />
+        </div>
+
         <label className="wf-checkbox-row">
           <input
             type="checkbox"

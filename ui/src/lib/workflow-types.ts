@@ -79,6 +79,7 @@ export interface ImageGenNodeConfig {
 
 export interface VideoGenNodeConfig {
   prompt: string;
+  musicPrompt?: string;
   videoMode: VideoMode;
   model: string;
   aspectRatio: "16:9" | "9:16" | string;
@@ -104,6 +105,11 @@ export interface VideoConcatNodeConfig {
   slots: string[];
   transition: VideoConcatTransition;
   transitionDuration: number;
+  bgmPath?: string;
+  bgmPlaceholderFilename?: string;
+  bgmVolume?: number;
+  muteOriginalAudio?: boolean;
+  bgmFadeOut?: number;
 }
 
 export interface OutputNodeConfig {

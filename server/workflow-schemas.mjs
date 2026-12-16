@@ -153,6 +153,7 @@ export const ImageGenConfigSchema = z
 export const VideoGenConfigSchema = z
   .object({
     prompt: z.string().default(""),
+    musicPrompt: z.string().default(""),
     videoMode: z.enum(["frames", "ingredients"]).default("frames"),
     model: z.enum(VIDEO_MODEL_IDS).default("Omni 1.2 Flash"),
     aspectRatio: z.enum(VIDEO_RATIOS_TUPLE).default("16:9"),
@@ -163,6 +164,7 @@ export const VideoGenConfigSchema = z
   })
   .default({
     prompt: "",
+    musicPrompt: "",
     videoMode: "frames",
     model: "Omni 1.2 Flash",
     aspectRatio: "16:9",
@@ -215,12 +217,30 @@ export const VideoConcatConfigSchema = z
     slots: z.array(z.string().trim().min(1)).default(["clip_1", "clip_2"]),
     transition: z.enum(["none", "fade", "fadeblack"]).default("none"),
     transitionDuration: z.number().min(0.2).max(2.0).default(0.5),
+    bgmPath: z.string().default(""),
+    bgmPlaceholderFilename: z.string().optional(),
+    bgmVolume: z.number().min(0).max(2).default(0.35),
+    muteOriginalAudio: z.boolean().default(false),
+    bgmFadeOut: z.number().min(0).max(5).default(1.0),
   })
-  .default({ slots: ["clip_1", "clip_2"], transition: "none", transitionDuration: 0.5 })
+  .default({
+    slots: ["clip_1", "clip_2"],
+    transition: "none",
+    transitionDuration: 0.5,
+    bgmPath: "",
+    bgmVolume: 0.35,
+    muteOriginalAudio: false,
+    bgmFadeOut: 1.0,
+  })
   .transform((cfg) => ({
     slots: normalizeVideoConcatSlots(cfg.slots),
     transition: cfg.transition,
     transitionDuration: Math.round(cfg.transitionDuration * 10) / 10,
+    bgmPath: String(cfg.bgmPath || "").trim(),
+    ...(cfg.bgmPlaceholderFilename ? { bgmPlaceholderFilename: cfg.bgmPlaceholderFilename } : {}),
+    bgmVolume: Math.round(cfg.bgmVolume * 100) / 100,
+    muteOriginalAudio: Boolean(cfg.muteOriginalAudio),
+    bgmFadeOut: Math.round(cfg.bgmFadeOut * 10) / 10,
   }));
 
 export const OutputConfigSchema = z
@@ -450,6 +470,16 @@ export function projectSanitizedWorkflowForExport(workflow, exportedAt = new Dat
         mode: node.data?.config?.mode === "single" ? "single" : "list",
         ...(placeholderFilenames.length > 0 ? { placeholderFilenames } : {}),
       };
+    } else if (node.type === "video_concat") {
+      const cfg = structuredClone(node.data.config);
+      const bgmName = extractCrossPlatformBasename(cfg.bgmPath || cfg.bgmPlaceholderFilename || "");
+      cfg.bgmPath = "";
+      if (bgmName) {
+        cfg.bgmPlaceholderFilename = bgmName;
+      } else {
+        delete cfg.bgmPlaceholderFilename;
+      }
+      cleanConfig = cfg;
     } else {
       cleanConfig = structuredClone(node.data.config);
     }

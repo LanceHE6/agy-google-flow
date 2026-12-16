@@ -1047,7 +1047,12 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
 
     // Step 5: Insert prompt & submit
     updateProgress("submitting", 50, "正在提交生成请求…");
-    const finalPrompt = (job.optimizedPrompt && job.optimizedPrompt.trim()) || job.prompt;
+    const basePrompt = (job.optimizedPrompt && job.optimizedPrompt.trim()) || job.prompt;
+    const musicDesc =
+      job.mode === "video" && typeof job.musicPrompt === "string" ? job.musicPrompt.trim() : "";
+    const finalPrompt = musicDesc
+      ? `${basePrompt}\nBackground music and audio style: ${musicDesc}`
+      : basePrompt;
     const promptInput = page
       .locator(
         "flow-prompt-box [contenteditable='true']:visible, [contenteditable='true']:visible, textarea:visible"

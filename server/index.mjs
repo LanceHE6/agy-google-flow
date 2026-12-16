@@ -681,6 +681,7 @@ server.registerTool(
       videoMode: z.enum(["frames", "ingredients"]).optional(),
       prompt: z.string().min(1),
       optimizedPrompt: z.string().optional(),
+      musicPrompt: z.string().optional(),
       model: z.string().optional(),
       aspectRatio: z.string().optional(),
       count: z.number().int().min(1).max(4).optional(),
@@ -724,6 +725,7 @@ server.registerTool(
       videoMode: args.videoMode,
       prompt: args.prompt,
       optimizedPrompt: args.optimizedPrompt,
+      musicPrompt: args.musicPrompt,
       model: args.model,
       aspectRatio: effectiveAspectRatio,
       duration: args.duration,
@@ -1036,11 +1038,17 @@ server.registerTool(
       filename: z.string().min(1).max(200),
       mimeType: z.string().optional(),
       dataBase64: z.string().min(1),
+      allowAudio: z.boolean().optional(),
     },
     _meta: { ui: { visibility: ["app"] } },
   },
-  wrapTool(async ({ filename, mimeType, dataBase64 }) => {
-    const res = store.saveUploadedReference({ filename, mimeType, dataBase64 });
+  wrapTool(async ({ filename, mimeType, dataBase64, allowAudio }) => {
+    const res = store.saveUploadedReference({
+      filename,
+      mimeType,
+      dataBase64,
+      allowAudio: Boolean(allowAudio),
+    });
     return {
       content: [{ type: "text", text: "uploaded" }],
       structuredContent: res,

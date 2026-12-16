@@ -3070,9 +3070,11 @@ export const App: React.FC = () => {
     async (nodeId: string, file: File) => {
       const app = appRef.current;
       if (!app || !file || busyUpload) return;
+      const targetNode = activeWorkflowRef.current?.nodes?.find((n) => n.id === nodeId);
+      const isBgmAudioUpload = targetNode?.type === "video_concat";
       if (file.size > MAX_UPLOAD_BYTES) {
         setBanner(
-          `文件「${file.name}」超过 10 MiB 大小限制，请选择更小的图片。`,
+          `文件「${file.name}」超过 10 MiB 大小限制，请选择更小的${isBgmAudioUpload ? "音频" : "图片"}文件。`,
           "err"
         );
         return;
@@ -3084,27 +3086,30 @@ export const App: React.FC = () => {
           app,
           "upload_reference_media",
           {
-            filename: file.name || "upload.png",
+            filename: file.name || (isBgmAudioUpload ? "bgm.mp3" : "upload.png"),
             mimeType: file.type || undefined,
             dataBase64: dataUrl,
+            ...(isBgmAudioUpload ? { allowAudio: true } : {}),
           }
         );
         if (!res.ok || !res.data?.path) {
           setBanner(
-            `上传图片失败：${extractToolError(res.raw, "未知错误")}`,
+            `上传${isBgmAudioUpload ? "音频" : "图片"}失败：${extractToolError(res.raw, "未知错误")}`,
             "err"
           );
           return;
         }
         const uploadedPath = res.data.path;
-        setPreviewCache((prev) => ({
-          ...prev,
-          [uploadedPath]: {
-            previewable: true,
-            dataUrl,
-            mimeType: res.data?.mimeType || file.type || "image/png",
-          },
-        }));
+        if (!isBgmAudioUpload) {
+          setPreviewCache((prev) => ({
+            ...prev,
+            [uploadedPath]: {
+              previewable: true,
+              dataUrl,
+              mimeType: res.data?.mimeType || file.type || "image/png",
+            },
+          }));
+        }
         setActiveWorkflow((prev) => {
           const base = prev.isPreset
             ? {
@@ -3118,6 +3123,19 @@ export const App: React.FC = () => {
             ...base,
             nodes: base.nodes.map((n) => {
               if (n.id !== nodeId) return n;
+              if (n.type === "video_concat") {
+                return {
+                  ...n,
+                  data: {
+                    ...n.data,
+                    config: {
+                      ...(n.data.config as unknown as Record<string, unknown>),
+                      bgmPath: uploadedPath,
+                      bgmPlaceholderFilename: undefined,
+                    } as WorkflowNode["data"]["config"],
+                  },
+                };
+              }
               const existing = Array.isArray((n.data?.config as { mediaPaths?: string[] })?.mediaPaths)
                 ? ((n.data.config as { mediaPaths: string[] }).mediaPaths)
                 : [];
