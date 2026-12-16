@@ -1,11 +1,15 @@
 import * as React from "react";
 import {
+  Activity,
   Braces,
+  CheckCircle2,
   CheckSquare,
+  ChevronDown,
+  ChevronUp,
   Clapperboard,
+  Clock,
   Copy,
   Download,
-  FilePlus2,
   FolderOpen,
   Images,
   Loader2,
@@ -24,11 +28,14 @@ import {
   Type,
   Undo2,
   Upload,
+  XCircle,
 } from "lucide-react";
 import { cn } from "../../lib/cn";
 import { useI18n, type I18nKey } from "../../lib/i18n";
+import { ThemedSelect, type ThemedSelectOption } from "../ui/themed-select";
 import type {
   WorkflowDefinition,
+  WorkflowNodeRunStatus,
   WorkflowNodeType,
   WorkflowRun,
 } from "../../lib/workflow-types";
@@ -60,6 +67,7 @@ export interface WorkflowToolbarProps {
   onUndo: () => void;
   onRedo: () => void;
   onFitView: () => void;
+  onFocusNode?: (nodeId: string) => void;
   onToggleMinimap: () => void;
 }
 
@@ -103,6 +111,40 @@ function getRunStatusBadge(
   }
 }
 
+const NODE_TYPE_LABEL_KEY: Record<WorkflowNodeType, I18nKey> = {
+  prompt: "wfNodePrompt",
+  template: "wfNodeTemplate",
+  media: "wfNodeMedia",
+  image_gen: "wfNodeImageGen",
+  video_gen: "wfNodeVideoGen",
+  picker: "wfNodePicker",
+  frame_extract: "wfNodeFrameExtract",
+  output: "wfNodeOutput",
+};
+
+function getNodeStatusMeta(
+  status: WorkflowNodeRunStatus | undefined,
+  cached: boolean | undefined,
+  t: ReturnType<typeof useI18n>["t"]
+): { label: string; cls: string; spinning?: boolean } {
+  switch (status) {
+    case "running":
+      return { label: t("wfNodeRunning"), cls: "badge-accent", spinning: true };
+    case "waiting_input":
+      return { label: t("wfStatusWaitingInput"), cls: "badge-warn" };
+    case "completed":
+      return { label: cached ? t("wfNodeCached") : t("wfNodeCompleted"), cls: "badge-ok" };
+    case "failed":
+      return { label: t("wfNodeFailed"), cls: "badge-err" };
+    case "cancelled":
+      return { label: t("wfNodeCancelled"), cls: "badge-warn" };
+    case "skipped":
+      return { label: t("wfNodeSkipped"), cls: "badge-muted" };
+    default:
+      return { label: t("wfNodePending"), cls: "badge-muted" };
+  }
+}
+
 export const WorkflowToolbar: React.FC<WorkflowToolbarProps> = ({
   workflows,
   presets,
@@ -130,10 +172,12 @@ export const WorkflowToolbar: React.FC<WorkflowToolbarProps> = ({
   onUndo,
   onRedo,
   onFitView,
+  onFocusNode,
   onToggleMinimap,
 }) => {
   const { t } = useI18n();
   const [paletteOpen, setPaletteOpen] = React.useState(false);
+  const [progressExpanded, setProgressExpanded] = React.useState(false);
   const paletteWrapRef = React.useRef<HTMLDivElement | null>(null);
 
   React.useEffect(() => {
@@ -154,47 +198,94 @@ export const WorkflowToolbar: React.FC<WorkflowToolbarProps> = ({
     (activeRun?.status === "failed" || activeRun?.status === "cancelled");
   const statusBadge = getRunStatusBadge(activeRun, t);
 
+  const selectorOptions = React.useMemo<ThemedSelectOption[]>(() => {
+    const opts: ThemedSelectOption[] = [];
+    if (!activeWorkflow.id) {
+      opts.push({
+        value: "__draft__",
+        label: activeWorkflow.name || t("wfNewPromptName"),
+      });
+    }
+    for (const wf of workflows) {
+      opts.push({
+        value: wf.id,
+        label: wf.name,
+        group: t("wfUserBadge"),
+      });
+    }
+    for (const p of presets) {
+      opts.push({
+        value: p.id,
+        label: `[${t("wfPresetBadge")}] ${p.name}`,
+        group: t("wfPresetsTitle"),
+      });
+    }
+    return opts;
+  }, [activeWorkflow.id, activeWorkflow.name, workflows, presets, t]);
+
+  const runProgress = React.useMemo(() => {
+    if (!activeRun) return null;
+    const nodes = activeWorkflow.nodes || [];
+    const states = activeRun.nodeStates || {};
+    const rows = nodes.map((node) => {
+      const ns = states[node.id];
+      const title =
+        (typeof node.data?.label === "string" && node.data.label.trim()) ||
+        t(NODE_TYPE_LABEL_KEY[node.type] || "wfNodePrompt");
+      return {
+        id: node.id,
+        type: node.type,
+        title,
+        status: ns?.status || ("pending" as WorkflowNodeRunStatus),
+        cached: Boolean(ns?.cached),
+        error: ns?.error || "",
+      };
+    });
+    const total = rows.length;
+    const doneCount = rows.filter(
+      (r) => r.status === "completed" || r.status === "skipped"
+    ).length;
+    const runningRow = rows.find((r) => r.status === "running") || null;
+    const waitingRow =
+      rows.find((r) => r.id === activeRun.waitingNodeId || r.status === "waiting_input") || null;
+    const failedRow = rows.find((r) => r.status === "failed") || null;
+    let percent = total > 0 ? Math.round((doneCount / total) * 100) : 0;
+    if (activeRun.status === "running" && percent === 0 && total > 0) {
+      percent = 8;
+    } else if (activeRun.status === "completed") {
+      percent = 100;
+    }
+    return {
+      rows,
+      total,
+      doneCount,
+      percent: Math.max(0, Math.min(100, percent)),
+      runningRow,
+      waitingRow,
+      failedRow,
+    };
+  }, [activeRun, activeWorkflow.nodes, t]);
+
   return (
     <div className="wf-toolbar" id="wf-toolbar" role="toolbar" aria-label={t("wfListTitle")}>
       {/* Row 1: Workflow selection, name, CRUD & Run controls */}
       <div className="wf-toolbar-row">
         <div className="wf-toolbar-group">
-          <select
+          <ThemedSelect
             id="wf-selector"
-            className="wf-toolbar-select"
+            className="wf-toolbar-select-wrap"
             value={activeWorkflow.id || "__draft__"}
-            aria-label={t("wfSelectPlaceholder")}
-            onChange={(e) => {
-              const val = e.target.value;
+            ariaLabel={t("wfSelectPlaceholder")}
+            placeholder={t("wfSelectPlaceholder")}
+            options={selectorOptions}
+            onChange={(val) => {
               if (val === "__draft__") {
                 onNewWorkflow();
               } else {
                 onSelectWorkflow(val);
               }
             }}
-          >
-            {!activeWorkflow.id ? (
-              <option value="__draft__">{activeWorkflow.name || t("wfNewPromptName")}</option>
-            ) : null}
-            {workflows.length > 0 ? (
-              <optgroup label={t("wfUserBadge")}>
-                {workflows.map((wf) => (
-                  <option key={wf.id} value={wf.id}>
-                    {wf.name}
-                  </option>
-                ))}
-              </optgroup>
-            ) : null}
-            {presets.length > 0 ? (
-              <optgroup label={t("wfPresetsTitle")}>
-                {presets.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    [{t("wfPresetBadge")}] {p.name}
-                  </option>
-                ))}
-              </optgroup>
-            ) : null}
-          </select>
+          />
 
           {!isPreset ? (
             <input
@@ -209,17 +300,6 @@ export const WorkflowToolbar: React.FC<WorkflowToolbarProps> = ({
           ) : (
             <span className="badge badge-muted">{t("wfPresetBadge")}</span>
           )}
-
-          <button
-            type="button"
-            className="btn btn-xs"
-            id="btn-wf-new"
-            title={t("wfNew")}
-            onClick={onNewWorkflow}
-          >
-            <FilePlus2 size={12} strokeWidth={1.85} aria-hidden="true" />
-            <span>{t("wfNew")}</span>
-          </button>
 
           <button
             type="button"
@@ -278,16 +358,27 @@ export const WorkflowToolbar: React.FC<WorkflowToolbarProps> = ({
         </div>
 
         <div className="wf-toolbar-group wf-toolbar-right">
-          <span
-            className={cn("badge", statusBadge.cls)}
+          <button
+            type="button"
+            className={cn("badge wf-status-badge-btn", statusBadge.cls)}
             id="wf-run-status-badge"
             data-run-status={activeRun?.status || "idle"}
+            aria-expanded={progressExpanded}
+            title={t("wfRunProgressTitle")}
+            onClick={() => setProgressExpanded((v) => !v)}
           >
             {statusBadge.spinning ? (
               <Loader2 size={11} strokeWidth={2} className="is-spinning" aria-hidden="true" />
-            ) : null}
+            ) : (
+              <Activity size={11} strokeWidth={2} aria-hidden="true" />
+            )}
             <span>{statusBadge.label}</span>
-          </span>
+            {runProgress && runProgress.total > 0 ? (
+              <span className="wf-status-count tabular-nums">
+                {runProgress.doneCount}/{runProgress.total}
+              </span>
+            ) : null}
+          </button>
 
           {isRunning ? (
             <button
@@ -376,22 +467,6 @@ export const WorkflowToolbar: React.FC<WorkflowToolbarProps> = ({
               </div>
             ) : null}
           </div>
-
-          <div className="wf-quick-palette" aria-label={t("wfAddNode")}>
-            {NODE_PALETTE.map(({ type, labelKey, Icon }) => (
-              <button
-                key={type}
-                type="button"
-                className="wf-quick-node-chip"
-                data-quick-add-node={type}
-                title={t(labelKey)}
-                onClick={() => onAddNode(type)}
-              >
-                <Icon size={11} strokeWidth={1.85} aria-hidden="true" />
-                <span>{t(labelKey)}</span>
-              </button>
-            ))}
-          </div>
         </div>
 
         <div className="wf-toolbar-group wf-toolbar-right">
@@ -478,6 +553,108 @@ export const WorkflowToolbar: React.FC<WorkflowToolbarProps> = ({
           </button>
         </div>
       </div>
+
+      {runProgress ? (
+        <div
+          className={cn(
+            "wf-run-progress-bar",
+            activeRun?.status === "failed" && "is-failed",
+            activeRun?.status === "waiting_input" && "is-waiting",
+            activeRun?.status === "completed" && "is-completed"
+          )}
+          id="wf-run-progress-bar"
+        >
+          <div className="wf-run-progress-summary">
+            <span className="wf-run-progress-text tabular-nums">
+              {t("wfRunProgressSummary", {
+                done: runProgress.doneCount,
+                total: runProgress.total,
+              })}
+              {" · "}
+              {runProgress.percent}%
+            </span>
+            {runProgress.runningRow ? (
+              <span className="wf-run-progress-current">
+                {t("wfRunCurrentNode", { name: runProgress.runningRow.title })}
+              </span>
+            ) : runProgress.waitingRow ? (
+              <span className="wf-run-progress-current is-warn">
+                {t("wfStatusWaitingInput")} · {runProgress.waitingRow.title}
+              </span>
+            ) : runProgress.failedRow ? (
+              <span className="wf-run-progress-current is-err" title={runProgress.failedRow.error || activeRun?.error || ""}>
+                {runProgress.failedRow.title}
+                {runProgress.failedRow.error || activeRun?.error
+                  ? `: ${runProgress.failedRow.error || activeRun?.error}`
+                  : ""}
+              </span>
+            ) : null}
+            <div className="wf-run-progress-track" aria-hidden="true">
+              <div
+                className="wf-run-progress-fill"
+                style={{ width: `${runProgress.percent}%` }}
+              />
+            </div>
+            <button
+              type="button"
+              className="btn btn-xs wf-run-details-toggle"
+              id="btn-wf-run-details"
+              aria-expanded={progressExpanded}
+              onClick={() => setProgressExpanded((v) => !v)}
+            >
+              <span>{progressExpanded ? t("wfRunHideDetails") : t("wfRunDetails")}</span>
+              {progressExpanded ? (
+                <ChevronUp size={12} strokeWidth={2} aria-hidden="true" />
+              ) : (
+                <ChevronDown size={12} strokeWidth={2} aria-hidden="true" />
+              )}
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {progressExpanded ? (
+        <div className="wf-run-progress-panel" id="wf-run-progress-panel">
+          {!runProgress ? (
+            <div className="wf-run-progress-empty">{t("wfRunNoActiveRun")}</div>
+          ) : (
+            <div className="wf-run-node-list">
+              {runProgress.rows.map((row) => {
+                const meta = getNodeStatusMeta(row.status, row.cached, t);
+                return (
+                  <button
+                    key={row.id}
+                    type="button"
+                    className="wf-run-node-row"
+                    data-run-node-id={row.id}
+                    data-run-node-status={row.status}
+                    onClick={() => onFocusNode?.(row.id)}
+                  >
+                    <span className="wf-run-node-icon" aria-hidden="true">
+                      {row.status === "running" ? (
+                        <Loader2 size={12} strokeWidth={2} className="is-spinning" />
+                      ) : row.status === "completed" ? (
+                        <CheckCircle2 size={12} strokeWidth={2} />
+                      ) : row.status === "failed" ? (
+                        <XCircle size={12} strokeWidth={2} />
+                      ) : (
+                        <Clock size={12} strokeWidth={2} />
+                      )}
+                    </span>
+                    <span className="wf-run-node-title">{row.title}</span>
+                    {row.error ? (
+                      <span className="wf-run-node-err" title={row.error}>
+                        {row.error}
+                      </span>
+                    ) : null}
+                    <span className={cn("badge", meta.cls)}>{meta.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      ) : null}
 
       {isPreset ? (
         <div className="wf-readonly-bar" id="wf-readonly-banner">

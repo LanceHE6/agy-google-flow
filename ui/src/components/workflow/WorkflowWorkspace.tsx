@@ -554,6 +554,13 @@ const WorkflowWorkspaceInner: React.FC<WorkflowWorkspaceProps> = ({
             // ignore
           }
         }}
+        onFocusNode={(nodeId) => {
+          try {
+            reactFlow.fitView({ nodes: [{ id: nodeId }], padding: 0.45, duration: 220 });
+          } catch {
+            // ignore
+          }
+        }}
         onToggleMinimap={() => setShowMinimap((v) => !v)}
       />
 

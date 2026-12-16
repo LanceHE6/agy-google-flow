@@ -1431,11 +1431,17 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
     await frame.locator("#prompt-modal").waitFor({ state: "visible" });
     await frame.locator("#prompt-modal").getByText("玻璃温室阳光植物").waitFor({ state: "visible" });
     await frame.locator("#btn-close-prompt-modal").click();
-    await frame.locator("#sidebar-filter-all").click();
 
-    // Failed job in gallery also exposes Retry button and resubmits via flow_generate
-    await frame.locator("[data-job-card='job_g_failed'] [data-retry-job='job_g_failed']").click();
+    // Failed job in Queue view exposes Retry button and resubmits via flow_generate
+    await frame.locator("[data-retry-job='job_g_failed']").click();
     await frame.locator(".alert-banner").getByText("job_retried_1").waitFor({ state: "visible" });
+
+    // Failed jobs must NOT appear in All / Image / Video gallery tabs (queue only)
+    await frame.locator("#sidebar-filter-all").click();
+    assert.equal(await frame.locator("[data-job-card='job_g_failed']").count(), 0);
+    await frame.locator("#sidebar-filter-video").click();
+    assert.equal(await frame.locator("[data-job-card='job_g_failed']").count(), 0);
+    await frame.locator("#sidebar-filter-all").click();
 
     // Reopen image lightbox -> 另存副本 with custom path & 侧边栏打开 & 删除
     await frame.locator("[data-lightbox-path='/tmp/flow-outputs/g_1.png']").first().click();

@@ -458,6 +458,7 @@ export function computeFilterCounts(jobs: Job[]): {
   for (const job of jobs || []) {
     const outputs = Array.isArray(job.outputs) ? job.outputs : [];
     const isActive = job.status === "queued" || job.status === "running";
+    const isFailedOrCancelled = job.status === "failed" || job.status === "cancelled";
     if (outputs.length > 0) {
       for (const out of outputs) {
         allCount += 1;
@@ -470,7 +471,7 @@ export function computeFilterCounts(jobs: Job[]): {
           videoCount += 1;
         }
       }
-    } else if (!isActive) {
+    } else if (!isActive && !isFailedOrCancelled) {
       allCount += 1;
       if (job.mode === "video") {
         videoCount += 1;
@@ -503,6 +504,7 @@ export function collectMediaItems(jobs: Job[], filter: FilterView): GalleryItem[
   const items: GalleryItem[] = [];
   for (const job of jobs || []) {
     const isActive = job.status === "queued" || job.status === "running";
+    const isFailedOrCancelled = job.status === "failed" || job.status === "cancelled";
     const outputs = Array.isArray(job.outputs) ? job.outputs : [];
     if (outputs.length > 0) {
       for (const out of outputs) {
@@ -519,7 +521,7 @@ export function collectMediaItems(jobs: Job[], filter: FilterView): GalleryItem[
           });
         }
       }
-    } else if (!isActive) {
+    } else if (!isActive && !isFailedOrCancelled) {
       if (filter === "all" || job.mode === filter) {
         items.push({
           type: "status",

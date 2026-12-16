@@ -3,6 +3,7 @@ import type { NodeProps } from "@xyflow/react";
 import { Clapperboard, Film } from "lucide-react";
 import { cn } from "../../../lib/cn";
 import { useI18n } from "../../../lib/i18n";
+import { ThemedSelect } from "../../ui/themed-select";
 import {
   basenameOf,
   getModelsForMode,
@@ -111,12 +112,11 @@ export const VideoGenNode: React.FC<NodeProps<RfWorkflowNode>> = ({ id, data, se
 
         <div className="wf-field">
           <label>{t("genModel")}</label>
-          <select
-            className="wf-select"
+          <ThemedSelect
             value={model}
-            aria-label={t("genModel")}
-            onChange={(e) => {
-              const nextModel = e.target.value;
+            ariaLabel={t("genModel")}
+            options={models.map((m) => ({ value: m.id, label: m.label }))}
+            onChange={(nextModel) => {
               const nextDur = Number(normalizeDurationForModel(nextModel, duration));
               runtime.onUpdateNodeConfig(id, (prev) => ({
                 ...prev,
@@ -124,13 +124,7 @@ export const VideoGenNode: React.FC<NodeProps<RfWorkflowNode>> = ({ id, data, se
                 duration: nextDur,
               }));
             }}
-          >
-            {models.map((m) => (
-              <option key={m.id} value={m.id}>
-                {m.label}
-              </option>
-            ))}
-          </select>
+          />
         </div>
 
         <div className="wf-field-row-2">

@@ -4940,4 +4940,310 @@
     color: var(--fg-2);
     word-break: break-all;
   }
+
+  /* Unified themed custom select (toolbar & workflow nodes) */
+  .themed-select-wrap {
+    position: relative;
+    width: 100%;
+    min-width: 0;
+  }
+
+  .wf-toolbar-select-wrap {
+    width: auto;
+    min-width: 165px;
+    max-width: 240px;
+  }
+
+  @media (max-width: 767px) {
+    .wf-toolbar-select-wrap {
+      min-width: 130px;
+      max-width: 170px;
+    }
+  }
+
+  .themed-select-trigger {
+    appearance: none;
+    width: 100%;
+    min-height: 28px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 4px 8px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--bg-elevated);
+    color: var(--fg);
+    font-size: 12px;
+    font-weight: 500;
+    line-height: 1.3;
+    cursor: pointer;
+    text-align: left;
+    transition: border-color 0.14s ease, background-color 0.14s ease;
+  }
+
+  .themed-select-trigger:hover:not(:disabled) {
+    border-color: var(--border-strong);
+    background: var(--bg-hover);
+  }
+
+  .themed-select-trigger:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+
+  .themed-select-trigger:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+
+  .themed-select-trigger-text {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .themed-select-chevron {
+    flex-shrink: 0;
+    color: var(--fg-2);
+    transition: transform 0.16s ease;
+  }
+
+  .themed-select-chevron.is-open {
+    transform: rotate(180deg);
+  }
+
+  .themed-select-menu {
+    position: absolute;
+    left: 0;
+    right: 0;
+    min-width: 100%;
+    max-height: 220px;
+    overflow-y: auto;
+    z-index: 120;
+    padding: 4px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border-strong);
+    background: var(--bg-elevated);
+    box-shadow: var(--shadow-lg);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .themed-select-menu.open-down {
+    top: calc(100% + 4px);
+  }
+
+  .themed-select-menu.open-up {
+    bottom: calc(100% + 4px);
+  }
+
+  .themed-select-group-label {
+    padding: 4px 8px 2px;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    text-transform: uppercase;
+    color: var(--fg-3);
+  }
+
+  .themed-select-option {
+    appearance: none;
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 5px 8px;
+    border: none;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--fg);
+    font-size: 12px;
+    line-height: 1.3;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .themed-select-option:hover {
+    background: var(--bg-hover);
+  }
+
+  .themed-select-option.active {
+    background: var(--accent-soft);
+    color: var(--accent-fg, var(--accent));
+    font-weight: 600;
+  }
+
+  .themed-select-option-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .react-flow__node:has(.themed-select-wrap.is-open) {
+    z-index: 1200 !important;
+  }
+
+  /* Workflow Run Progress Bar & Details Panel */
+  .wf-status-badge-btn {
+    cursor: pointer;
+    border: 1px solid transparent;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    transition: filter 0.14s ease;
+  }
+
+  .wf-status-badge-btn:hover {
+    filter: brightness(1.06);
+  }
+
+  .wf-status-count {
+    opacity: 0.85;
+    font-size: 10.5px;
+  }
+
+  .wf-run-progress-bar {
+    padding: 5px 10px;
+    border-top: 1px solid var(--border);
+    background: var(--bg-subtle, var(--bg));
+  }
+
+  .wf-run-progress-summary {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    font-size: 11.5px;
+    color: var(--fg-2);
+  }
+
+  .wf-run-progress-text {
+    font-weight: 600;
+    color: var(--fg);
+    white-space: nowrap;
+  }
+
+  .wf-run-progress-current {
+    color: var(--fg-2);
+    max-width: 280px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .wf-run-progress-current.is-warn {
+    color: var(--warn, #d97706);
+  }
+
+  .wf-run-progress-current.is-err {
+    color: var(--err, #ef4444);
+  }
+
+  .wf-run-progress-track {
+    flex: 1;
+    min-width: 80px;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--border);
+    overflow: hidden;
+  }
+
+  .wf-run-progress-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: var(--accent);
+    transition: width 0.25s ease;
+  }
+
+  .wf-run-progress-bar.is-completed .wf-run-progress-fill {
+    background: var(--ok, #10b981);
+  }
+
+  .wf-run-progress-bar.is-waiting .wf-run-progress-fill {
+    background: var(--warn, #f59e0b);
+  }
+
+  .wf-run-progress-bar.is-failed .wf-run-progress-fill {
+    background: var(--err, #ef4444);
+  }
+
+  .wf-run-details-toggle {
+    margin-left: auto;
+  }
+
+  .wf-run-progress-panel {
+    border-top: 1px solid var(--border);
+    background: var(--bg-elevated);
+    padding: 6px 10px;
+    max-height: 168px;
+    overflow-y: auto;
+  }
+
+  .wf-run-progress-empty {
+    font-size: 12px;
+    color: var(--fg-2);
+    padding: 6px 2px;
+  }
+
+  .wf-run-node-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .wf-run-node-row {
+    appearance: none;
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 8px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--fg);
+    font-size: 12px;
+    text-align: left;
+    cursor: pointer;
+    transition: border-color 0.14s ease, background-color 0.14s ease;
+  }
+
+  .wf-run-node-row:hover {
+    border-color: var(--border-strong);
+    background: var(--bg-hover);
+  }
+
+  .wf-run-node-icon {
+    display: inline-flex;
+    align-items: center;
+    color: var(--fg-2);
+    flex-shrink: 0;
+  }
+
+  .wf-run-node-title {
+    font-weight: 600;
+    white-space: nowrap;
+  }
+
+  .wf-run-node-err {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 11px;
+    color: var(--err, #ef4444);
+  }
+
+  .wf-run-node-row .badge {
+    margin-left: auto;
+    flex-shrink: 0;
+  }
 }

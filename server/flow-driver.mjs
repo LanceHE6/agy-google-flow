@@ -1035,6 +1035,22 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
     page.on("request", onFlowRequest);
     try {
 
+    const startBtn = page
+      .locator("button[aria-label='Start generation']:visible, button[aria-label*='Generate' i]:visible")
+      .first();
+    await startBtn.waitFor({ state: "visible", timeout: 8000 });
+    await page
+      .waitForFunction(
+        (el) => el && !el.disabled && el.getAttribute("aria-disabled") !== "true",
+        await startBtn.elementHandle(),
+        { timeout: 15000 }
+      )
+      .catch(() => {});
+
+    // Register response waiter right before click so button readiness wait does not eat into RPC timeout.
+    // Image generation (ogiZ0b) waits synchronously until all images render (up to 3 min for 2K x4 + high thinking);
+    // video generation returns a job ID quickly then polls via jwpduf.
+    const submitRpcTimeoutMs = job.mode === "image" ? 180000 : 60000;
     const submitPromise = page
       .waitForResponse(
         async (res) => {
@@ -1051,25 +1067,13 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
           }
           return false;
         },
-        { timeout: 45000 }
+        { timeout: submitRpcTimeoutMs }
       )
       .then(async (res) => {
         const text = await res.text().catch(() => "");
         return { status: res.status(), text };
       })
       .catch(() => null);
-
-    const startBtn = page
-      .locator("button[aria-label='Start generation']:visible, button[aria-label*='Generate' i]:visible")
-      .first();
-    await startBtn.waitFor({ state: "visible", timeout: 8000 });
-    await page
-      .waitForFunction(
-        (el) => el && !el.disabled && el.getAttribute("aria-disabled") !== "true",
-        await startBtn.elementHandle(),
-        { timeout: 15000 }
-      )
-      .catch(() => {});
 
     await startBtn.click({ timeout: 8000 });
     if (signal) {

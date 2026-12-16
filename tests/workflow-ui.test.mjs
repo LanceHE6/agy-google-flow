@@ -731,10 +731,13 @@ test("Google Flow Studio Workflow Canvas UI acceptance suite", async (t) => {
         });
         await frame.locator("#workflow-workspace").waitFor({ state: "visible" });
         assert.equal(
-          await frame.locator("#wf-selector").inputValue(),
+          await frame.locator("#wf-selector").getAttribute("data-value"),
           "preset_first_last_frames",
           "open_studio tool result must switch to workflow view and load requested workflowId"
         );
+        assert.equal(await frame.locator("#workflow-workspace select").count(), 0, "Workflow view must use themed custom dropdowns instead of native <select>");
+        assert.equal(await frame.locator("#btn-wf-new").count(), 0, "Duplicate toolbar New Workflow button must be removed");
+        assert.equal(await frame.locator(".wf-quick-palette").count(), 0, "Duplicate quick node chips must be removed");
       }
 
       assert.deepEqual(errors, []);
@@ -883,16 +886,23 @@ test("Google Flow Studio Workflow Canvas UI acceptance suite", async (t) => {
     assert.equal(await tplNode.locator('.react-flow__handle[data-handleid="var:subject"]').count(), 0);
     assert.equal(await tplNode.locator(".wf-var-pill").count(), 3);
 
-    // 3f. Verify image_gen & video_gen parameter controls
+    // 3f. Verify image_gen & video_gen parameter controls (custom themed dropdowns)
     const imgNode = frame.locator('[data-wf-node-id="n_image_gen"]');
-    const ratioSelect = imgNode.locator("select").nth(1);
-    assert.equal(await ratioSelect.locator("option").count(), 14, "image_gen must support all 14 aspect ratios");
+    const imgRatioTrigger = imgNode.locator(".themed-select-trigger").nth(1);
+    await imgRatioTrigger.click();
+    assert.equal(
+      await imgNode.locator(".themed-select-menu [role='option']").count(),
+      14,
+      "image_gen must support all 14 aspect ratios"
+    );
+    await imgRatioTrigger.click();
     await imgNode.getByRole("button", { name: "1K" }).click();
     await imgNode.getByRole("button", { name: "高" }).click();
     await imgNode.getByRole("button", { name: "x3" }).click();
     assert.equal(await imgNode.getByRole("button", { name: "x3" }).evaluate((el) => el.classList.contains("active")), true);
     // Switch to Nano Banana 2 Lite -> hides 1K/2K and thinking level
-    await imgNode.locator("select").nth(0).selectOption("Nano Banana 2 Lite");
+    await imgNode.locator(".themed-select-trigger").nth(0).click();
+    await imgNode.locator('[data-select-option="Nano Banana 2 Lite"]').click();
     assert.equal(await imgNode.getByRole("button", { name: "1K" }).count(), 0);
     assert.equal(await imgNode.getByRole("button", { name: "高" }).count(), 0);
 
@@ -903,12 +913,14 @@ test("Google Flow Studio Workflow Canvas UI acceptance suite", async (t) => {
     assert.equal(await durSlider.getAttribute("max"), "15");
     await durSlider.fill("12");
     await vidNode.getByText("12 秒").waitFor({ state: "visible" });
-    await vidNode.locator("select").selectOption("Veo 3.1 - Lite");
+    await vidNode.locator(".themed-select-trigger").first().click();
+    await vidNode.locator('[data-select-option="Veo 3.1 - Lite"]').click();
     assert.equal(await vidNode.getByRole("button", { name: "360p" }).count(), 0);
     assert.equal(await vidNode.locator("input[type='range']").count(), 0);
 
     // 3g. Port compatibility & DAG cycle validation via real React Flow UI drag-connect
-    await frame.locator("#wf-selector").selectOption("wf_conn_test");
+    await frame.locator("#wf-selector").click();
+    await frame.locator('#wf-selector-menu [data-select-option="wf_conn_test"]').click();
     await frame.locator('[data-wf-node-id="c_prompt"]').waitFor({ state: "visible" });
     await frame.locator("#btn-wf-fit-view").click();
     await page.waitForTimeout(300);

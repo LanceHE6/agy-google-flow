@@ -3,6 +3,7 @@ import type { NodeProps } from "@xyflow/react";
 import { Sparkles } from "lucide-react";
 import { cn } from "../../../lib/cn";
 import { useI18n } from "../../../lib/i18n";
+import { ThemedSelect } from "../../ui/themed-select";
 import {
   basenameOf,
   getModelsForMode,
@@ -68,41 +69,27 @@ export const ImageGenNode: React.FC<NodeProps<RfWorkflowNode>> = ({ id, data, se
       <div className="wf-form-grid nodrag nopan">
         <div className="wf-field">
           <label>{t("genModel")}</label>
-          <select
-            className="wf-select"
+          <ThemedSelect
             value={model}
-            aria-label={t("genModel")}
-            onChange={(e) => {
-              const nextModel = e.target.value;
+            ariaLabel={t("genModel")}
+            options={models.map((m) => ({ value: m.id, label: m.label }))}
+            onChange={(nextModel) => {
               runtime.onUpdateNodeConfig(id, (prev) => ({ ...prev, model: nextModel }));
             }}
-          >
-            {models.map((m) => (
-              <option key={m.id} value={m.id}>
-                {m.label}
-              </option>
-            ))}
-          </select>
+          />
         </div>
 
         <div className="wf-field-row-2">
           <div className="wf-field">
             <label>{t("aspectRatio")}</label>
-            <select
-              className="wf-select"
+            <ThemedSelect
               value={aspectRatio}
-              aria-label={t("aspectRatio")}
-              onChange={(e) => {
-                const val = e.target.value;
+              ariaLabel={t("aspectRatio")}
+              options={IMAGE_RATIOS.map((r) => ({ value: r.value, label: r.value }))}
+              onChange={(val) => {
                 runtime.onUpdateNodeConfig(id, (prev) => ({ ...prev, aspectRatio: val }));
               }}
-            >
-              {IMAGE_RATIOS.map((r) => (
-                <option key={r.value} value={r.value}>
-                  {r.value}
-                </option>
-              ))}
-            </select>
+            />
           </div>
 
           <div className="wf-field">
