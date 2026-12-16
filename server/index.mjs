@@ -1786,6 +1786,44 @@ server.registerTool(
   })
 );
 
+// 38. App-only: lightweight in-memory revision check so external MCP tool calls sync into open Studio UI
+server.registerTool(
+  "studio_check_revision",
+  {
+    title: "Check Studio state & workflow revisions",
+    description:
+      "App-only lightweight in-memory revision probe to detect external MCP mutations (jobs, gallery, workflows, runs) with zero disk or browser I/O.",
+    inputSchema: {
+      stateRevision: z.number().int().min(0).optional(),
+      workflowsRevision: z.number().int().min(0).optional(),
+      runsRevision: z.number().int().min(0).optional(),
+    },
+    _meta: { ui: { visibility: ["app"] } },
+  },
+  wrapTool(async ({ stateRevision, workflowsRevision, runsRevision } = {}) => {
+    const curStateRev = store.getRevision();
+    const wfRevs = workflowStore.getRevisions();
+    const stateChanged = stateRevision !== undefined ? curStateRev !== stateRevision : true;
+    const workflowsChanged =
+      workflowsRevision !== undefined ? wfRevs.workflowsRevision !== workflowsRevision : true;
+    const runsChanged = runsRevision !== undefined ? wfRevs.runsRevision !== runsRevision : true;
+    const changed = stateChanged || workflowsChanged || runsChanged;
+    return {
+      content: [{ type: "text", text: changed ? "changed" : "unchanged" }],
+      structuredContent: {
+        ok: true,
+        stateRevision: curStateRev,
+        workflowsRevision: wfRevs.workflowsRevision,
+        runsRevision: wfRevs.runsRevision,
+        stateChanged,
+        workflowsChanged,
+        runsChanged,
+        changed,
+      },
+    };
+  })
+);
+
 const transport = new StdioServerTransport(process.stdin, process.stdout, {
   maxBufferSize: 20 * 1024 * 1024,
 });

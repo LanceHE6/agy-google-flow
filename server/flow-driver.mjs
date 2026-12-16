@@ -12,8 +12,74 @@ import { validateMediaInputPaths } from "./store.mjs";
 
 const IMAGE_SUBMIT_RPCS = new Set(["ogiZ0b"]);
 const VIDEO_SUBMIT_RPCS = new Set(["YhhmEf", "eb1hJf", "nprQif", "MZZa6b"]);
+// Non-generation auxiliary RPCs that must not be mistaken for a generation submit response
+const AUXILIARY_RPCS = new Set(["nzlxg", "UpteDb", "HTrJv", "jwpduf", "as29s", "CK0Pk"]);
 const VIDEO_POLL_INTERVAL_MS = 5000;
 const VIDEO_POLL_TIMEOUT_MS = 10 * 60 * 1000;
+const IMAGE_SUBMIT_DOM_POLL_INTERVAL_MS = 3000;
+
+export function inspectBatchExecuteSubmitCandidate(
+  rawText,
+  { mode = "image", targetRpcSet = null, projectId = "", existingUrls = null } = {}
+) {
+  const effectiveTargets = targetRpcSet || (mode === "video" ? VIDEO_SUBMIT_RPCS : IMAGE_SUBMIT_RPCS);
+  const parsed = parseBatchExecuteResponse(rawText);
+  if (parsed.errors.length > 0) {
+    return {
+      matched: true,
+      reason: "public_error",
+      discoveredRpcId: "",
+      parsed,
+      mediaIds: [],
+      mediaUrls: [],
+    };
+  }
+
+  // 1. Exact hit on known submit RPC IDs
+  for (const frame of parsed.frames) {
+    if (frame.rpcId && effectiveTargets.has(frame.rpcId)) {
+      const extracted = frame.data ? extractGenerationMedia(frame.data) : { mediaIds: [], urls: [] };
+      return {
+        matched: true,
+        reason: "known_rpc",
+        discoveredRpcId: frame.rpcId,
+        parsed,
+        mediaIds: extracted.mediaIds.filter((id) => id && id !== projectId),
+        mediaUrls: filterModeMediaUrls(extracted.urls, mode),
+      };
+    }
+  }
+
+  // 2. Resilient auto-discovery: if Google rotates the generation RPC ID, detect any non-auxiliary
+  //    batchexecute frame that yields new media URLs or fresh generation media UUIDs.
+  const prevUrls = existingUrls instanceof Set ? existingUrls : new Set(existingUrls || []);
+  for (const frame of parsed.frames) {
+    if (!frame.data) continue;
+    if (frame.rpcId && AUXILIARY_RPCS.has(frame.rpcId)) continue;
+    const extracted = extractGenerationMedia(frame.data);
+    const freshUrls = filterModeMediaUrls(extracted.urls, mode).filter((u) => !prevUrls.has(u));
+    const freshIds = extracted.mediaIds.filter((id) => id && id !== projectId);
+    if (freshUrls.length > 0 || freshIds.length > 0) {
+      return {
+        matched: true,
+        reason: "discovered_rpc",
+        discoveredRpcId: frame.rpcId || "",
+        parsed,
+        mediaIds: freshIds,
+        mediaUrls: freshUrls,
+      };
+    }
+  }
+
+  return {
+    matched: false,
+    reason: "",
+    discoveredRpcId: "",
+    parsed,
+    mediaIds: [],
+    mediaUrls: [],
+  };
+}
 
 function filterModeMediaUrls(urls, mode) {
   const unique = [...new Set((urls || []).filter(Boolean))];
@@ -1047,58 +1113,176 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
       )
       .catch(() => {});
 
-    // Register response waiter right before click so button readiness wait does not eat into RPC timeout.
-    // Image generation (ogiZ0b) waits synchronously until all images render (up to 3 min for 2K x4 + high thinking);
-    // video generation returns a job ID quickly then polls via jwpduf.
+    // Three-layer resilient submit capture right before click:
+    //   1. Known submit RPC IDs (ogiZ0b / video RPCs) OR any non-auxiliary batchexecute frame returning new media/errors
+    //   2. Observed jwpduf/as29s poll mediaIds (handles async image/video submission even if submit RPC ID rotates)
+    //   3. Parallel DOM new-image polling fallback (image mode) so rendered images finish immediately instead of timing out
     const submitRpcTimeoutMs = job.mode === "image" ? 180000 : 60000;
-    const submitPromise = page
-      .waitForResponse(
-        async (res) => {
-          if (!res.url().includes("batchexecute") || res.request().method() !== "POST") {
-            return false;
-          }
-          const postData = res.request().postData() || "";
-          for (const rpcId of targetRpcSet) {
-            if (postData.includes(rpcId)) return true;
-          }
-          const qs = res.url();
-          for (const rpcId of targetRpcSet) {
-            if (qs.includes(rpcId)) return true;
-          }
-          return false;
-        },
-        { timeout: submitRpcTimeoutMs }
-      )
-      .then(async (res) => {
-        const text = await res.text().catch(() => "");
-        return { status: res.status(), text };
-      })
-      .catch(() => null);
+    const targetCount = Math.max(1, Number(job.count || 1));
+    let submitCaptureDone = false;
+    let domFallbackUrls = [];
+    let resolveSubmitSignal = null;
+    const submitSignalPromise = new Promise((resolve) => {
+      resolveSubmitSignal = resolve;
+    });
+    const finishSubmitSignal = (payload) => {
+      if (submitCaptureDone) return;
+      submitCaptureDone = true;
+      if (resolveSubmitSignal) {
+        resolveSubmitSignal(payload);
+      }
+    };
 
-    await startBtn.click({ timeout: 8000 });
-    if (signal) {
-      let onAbort = null;
-      const abortRace = new Promise((_, reject) => {
-        if (signal.aborted) {
-          reject(new FlowBrowserError("CANCELLED", "任务已取消"));
+    const onFlowResponse = async (res) => {
+      try {
+        if (submitCaptureDone) return;
+        if (!res.url().includes("batchexecute") || res.request().method() !== "POST") {
           return;
         }
-        onAbort = () => reject(new FlowBrowserError("CANCELLED", "任务已取消"));
-        signal.addEventListener("abort", onAbort, { once: true });
-      });
-      try {
-        capturedSubmitResponse = await Promise.race([submitPromise, abortRace]);
-      } finally {
-        if (onAbort) {
-          signal.removeEventListener("abort", onAbort);
+        const postData = res.request().postData() || "";
+        const qs = res.url();
+        let isKnownTarget = false;
+        for (const rpcId of targetRpcSet) {
+          if (postData.includes(rpcId) || qs.includes(rpcId)) {
+            isKnownTarget = true;
+            break;
+          }
+        }
+        // Skip clearly auxiliary single-RPC calls quickly without reading body unless target matched
+        if (!isKnownTarget) {
+          let allAux = true;
+          const rpcMatches = qs.match(/rpcids=([^&]+)/i);
+          if (rpcMatches && rpcMatches[1]) {
+            const ids = decodeURIComponent(rpcMatches[1]).split(",").filter(Boolean);
+            allAux = ids.length > 0 && ids.every((id) => AUXILIARY_RPCS.has(id));
+          } else {
+            allAux = false;
+          }
+          if (allAux) return;
+        }
+        const text = await res.text().catch(() => "");
+        if (!text || submitCaptureDone) return;
+        const candidate = inspectBatchExecuteSubmitCandidate(text, {
+          mode: job.mode,
+          targetRpcSet,
+          projectId,
+          existingUrls: existingDomUrls,
+        });
+        if (candidate.matched) {
+          finishSubmitSignal({
+            source: "rpc",
+            status: res.status(),
+            text,
+            candidate,
+          });
+        }
+      } catch {
+        // non-fatal response inspection error
+      }
+    };
+
+    page.on("response", onFlowResponse);
+
+    const submitTimer = setTimeout(() => {
+      finishSubmitSignal(null);
+    }, submitRpcTimeoutMs);
+    if (typeof submitTimer.unref === "function") {
+      submitTimer.unref();
+    }
+
+    let domPollStopped = false;
+    const domPollLoop = (async () => {
+      if (job.mode !== "image") return;
+      let stableCount = 0;
+      let lastFoundLen = 0;
+      while (!submitCaptureDone && !domPollStopped && !signal?.aborted) {
+        await new Promise((r) => setTimeout(r, IMAGE_SUBMIT_DOM_POLL_INTERVAL_MS));
+        if (submitCaptureDone || domPollStopped || signal?.aborted) break;
+
+        if (observedPollMediaIds.size > 0) {
+          finishSubmitSignal({
+            source: "observed_poll_ids",
+            mediaIds: [...observedPollMediaIds],
+          });
+          break;
+        }
+
+        const freshDom = await resolveMediaUrlsFromDom(page, "image", existingDomUrls);
+        if (freshDom.length > 0) {
+          domFallbackUrls = filterModeMediaUrls([...domFallbackUrls, ...freshDom], "image");
+          if (domFallbackUrls.length >= targetCount) {
+            finishSubmitSignal({
+              source: "dom_fallback",
+              mediaUrls: [...domFallbackUrls],
+            });
+            break;
+          }
+          if (domFallbackUrls.length === lastFoundLen) {
+            stableCount += 1;
+          } else {
+            lastFoundLen = domFallbackUrls.length;
+            stableCount = 0;
+          }
+          // If at least 1 new image rendered and count stays stable for 2 polls (~6s), resolve early
+          if (stableCount >= 2) {
+            finishSubmitSignal({
+              source: "dom_fallback",
+              mediaUrls: [...domFallbackUrls],
+            });
+            break;
+          }
         }
       }
-    } else {
-      capturedSubmitResponse = await submitPromise;
+    })();
+
+    let submitSignal = null;
+    try {
+      await startBtn.click({ timeout: 8000 });
+      if (signal) {
+        let onAbort = null;
+        const abortRace = new Promise((_, reject) => {
+          if (signal.aborted) {
+            reject(new FlowBrowserError("CANCELLED", "任务已取消"));
+            return;
+          }
+          onAbort = () => reject(new FlowBrowserError("CANCELLED", "任务已取消"));
+          signal.addEventListener("abort", onAbort, { once: true });
+        });
+        try {
+          submitSignal = await Promise.race([submitSignalPromise, abortRace]);
+        } finally {
+          if (onAbort) {
+            signal.removeEventListener("abort", onAbort);
+          }
+        }
+      } else {
+        submitSignal = await submitSignalPromise;
+      }
+    } finally {
+      domPollStopped = true;
+      clearTimeout(submitTimer);
+      page.off("response", onFlowResponse);
+      await domPollLoop.catch(() => {});
     }
     assertNotAborted(signal);
 
-    if (!capturedSubmitResponse) {
+    // Last-chance DOM check before declaring timeout (in case image appeared right as timer fired)
+    if (!submitSignal && job.mode === "image") {
+      const lastDom = await resolveMediaUrlsFromDom(page, "image", existingDomUrls);
+      if (lastDom.length > 0) {
+        submitSignal = {
+          source: "dom_fallback",
+          mediaUrls: filterModeMediaUrls(lastDom, "image"),
+        };
+      } else if (observedPollMediaIds.size > 0) {
+        submitSignal = {
+          source: "observed_poll_ids",
+          mediaIds: [...observedPollMediaIds],
+        };
+      }
+    }
+
+    if (!submitSignal) {
       const challengeAfterClick = await browserMgr.detectChallengeOrAuthWall(page);
       if (challengeAfterClick.blocked) {
         store.setAuthStatus({
@@ -1109,39 +1293,54 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
       }
       throw new FlowBrowserError(
         "GENERATION_TIMEOUT",
-        "点击 Start generation 后未捕获到生成 RPC 响应，请检查网络代理或页面状态。"
+        "点击 Start generation 后未捕获到生成 RPC 响应或新媒体输出，请检查网络代理或页面状态。"
       );
-    }
-
-    const parsedSubmit = parseBatchExecuteResponse(capturedSubmitResponse.text);
-    const submitErr = classifyPublicError(parsedSubmit.errors, capturedSubmitResponse.text);
-    if (submitErr) {
-      if (submitErr.code === "CAPTCHA_OR_CHALLENGE") {
-        store.setAuthStatus({ status: "needs_attention", notes: submitErr.message });
-      }
-      throw new FlowBrowserError(submitErr.code, submitErr.message);
     }
 
     let mediaIds = [];
     let mediaUrls = [];
-    for (const frame of parsedSubmit.frames) {
-      if (targetRpcSet.has(frame.rpcId) && frame.data) {
-        const extracted = extractGenerationMedia(frame.data);
-        mediaIds.push(...extracted.mediaIds);
-        mediaUrls.push(...extracted.urls);
+
+    if (submitSignal.source === "rpc") {
+      capturedSubmitResponse = submitSignal;
+      const parsedSubmit = submitSignal.candidate?.parsed || parseBatchExecuteResponse(capturedSubmitResponse.text);
+      const submitErr = classifyPublicError(parsedSubmit.errors, capturedSubmitResponse.text);
+      if (submitErr) {
+        if (submitErr.code === "CAPTCHA_OR_CHALLENGE") {
+          store.setAuthStatus({ status: "needs_attention", notes: submitErr.message });
+        }
+        throw new FlowBrowserError(submitErr.code, submitErr.message);
       }
-    }
-    // Fallback: scan all frames if model used a newer/alternate RPC ID
-    if (mediaIds.length === 0 && mediaUrls.length === 0) {
+
+      if (submitSignal.candidate?.mediaIds?.length || submitSignal.candidate?.mediaUrls?.length) {
+        mediaIds.push(...(submitSignal.candidate.mediaIds || []));
+        mediaUrls.push(...(submitSignal.candidate.mediaUrls || []));
+      }
       for (const frame of parsedSubmit.frames) {
-        if (frame.data) {
+        if (targetRpcSet.has(frame.rpcId) && frame.data) {
           const extracted = extractGenerationMedia(frame.data);
           mediaIds.push(...extracted.mediaIds);
           mediaUrls.push(...extracted.urls);
         }
       }
+      // Fallback: scan all non-auxiliary frames if model used a newer/alternate RPC ID
+      if (mediaIds.length === 0 && mediaUrls.length === 0) {
+        for (const frame of parsedSubmit.frames) {
+          if (frame.data && !(frame.rpcId && AUXILIARY_RPCS.has(frame.rpcId))) {
+            const extracted = extractGenerationMedia(frame.data);
+            mediaIds.push(...extracted.mediaIds);
+            mediaUrls.push(...extracted.urls);
+          }
+        }
+      }
+    } else if (submitSignal.source === "dom_fallback") {
+      mediaUrls.push(...(submitSignal.mediaUrls || []));
+      updateProgress("generating", 82, `已从页面捕获到 ${mediaUrls.length} 张新生成图片…`);
+    } else if (submitSignal.source === "observed_poll_ids") {
+      mediaIds.push(...(submitSignal.mediaIds || []));
+      updateProgress("generating", 60, "已捕获到异步生成任务 ID，正在轮询渲染结果…");
     }
-    mediaIds = [...new Set(mediaIds)].filter((id) => id && id !== projectId);
+
+    mediaIds = [...new Set([...mediaIds, ...observedPollMediaIds])].filter((id) => id && id !== projectId);
     mediaUrls = filterModeMediaUrls(mediaUrls, job.mode);
 
     if (store.getJob(job.id) && mediaIds.length > 0) {

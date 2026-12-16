@@ -464,6 +464,7 @@ export class FlowStore {
     this.defaultExportsDir = path.join(this.dataDir, "exports");
     this.defaultUploadsDir = path.join(this.dataDir, "uploads");
     this.stateFile = path.join(this.dataDir, "state.json");
+    this._revision = 0;
     fs.mkdirSync(this.dataDir, { recursive: true });
     fs.mkdirSync(this.defaultOutputDir, { recursive: true });
     fs.mkdirSync(this.defaultUploadsDir, { recursive: true });
@@ -577,6 +578,7 @@ export class FlowStore {
     try {
       fs.writeFileSync(tmp, JSON.stringify(state, null, 2), "utf8");
       fs.renameSync(tmp, this.stateFile);
+      this._revision += 1;
     } catch (err) {
       try {
         if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
@@ -585,6 +587,10 @@ export class FlowStore {
       }
       throw err;
     }
+  }
+
+  getRevision() {
+    return this._revision;
   }
 
   getState() {

@@ -65,6 +65,8 @@ export class FlowWorkflowStore {
     this.runsFile = path.join(this.dataDir, "workflow-runs.json");
     this.uploadsDir = path.join(this.dataDir, "uploads");
     this.workflowFramesDir = path.join(this.dataDir, "workflow-frames");
+    this._workflowsRevision = 0;
+    this._runsRevision = 0;
     fs.mkdirSync(this.dataDir, { recursive: true });
     fs.mkdirSync(this.uploadsDir, { recursive: true });
     fs.mkdirSync(this.workflowFramesDir, { recursive: true });
@@ -120,6 +122,7 @@ export class FlowWorkflowStore {
     this._writeJsonAtomic(this.workflowsFile, {
       workflows: Array.isArray(data?.workflows) ? data.workflows : [],
     });
+    this._workflowsRevision += 1;
   }
 
   _readRunsData() {
@@ -146,6 +149,14 @@ export class FlowWorkflowStore {
     this._writeJsonAtomic(this.runsFile, {
       runs: Array.isArray(data?.runs) ? data.runs : [],
     });
+    this._runsRevision += 1;
+  }
+
+  getRevisions() {
+    return {
+      workflowsRevision: this._workflowsRevision,
+      runsRevision: this._runsRevision,
+    };
   }
 
   _recoverInterruptedRuns() {

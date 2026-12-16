@@ -52,6 +52,7 @@ const EXPECTED_TOOLS = [
   "export_workflow",
   "import_workflow",
   "list_workflow_runs",
+  "studio_check_revision",
 ];
 
 function makeTempDir(prefix = "flow-mcp-test-") {

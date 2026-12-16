@@ -251,6 +251,13 @@ export const App: React.FC = () => {
   const autoProjectSyncDoneRef = React.useRef(false);
   const syncPollTimerRef = React.useRef<ReturnType<typeof setInterval> | null>(null);
   const workflowPollTimerRef = React.useRef<ReturnType<typeof setInterval> | null>(null);
+  const revisionWatchTimerRef = React.useRef<ReturnType<typeof setInterval> | null>(null);
+  const revisionCheckInFlightRef = React.useRef(false);
+  const revisionsRef = React.useRef<{
+    state: number | null;
+    workflows: number | null;
+    runs: number | null;
+  }>({ state: null, workflows: null, runs: null });
   const toastTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const pollTimerRef = React.useRef<ReturnType<typeof setInterval> | null>(null);
   const promptInputRef = React.useRef<HTMLTextAreaElement | null>(null);
@@ -260,6 +267,8 @@ export const App: React.FC = () => {
   presetsRef.current = presets;
   const activeWorkflowRef = React.useRef(activeWorkflow);
   activeWorkflowRef.current = activeWorkflow;
+  const isWorkflowDirtyRef = React.useRef(isWorkflowDirty);
+  isWorkflowDirtyRef.current = isWorkflowDirty;
   const activeWorkflowRunRef = React.useRef(activeWorkflowRun);
   activeWorkflowRunRef.current = activeWorkflowRun;
 
@@ -306,10 +315,18 @@ export const App: React.FC = () => {
     }
   }, []);
 
+  const stopRevisionWatch = React.useCallback(() => {
+    if (revisionWatchTimerRef.current) {
+      clearInterval(revisionWatchTimerRef.current);
+      revisionWatchTimerRef.current = null;
+    }
+  }, []);
+
   const stopAllPolling = React.useCallback(() => {
     stopPolling();
     stopWorkflowPolling();
-  }, [stopPolling, stopWorkflowPolling]);
+    stopRevisionWatch();
+  }, [stopPolling, stopWorkflowPolling, stopRevisionWatch]);
 
   const runPreviewWorker = React.useCallback(async () => {
     const app = appRef.current;
@@ -2500,6 +2517,116 @@ export const App: React.FC = () => {
       stopWorkflowPolling();
     };
   }, [activeRunId, activeRunStatus, language, refreshState, setBanner, stopWorkflowPolling]);
+
+  // Lightweight revision watcher: keeps open Studio UI synced when Antigravity calls MCP tools externally
+  React.useEffect(() => {
+    let disposed = false;
+
+    const checkExternalRevisions = async () => {
+      if (disposed || revisionCheckInFlightRef.current) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      const app = appRef.current;
+      if (!app) return;
+
+      revisionCheckInFlightRef.current = true;
+      try {
+        const prev = revisionsRef.current;
+        const args: Record<string, number> = {};
+        if (prev.state !== null) args.stateRevision = prev.state;
+        if (prev.workflows !== null) args.workflowsRevision = prev.workflows;
+        if (prev.runs !== null) args.runsRevision = prev.runs;
+
+        const res = await callServerTool<{
+          stateRevision?: number;
+          workflowsRevision?: number;
+          runsRevision?: number;
+          stateChanged?: boolean;
+          workflowsChanged?: boolean;
+          runsChanged?: boolean;
+          changed?: boolean;
+        }>(app, "studio_check_revision", args);
+
+        if (disposed || !res.ok || !res.data || typeof res.data.stateRevision !== "number") {
+          return;
+        }
+
+        const nextStateRev = res.data.stateRevision;
+        const nextWfRev =
+          typeof res.data.workflowsRevision === "number" ? res.data.workflowsRevision : prev.workflows;
+        const nextRunsRev =
+          typeof res.data.runsRevision === "number" ? res.data.runsRevision : prev.runs;
+
+        const isFirstProbe = prev.state === null;
+        revisionsRef.current = {
+          state: nextStateRev,
+          workflows: nextWfRev,
+          runs: nextRunsRev,
+        };
+        if (isFirstProbe || !res.data.changed) {
+          return;
+        }
+
+        if (res.data.stateChanged) {
+          await refreshState({ silent: true });
+        }
+
+        if (res.data.workflowsChanged) {
+          await loadWorkflows({ selectFirstIfEmpty: false });
+          const curWf = activeWorkflowRef.current;
+          if (curWf?.id && !curWf.isPreset && !isWorkflowDirtyRef.current) {
+            const wfRes = await callServerTool<{ workflow?: WorkflowDefinition }>(
+              app,
+              "flow_get_workflow",
+              { workflowId: curWf.id }
+            ).catch(() => null);
+            if (!disposed && wfRes?.ok && wfRes.data?.workflow) {
+              setActiveWorkflow(wfRes.data.workflow);
+              setWorkflowRevision((r) => r + 1);
+            }
+          }
+        }
+
+        if (res.data.runsChanged) {
+          const curWfId = activeWorkflowRef.current?.id;
+          if (curWfId) {
+            await loadLatestRunForWorkflow(curWfId);
+          }
+        }
+      } catch {
+        // Optional probe: silently ignore when unavailable
+      } finally {
+        revisionCheckInFlightRef.current = false;
+      }
+    };
+
+    const onFocusOrVisible = () => {
+      if (typeof document === "undefined" || document.visibilityState === "visible") {
+        checkExternalRevisions();
+      }
+    };
+
+    revisionWatchTimerRef.current = setInterval(() => {
+      checkExternalRevisions();
+    }, 2500);
+
+    if (typeof window !== "undefined") {
+      window.addEventListener("focus", onFocusOrVisible);
+    }
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onFocusOrVisible);
+    }
+
+    return () => {
+      disposed = true;
+      stopRevisionWatch();
+      if (typeof window !== "undefined") {
+        window.removeEventListener("focus", onFocusOrVisible);
+      }
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onFocusOrVisible);
+      }
+    };
+  }, [loadLatestRunForWorkflow, loadWorkflows, refreshState, stopRevisionWatch]);
 
   // Workflow CRUD & Execution Handlers
   const handleSelectWorkflow = React.useCallback(

@@ -28,6 +28,7 @@ import {
   sanitizeErrorMessage,
 } from "../server/browser.mjs";
 import { FlowJobRunner } from "../server/job-runner.mjs";
+import { inspectBatchExecuteSubmitCandidate } from "../server/flow-driver.mjs";
 
 function makeTempDir(prefix = "flow-proto-test-") {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -687,4 +688,52 @@ test("importCookiesAndVerify detects post-load Google session revocation instead
   assert.equal(res.auth.status, "logged_out");
   assert.match(res.auth.notes, /主动吊销/);
   assert.match(res.auth.notes, /Cookie 请求头格式/);
+});
+
+test("inspectBatchExecuteSubmitCandidate auto-discovers rotated image RPC IDs while ignoring auxiliary RPCs", () => {
+  const projectId = "3c53c662-2f72-4333-85d5-4ac283da5a89";
+  const newMediaId = "11111111-2222-3333-4444-555555555555";
+  const newImgUrl = "https://flow-content.google/image/new-whale-maid-1";
+  const oldImgUrl = "https://flow-content.google/image/existing-old-1";
+
+  // 1. Auxiliary RPC (nzlxg / UpteDb) must NOT match
+  const auxRaw = [
+    ")]}'",
+    JSON.stringify([["wrb.fr", "UpteDb", JSON.stringify([[[projectId, "Demo"]]]), null, null, null, "generic"]]),
+  ].join("\n");
+  const auxRes = inspectBatchExecuteSubmitCandidate(auxRaw, {
+    mode: "image",
+    projectId,
+    existingUrls: new Set([oldImgUrl]),
+  });
+  assert.equal(auxRes.matched, false);
+
+  // 2. Rotated/unknown image generation RPC ID with fresh media URL & UUID must match
+  const rotatedRaw = [
+    ")]}'",
+    JSON.stringify([
+      ["wrb.fr", "XyZ99a", JSON.stringify([[newMediaId, newImgUrl]]), null, null, null, "generic"],
+    ]),
+  ].join("\n");
+  const rotatedRes = inspectBatchExecuteSubmitCandidate(rotatedRaw, {
+    mode: "image",
+    projectId,
+    existingUrls: new Set([oldImgUrl]),
+  });
+  assert.equal(rotatedRes.matched, true);
+  assert.equal(rotatedRes.reason, "discovered_rpc");
+  assert.equal(rotatedRes.discoveredRpcId, "XyZ99a");
+  assert.deepEqual(rotatedRes.mediaIds, [newMediaId]);
+  assert.deepEqual(rotatedRes.mediaUrls, [newImgUrl]);
+
+  // 3. PUBLIC_ERROR_* inside any RPC immediately matches so errors are surfaced without waiting for timeout
+  const errRaw = [
+    ")]}'",
+    JSON.stringify([
+      ["wrb.fr", "XyZ99a", null, null, null, [7, null, "PUBLIC_ERROR_UNUSUAL_ACTIVITY"], "generic"],
+    ]),
+  ].join("\n");
+  const errRes = inspectBatchExecuteSubmitCandidate(errRaw, { mode: "image", projectId });
+  assert.equal(errRes.matched, true);
+  assert.equal(errRes.reason, "public_error");
 });
