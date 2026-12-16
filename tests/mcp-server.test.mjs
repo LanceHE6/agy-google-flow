@@ -41,6 +41,17 @@ const EXPECTED_TOOLS = [
   "flow_sync_project_media",
   "check_plugin_update",
   "apply_plugin_update",
+  "flow_list_workflows",
+  "flow_get_workflow",
+  "flow_save_workflow",
+  "flow_delete_workflow",
+  "flow_run_workflow",
+  "flow_resume_workflow_run",
+  "flow_get_workflow_run",
+  "flow_cancel_workflow_run",
+  "export_workflow",
+  "import_workflow",
+  "list_workflow_runs",
 ];
 
 function makeTempDir(prefix = "flow-mcp-test-") {
@@ -112,12 +123,20 @@ test("MCP stdio server exposes resource + all 24 tools with unified error envelo
   const openLoginTool = toolsRes.tools.find((tool) => tool.name === "browser_open_login_window");
   const checkUpdateTool = toolsRes.tools.find((tool) => tool.name === "check_plugin_update");
   const applyUpdateTool = toolsRes.tools.find((tool) => tool.name === "apply_plugin_update");
+  const exportWfTool = toolsRes.tools.find((tool) => tool.name === "export_workflow");
+  const importWfTool = toolsRes.tools.find((tool) => tool.name === "import_workflow");
+  const listRunsTool = toolsRes.tools.find((tool) => tool.name === "list_workflow_runs");
+  const runWfTool = toolsRes.tools.find((tool) => tool.name === "flow_run_workflow");
   assert.deepEqual(delMediaTool._meta?.ui?.visibility, ["app"]);
   assert.deepEqual(uploadRefTool._meta?.ui?.visibility, ["app"]);
   assert.deepEqual(browseDirTool._meta?.ui?.visibility, ["app"]);
   assert.deepEqual(openLoginTool._meta?.ui?.visibility, ["app"]);
   assert.deepEqual(checkUpdateTool._meta?.ui?.visibility, ["app"]);
   assert.deepEqual(applyUpdateTool._meta?.ui?.visibility, ["app"]);
+  assert.deepEqual(exportWfTool._meta?.ui?.visibility, ["app"]);
+  assert.deepEqual(importWfTool._meta?.ui?.visibility, ["app"]);
+  assert.deepEqual(listRunsTool._meta?.ui?.visibility, ["app"]);
+  assert.equal(runWfTool._meta?.ui?.visibility, undefined);
 
   // Verify browse_directories lists and creates subdirectories safely
   const browseRes = await client.callTool({
@@ -128,7 +147,7 @@ test("MCP stdio server exposes resource + all 24 tools with unified error envelo
   assert.equal(browseRes.structuredContent.currentPath, path.join(dataDir, "custom_out"));
   assert.ok(fs.existsSync(path.join(dataDir, "custom_out")));
 
-  // 3. open_studio
+  // 3. open_studio (gallery default + workflow view extension)
   const openRes = await client.callTool({
     name: "open_studio",
     arguments: { notice: "ready" },
@@ -136,6 +155,17 @@ test("MCP stdio server exposes resource + all 24 tools with unified error envelo
   assert.equal(openRes.isError, undefined);
   assert.equal(openRes.structuredContent.ok, true);
   assert.equal(openRes.structuredContent.notice, "ready");
+  assert.equal(openRes.structuredContent.view, null);
+  assert.equal(openRes.structuredContent.workflowId, null);
+
+  const openWfRes = await client.callTool({
+    name: "open_studio",
+    arguments: { view: "workflow", workflowId: "preset_t2i_pick_i2v" },
+  });
+  assert.equal(openWfRes.isError, undefined);
+  assert.equal(openWfRes.structuredContent.ok, true);
+  assert.equal(openWfRes.structuredContent.view, "workflow");
+  assert.equal(openWfRes.structuredContent.workflowId, "preset_t2i_pick_i2v");
 
   // 4. set_auth_status
   const authRes = await client.callTool({
@@ -464,6 +494,292 @@ test("MCP stdio server exposes resource + all 24 tools with unified error envelo
   // Confirm stdio transport remains open after large payload & rejection
   const afterLargeState = await client.callTool({ name: "get_state", arguments: {} });
   assert.equal(afterLargeState.structuredContent.ok, true);
+
+  // 16. Workflow MCP tools (presets, save/duplicate, export/import, picker waiting_input + resume, cancel, failure envelope, media preview/copy hook)
+  const listWfRes = await client.callTool({ name: "flow_list_workflows", arguments: {} });
+  assert.equal(listWfRes.isError, undefined);
+  assert.equal(listWfRes.structuredContent.ok, true);
+  assert.equal(listWfRes.structuredContent.presets.length, 4);
+  assert.equal(listWfRes.structuredContent.workflows.length, 0);
+
+  const getPresetRes = await client.callTool({
+    name: "flow_get_workflow",
+    arguments: { id: "preset_continuous_shot" },
+  });
+  assert.equal(getPresetRes.isError, undefined);
+  assert.equal(getPresetRes.structuredContent.workflow.isPreset, true);
+
+  const missingWfErr = await client.callTool({
+    name: "flow_get_workflow",
+    arguments: { id: "wf_does_not_exist" },
+  });
+  assert.equal(missingWfErr.isError, true);
+  assert.equal(missingWfErr.structuredContent.code, "NOT_FOUND");
+
+  // Read-only preset cannot be overwritten
+  const overwritePresetErr = await client.callTool({
+    name: "flow_save_workflow",
+    arguments: {
+      id: "preset_t2i_pick_i2v",
+      name: "Illegal Edit",
+      nodes: [],
+      edges: [],
+    },
+  });
+  assert.equal(overwritePresetErr.isError, true);
+  assert.equal(overwritePresetErr.structuredContent.code, "ACCESS_DENIED");
+
+  // Duplicate preset
+  const dupRes = await client.callTool({
+    name: "flow_save_workflow",
+    arguments: {
+      duplicateFromId: "preset_t2i_pick_i2v",
+      name: "Duplicated Workflow",
+    },
+  });
+  assert.equal(dupRes.isError, undefined);
+  assert.equal(dupRes.structuredContent.ok, true);
+  const dupId = dupRes.structuredContent.workflow.id;
+  assert.equal(dupRes.structuredContent.workflow.isPreset, false);
+
+  // Cyclic graph rejected with INVALID_ARGUMENT
+  const cycleErr = await client.callTool({
+    name: "flow_save_workflow",
+    arguments: {
+      name: "Cycle",
+      nodes: [
+        { id: "t1", type: "template", position: { x: 0, y: 0 }, data: { config: { template: "{{a}}", variables: ["a"] } } },
+        { id: "t2", type: "template", position: { x: 200, y: 0 }, data: { config: { template: "{{b}}", variables: ["b"] } } },
+      ],
+      edges: [
+        { id: "e1", source: "t1", sourceHandle: "out", target: "t2", targetHandle: "var:b" },
+        { id: "e2", source: "t2", sourceHandle: "out", target: "t1", targetHandle: "var:a" },
+      ],
+    },
+  });
+  assert.equal(cycleErr.isError, true);
+  assert.equal(cycleErr.structuredContent.code, "INVALID_ARGUMENT");
+
+  // Upload 2 candidate images & build media -> picker(pauseForSelection:true) -> output workflow
+  const cand1Res = await client.callTool({
+    name: "upload_reference_media",
+    arguments: { filename: "cand-1.png", mimeType: "image/png", dataBase64: sampleRefB64 },
+  });
+  const cand2Res = await client.callTool({
+    name: "upload_reference_media",
+    arguments: { filename: "cand-2.png", mimeType: "image/png", dataBase64: sampleRefB64 },
+  });
+  const cand1Path = cand1Res.structuredContent.path;
+  const cand2Path = cand2Res.structuredContent.path;
+
+  const savePickerWfRes = await client.callTool({
+    name: "flow_save_workflow",
+    arguments: {
+      name: "Picker Pause Resume Flow",
+      description: "Tests waiting_input wake and resume",
+      nodes: [
+        {
+          id: "m1",
+          type: "media",
+          position: { x: 0, y: 0 },
+          data: { config: { mediaPaths: [cand1Path, cand2Path], mode: "list" } },
+        },
+        {
+          id: "pick1",
+          type: "picker",
+          position: { x: 240, y: 0 },
+          data: { config: { pauseForSelection: true, selectedIndices: [0] } },
+        },
+        {
+          id: "out1",
+          type: "output",
+          position: { x: 480, y: 0 },
+          data: { config: { label: "Final" } },
+        },
+      ],
+      edges: [
+        { id: "e_m_p", source: "m1", sourceHandle: "images", target: "pick1", targetHandle: "in" },
+        { id: "e_p_o", source: "pick1", sourceHandle: "selected", target: "out1", targetHandle: "media" },
+      ],
+    },
+  });
+  assert.equal(savePickerWfRes.isError, undefined);
+  const pickerWfId = savePickerWfRes.structuredContent.workflow.id;
+
+  // Run workflow -> wakes immediately on waiting_input (within short timeout)
+  const runPauseRes = await client.callTool({
+    name: "flow_run_workflow",
+    arguments: { workflowId: pickerWfId, wait: true, waitTimeoutMs: 5000 },
+  });
+  assert.equal(runPauseRes.isError, undefined);
+  assert.equal(runPauseRes.structuredContent.ok, true);
+  assert.equal(runPauseRes.structuredContent.timedOutWhileWaiting, false);
+  assert.equal(runPauseRes.structuredContent.waitingForInput, true);
+  assert.equal(runPauseRes.structuredContent.waitingNodeId, "pick1");
+  assert.deepEqual(runPauseRes.structuredContent.candidates, [cand1Path, cand2Path]);
+  const pausedRunId = runPauseRes.structuredContent.run.id;
+
+  const getRunRes = await client.callTool({
+    name: "flow_get_workflow_run",
+    arguments: { runId: pausedRunId },
+  });
+  assert.equal(getRunRes.isError, undefined);
+  assert.equal(getRunRes.structuredContent.run.status, "waiting_input");
+
+  const listRunsRes = await client.callTool({
+    name: "list_workflow_runs",
+    arguments: { workflowId: pickerWfId, limit: 10 },
+  });
+  assert.equal(listRunsRes.isError, undefined);
+  assert.equal(listRunsRes.structuredContent.runs.length, 1);
+
+  // Resume with second candidate -> completes immediately
+  const resumeRes = await client.callTool({
+    name: "flow_resume_workflow_run",
+    arguments: { runId: pausedRunId, selectedIndices: [1], wait: true, waitTimeoutMs: 5000 },
+  });
+  assert.equal(resumeRes.isError, undefined);
+  assert.equal(resumeRes.structuredContent.ok, true);
+  assert.equal(resumeRes.structuredContent.timedOutWhileWaiting, false);
+  assert.equal(resumeRes.structuredContent.run.status, "completed");
+  assert.deepEqual(resumeRes.structuredContent.run.nodeStates.out1.outputs.items, [cand2Path]);
+
+  // Cancel a waiting_input run
+  const runPause2Res = await client.callTool({
+    name: "flow_run_workflow",
+    arguments: { workflowId: pickerWfId, force: true, wait: true, waitTimeoutMs: 5000 },
+  });
+  assert.equal(runPause2Res.structuredContent.waitingForInput, true);
+  const pausedRun2Id = runPause2Res.structuredContent.run.id;
+  const cancelWfRunRes = await client.callTool({
+    name: "flow_cancel_workflow_run",
+    arguments: { runId: pausedRun2Id },
+  });
+  assert.equal(cancelWfRunRes.isError, undefined);
+  assert.equal(cancelWfRunRes.structuredContent.cancelled, true);
+  assert.equal(cancelWfRunRes.structuredContent.run.status, "cancelled");
+
+  // Failed workflow run returns structured errorEnvelope with run
+  const emptyPromptWf = await client.callTool({
+    name: "flow_save_workflow",
+    arguments: {
+      name: "Failing Flow",
+      nodes: [
+        { id: "p_empty", type: "prompt", position: { x: 0, y: 0 }, data: { config: { text: "" } } },
+        { id: "img_fail", type: "image_gen", position: { x: 200, y: 0 }, data: { config: { prompt: "" } } },
+      ],
+      edges: [
+        { id: "e_pf", source: "p_empty", sourceHandle: "out", target: "img_fail", targetHandle: "prompt" },
+      ],
+    },
+  });
+  const failWfId = emptyPromptWf.structuredContent.workflow.id;
+  const failRunRes = await client.callTool({
+    name: "flow_run_workflow",
+    arguments: { workflowId: failWfId, wait: true, waitTimeoutMs: 5000 },
+  });
+  assert.equal(failRunRes.isError, true);
+  assert.equal(failRunRes.structuredContent.ok, false);
+  assert.equal(failRunRes.structuredContent.code, "INVALID_ARGUMENT");
+  assert.equal(failRunRes.structuredContent.run.status, "failed");
+
+  // Export & import sanitization round-trip
+  const exportRes = await client.callTool({
+    name: "export_workflow",
+    arguments: { id: pickerWfId },
+  });
+  assert.equal(exportRes.isError, undefined);
+  assert.equal(exportRes.structuredContent.ok, true);
+  assert.equal(exportRes.structuredContent.format, "google-flow-workflow");
+  assert.equal(exportRes.structuredContent.version, 1);
+  const exportedMediaNode = exportRes.structuredContent.workflow.nodes.find((n) => n.id === "m1");
+  assert.deepEqual(exportedMediaNode.data.config.mediaPaths, []);
+  assert.equal(exportedMediaNode.data.config.placeholderFilenames.length, 2);
+  assert.ok(!JSON.stringify(exportRes.structuredContent.workflow).includes(dataDir));
+
+  const importRes2 = await client.callTool({
+    name: "import_workflow",
+    arguments: { jsonText: exportRes.structuredContent.jsonText },
+  });
+  assert.equal(importRes2.isError, undefined);
+  assert.equal(importRes2.structuredContent.ok, true);
+  const importedId = importRes2.structuredContent.workflow.id;
+  assert.notEqual(importedId, pickerWfId);
+
+  const badImportErr = await client.callTool({
+    name: "import_workflow",
+    arguments: { jsonText: "{not-json" },
+  });
+  assert.equal(badImportErr.isError, true);
+  assert.equal(badImportErr.structuredContent.code, "INVALID_ARGUMENT");
+
+  // Delete user workflows & reject preset deletion
+  const delPresetErr = await client.callTool({
+    name: "flow_delete_workflow",
+    arguments: { id: "preset_t2i_pick_i2v" },
+  });
+  assert.equal(delPresetErr.isError, true);
+  assert.equal(delPresetErr.structuredContent.code, "INVALID_ARGUMENT");
+
+  for (const idToDel of [dupId, pickerWfId, failWfId, importedId]) {
+    const delWfRes = await client.callTool({
+      name: "flow_delete_workflow",
+      arguments: { id: idToDel },
+    });
+    assert.equal(delWfRes.isError, undefined);
+    assert.equal(delWfRes.structuredContent.deleted, true);
+  }
+
+  // get_media_preview & save_media_copy allow workflow-frames & uploaded media while rejecting unrecorded outputs & escaping symlinks
+  const wfFramesDir = path.join(dataDir, "workflow-frames");
+  fs.mkdirSync(wfFramesDir, { recursive: true });
+  const framePng = path.join(wfFramesDir, "frame_sample.png");
+  fs.writeFileSync(framePng, Buffer.from("frame-png-bytes"));
+
+  const framePreview = await client.callTool({
+    name: "get_media_preview",
+    arguments: { path: framePng },
+  });
+  assert.equal(framePreview.isError, undefined);
+  assert.equal(framePreview.structuredContent.previewable, true);
+  assert.ok(framePreview.structuredContent.dataUrl.startsWith("data:image/png;base64,"));
+
+  const frameCopyTarget = path.join(dataDir, "copied-frame.png");
+  const frameCopyRes = await client.callTool({
+    name: "save_media_copy",
+    arguments: { sourcePath: framePng, targetPath: frameCopyTarget },
+  });
+  assert.equal(frameCopyRes.isError, undefined);
+  assert.equal(fs.readFileSync(frameCopyTarget, "utf8"), "frame-png-bytes");
+
+  const unrecordedOut = path.join(dataDir, "outputs", "unrecorded.png");
+  fs.writeFileSync(unrecordedOut, Buffer.from("secret"));
+  const unrecordedErr = await client.callTool({
+    name: "get_media_preview",
+    arguments: { path: unrecordedOut },
+  });
+  assert.equal(unrecordedErr.isError, true);
+  assert.equal(unrecordedErr.structuredContent.code, "ACCESS_DENIED");
+
+  const outsideFile = path.join(os.tmpdir(), `outside-wf-${Date.now()}.png`);
+  fs.writeFileSync(outsideFile, Buffer.from("outside"));
+  const symlinkFrame = path.join(wfFramesDir, "symlink-escape.png");
+  fs.symlinkSync(outsideFile, symlinkFrame);
+  t.after(() => fs.rmSync(outsideFile, { force: true }));
+
+  const symlinkPreviewErr = await client.callTool({
+    name: "get_media_preview",
+    arguments: { path: symlinkFrame },
+  });
+  assert.equal(symlinkPreviewErr.isError, true);
+  assert.equal(symlinkPreviewErr.structuredContent.code, "ACCESS_DENIED");
+
+  const symlinkCopyErr = await client.callTool({
+    name: "save_media_copy",
+    arguments: { sourcePath: symlinkFrame },
+  });
+  assert.equal(symlinkCopyErr.isError, true);
+  assert.equal(symlinkCopyErr.structuredContent.code, "ACCESS_DENIED");
 });
 
 test("MCP update_settings maxCreditsPerJob null & browse_directories security boundaries", async (t) => {

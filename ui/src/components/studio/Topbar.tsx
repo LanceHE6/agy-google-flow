@@ -1,18 +1,20 @@
 import * as React from "react";
-import { Moon, PanelLeft, RefreshCw, Sparkles, Sun } from "lucide-react";
+import { Images, Moon, PanelLeft, RefreshCw, Sparkles, Sun, Workflow } from "lucide-react";
 import { cn } from "../../lib/cn";
 import { useI18n } from "../../lib/i18n";
 import { authBadgeInfo, formatCredits, isSafeAvatarUrl } from "../../lib/studio-utils";
-import type { StudioState } from "../../lib/studio-types";
+import type { StudioState, StudioView } from "../../lib/studio-types";
 import type { ThemeMode } from "../../lib/theme";
 import { StudioLogo } from "./StudioIcons";
 
 export interface TopbarProps {
   state: StudioState;
   theme: ThemeMode;
+  activeView: StudioView;
   sidebarActive: boolean;
   busyCredits: boolean;
   showAuthDrawer: boolean;
+  onSwitchView: (view: StudioView) => void;
   onToggleSidebar: () => void;
   onRefreshCredits: () => void;
   onToggleTheme: () => void;
@@ -22,9 +24,11 @@ export interface TopbarProps {
 export const Topbar: React.FC<TopbarProps> = ({
   state,
   theme,
+  activeView,
   sidebarActive,
   busyCredits,
   showAuthDrawer,
+  onSwitchView,
   onToggleSidebar,
   onRefreshCredits,
   onToggleTheme,
@@ -89,6 +93,36 @@ export const Topbar: React.FC<TopbarProps> = ({
           </div>
 
           <div className="topbar-actions">
+            <div
+              className="topbar-view-switch"
+              id="view-switcher"
+              role="tablist"
+              aria-label={t("viewSwitchLabel")}
+            >
+              <button
+                className={cn("topbar-view-btn", activeView === "gallery" && "active")}
+                id="btn-view-gallery"
+                type="button"
+                role="tab"
+                aria-selected={activeView === "gallery"}
+                onClick={() => onSwitchView("gallery")}
+              >
+                <Images size={13} strokeWidth={1.75} aria-hidden="true" />
+                <span>{t("viewGallery")}</span>
+              </button>
+              <button
+                className={cn("topbar-view-btn", activeView === "workflow" && "active")}
+                id="btn-view-workflow"
+                type="button"
+                role="tab"
+                aria-selected={activeView === "workflow"}
+                onClick={() => onSwitchView("workflow")}
+              >
+                <Workflow size={13} strokeWidth={1.75} aria-hidden="true" />
+                <span>{t("viewWorkflow")}</span>
+              </button>
+            </div>
+
             <button
               className="icon-btn"
               id="btn-toggle-theme"

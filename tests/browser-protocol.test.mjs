@@ -9,7 +9,9 @@ import { FlowStore } from "../server/store.mjs";
 import {
   FlowBrowserError,
   FlowBrowserManager,
+  classifyCookieAuthSnapshot,
   cleanupStaleSingletonLock,
+  detectCookiesInputFormat,
   extractCreditsFromNzlxg,
   extractGenerationMedia,
   extractMediaIdMapFromBatchExecute,
@@ -17,6 +19,7 @@ import {
   extractUuidFromText,
   extractVideoStatusFromJwpduf,
   getBatchExecuteRpcError,
+  mergeImportedCookies,
   normalizeMediaUrlForSyncKey,
   normalizeUserAgent,
   parseBatchExecuteResponse,
@@ -524,4 +527,164 @@ test("getBatchExecuteRpcError detects HTTP 200 RPC-level errors and extractMedia
   ].join("\n");
   const vidUrlMap = extractMediaIdMapFromBatchExecute(nestedVidRaw, projId);
   assert.equal(vidUrlMap.get(gcsVideoUrl), vidMediaId);
+});
+
+test("cookie normalization restores HttpOnly flags, strips hostOnly leading dots, and deduplicates merged boxes", () => {
+  assert.equal(detectCookiesInputFormat('[{"name":"SID","value":"1"}]'), "json");
+  assert.equal(detectCookiesInputFormat(".google.com\tTRUE\t/\tTRUE\t1800000000\tSID\t1"), "netscape");
+  assert.equal(detectCookiesInputFormat("Cookie: SID=1; HSID=2"), "header");
+
+  const header = parseCookiesInput(
+    "Cookie: SID=s1; HSID=h1; SAPISID=sa1; __Secure-1PSID=p1; OSID=o1; __Host-GAPSTS=gt1; __Host-1PLSIDTS=lt1"
+  );
+  const byName = new Map(header.map((c) => [c.name, c]));
+  assert.equal(byName.get("SID").httpOnly, false);
+  assert.equal(byName.get("SAPISID").httpOnly, false);
+  assert.equal(byName.get("HSID").httpOnly, true);
+  assert.equal(byName.get("__Secure-1PSID").httpOnly, true);
+  assert.equal(byName.get("OSID").httpOnly, true);
+  assert.equal(byName.get("__Host-GAPSTS").url, "https://accounts.google.com/");
+  assert.equal(byName.get("__Host-1PLSIDTS").url, "https://accounts.google.com/");
+
+  const hostOnlyJson = parseCookiesInput(
+    JSON.stringify([{ name: "OSID", value: "o2", domain: ".flow.google.com", hostOnly: true }])
+  );
+  assert.equal(hostOnlyJson[0].domain, "flow.google.com");
+
+  const merged = mergeImportedCookies(
+    parseCookiesInput("Cookie: SID=new-sid; OSID=o-flow", { defaultHost: "flow.google.com" }),
+    parseCookiesInput("Cookie: SID=old-sid; LSID=l1; __Host-1PLSID=pl1", { defaultHost: "accounts.google.com" })
+  );
+  const sidEntries = merged.filter((c) => c.name === "SID");
+  assert.equal(sidEntries.length, 1);
+  assert.equal(sidEntries[0].value, "new-sid");
+  assert.ok(merged.some((c) => c.name === "LSID" && c.url === "https://accounts.google.com/"));
+  assert.ok(merged.some((c) => c.name === "__Host-1PLSID" && c.url === "https://accounts.google.com/"));
+});
+
+test("classifyCookieAuthSnapshot detects Google server-side revocation residue", () => {
+  const active = classifyCookieAuthSnapshot(
+    [{ name: "SID" }, { name: "OSID" }],
+    [{ name: "__Host-1PLSID" }]
+  );
+  assert.equal(active.hasGoogleAuthCookie, true);
+  assert.equal(active.hasAccountsRefreshCookies, true);
+  assert.equal(active.hasRevocationResidue, false);
+
+  const revoked = classifyCookieAuthSnapshot(
+    [{ name: "OSID" }, { name: "__Secure-OSID" }, { name: "__Secure-1PSIDRTS" }],
+    [{ name: "ACCOUNT_CHOOSER" }, { name: "__Host-GAPS" }]
+  );
+  assert.equal(revoked.hasGoogleAuthCookie, false);
+  assert.equal(revoked.hasAccountsRefreshCookies, false);
+  assert.equal(revoked.hasRevocationResidue, true);
+});
+
+test("getAccountStatus uses warm RPC fast path without reloading when session is active", async (t) => {
+  const dir = makeTempDir("flow-warm-rpc-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const store = new FlowStore(dir);
+  const mgr = new FlowBrowserManager(store, { postImportVerifyDelayMs: 0 });
+  let gotoCalls = 0;
+  const fakeContext = {
+    cookies: async (url) =>
+      url.includes("flow.google.com")
+        ? [{ name: "SID" }, { name: "__Secure-1PSID" }, { name: "OSID" }]
+        : [{ name: "__Host-1PLSID" }],
+  };
+  const fakePage = {
+    url: () => "https://flow.google.com/?hl=en",
+    isClosed: () => false,
+    waitForTimeout: async () => {},
+  };
+  mgr.ensureStarted = async () => ({ context: fakeContext, page: fakePage });
+  mgr._gotoTarget = async () => {
+    gotoCalls += 1;
+  };
+  mgr.readWizGlobalData = async () => ({ hasToken: true, email: "user@example.com", bl: "b", fSid: "f" });
+  mgr.callBatchExecute = async (_page, rpcId) => {
+    if (rpcId === "nzlxg") {
+      return {
+        ok: true,
+        httpStatus: 200,
+        errors: [],
+        frames: [{ type: "wrb.fr", rpcId: "nzlxg", data: [988], frameError: null }],
+        byRpcId: { nzlxg: { type: "wrb.fr", rpcId: "nzlxg", data: [988], frameError: null } },
+        rpcResult: { type: "wrb.fr", rpcId: "nzlxg", data: [988], frameError: null },
+      };
+    }
+    return {
+      ok: true,
+      httpStatus: 200,
+      errors: [],
+      frames: [],
+      byRpcId: {},
+      rpcResult: null,
+    };
+  };
+
+  const res = await mgr.getAccountStatus({ refresh: true });
+  assert.equal(gotoCalls, 0);
+  assert.equal(res.refreshedViaRpc, true);
+  assert.equal(res.auth.status, "logged_in");
+  assert.equal(res.account.credits, 988);
+});
+
+test("importCookiesAndVerify detects post-load Google session revocation instead of reporting false positive", async (t) => {
+  const dir = makeTempDir("flow-revoke-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const store = new FlowStore(dir);
+  const mgr = new FlowBrowserManager(store, { postImportVerifyDelayMs: 0 });
+  let cookieReadPhase = 0;
+
+  const fakeContext = {
+    clearCookies: async () => {},
+    addCookies: async () => {},
+    cookies: async (url) => {
+      // First pair of calls: before navigation (cookies intact).
+      // Subsequent calls: after navigation (Google cleared SID/LSID, leaving OSID/GAPS).
+      cookieReadPhase += 1;
+      if (cookieReadPhase <= 2) {
+        return url.includes("flow.google.com")
+          ? [{ name: "SID" }, { name: "__Secure-1PSID" }, { name: "OSID" }]
+          : [{ name: "LSID" }, { name: "__Host-1PLSID" }, { name: "__Host-GAPS" }];
+      }
+      return url.includes("flow.google.com")
+        ? [{ name: "OSID" }, { name: "__Secure-1PSIDRTS" }]
+        : [{ name: "ACCOUNT_CHOOSER" }, { name: "__Host-GAPS" }];
+    },
+  };
+  const fakePage = {
+    url: () => "https://flow.google.com/?hl=en",
+    isClosed: () => false,
+    waitForTimeout: async () => {},
+  };
+
+  mgr.ensureStarted = async () => ({ context: fakeContext, page: fakePage });
+  mgr._gotoTarget = async () => {};
+  mgr.inspectAuth = async () => {
+    store.setAuthStatus({ status: "logged_in", accountHint: "user@example.com", notes: "ok" });
+    const st = store.updateAccount({ email: "user@example.com", credits: 988 });
+    return {
+      url: "https://flow.google.com/?hl=en",
+      title: "Flow",
+      auth: st.auth,
+      account: st.account,
+      state: st,
+    };
+  };
+
+  const res = await mgr.importCookiesAndVerify(
+    "Cookie: SID=s1; __Secure-1PSID=p1; OSID=o1",
+    undefined,
+    { accountsCookiesText: "Cookie: LSID=l1; __Host-1PLSID=pl1" }
+  );
+
+  assert.equal(res.sessionRevokedByGoogle, true);
+  assert.equal(res.usedHeaderFormat, true);
+  assert.equal(res.auth.status, "logged_out");
+  assert.match(res.auth.notes, /主动吊销/);
+  assert.match(res.auth.notes, /Cookie 请求头格式/);
 });

@@ -15,6 +15,7 @@ import {
   Plus,
   RotateCcw,
   Trash2,
+  Workflow,
 } from "lucide-react";
 import { cn } from "../../lib/cn";
 import { useI18n } from "../../lib/i18n";
@@ -25,6 +26,10 @@ import {
   jobBadgeInfo,
 } from "../../lib/studio-utils";
 import type { Job, JobOutput, MediaPreviewEntry } from "../../lib/studio-types";
+
+export const GalleryWorkflowBridgeContext = React.createContext<{
+  onSendToCanvas?: (path: string) => void;
+}>({});
 
 export interface GalleryMediaCardProps {
   out: JobOutput;
@@ -41,6 +46,7 @@ export interface GalleryMediaCardProps {
   onDownloadMedia: (path: string) => void;
   onReuseJob: (jobId: string) => void;
   onSetRef?: (path: string) => void;
+  onSendToCanvas?: (path: string) => void;
   onDeleteMedia: (path: string, jobId: string) => void;
 }
 
@@ -59,9 +65,12 @@ export const GalleryMediaCard: React.FC<GalleryMediaCardProps> = ({
   onDownloadMedia,
   onReuseJob,
   onSetRef,
+  onSendToCanvas,
   onDeleteMedia,
 }) => {
   const { t } = useI18n();
+  const bridge = React.useContext(GalleryWorkflowBridgeContext);
+  const sendToCanvasHandler = onSendToCanvas || bridge.onSendToCanvas;
   const [menuOpen, setMenuOpen] = React.useState(false);
   const menuWrapRef = React.useRef<HTMLDivElement | null>(null);
 
@@ -385,6 +394,22 @@ export const GalleryMediaCard: React.FC<GalleryMediaCardProps> = ({
               >
                 <Plus size={14} strokeWidth={1.75} aria-hidden="true" />
                 <span>{t("addToPrompt")}</span>
+              </button>
+            ) : null}
+
+            {isImg && !isMissing && sendToCanvasHandler ? (
+              <button
+                className="gallery-menu-item"
+                data-send-to-canvas={out.path}
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setMenuOpen(false);
+                  sendToCanvasHandler(out.path);
+                }}
+              >
+                <Workflow size={14} strokeWidth={1.75} aria-hidden="true" />
+                <span>{t("sendToCanvas")}</span>
               </button>
             ) : null}
 

@@ -662,11 +662,99 @@ const ACCOUNTS_HOST_ONLY_COOKIES = new Set([
   "LSID",
   "__Host-1PLSID",
   "__Host-3PLSID",
+  "__Host-1PLSIDTS",
+  "__Host-3PLSIDTS",
+  "__Host-1PLSIDCC",
+  "__Host-3PLSIDCC",
   "__Host-GAPS",
+  "__Host-GAPSTS",
   "ACCOUNT_CHOOSER",
   "GAPS",
   "SMSV",
 ]);
+
+// Google cookies that are natively HttpOnly in Chrome.
+// Note: SID, APISID, SAPISID, __Secure-1PAPISID, __Secure-3PAPISID, SIDCC are intentionally
+// NOT HttpOnly because Google frontends read SAPISID to compute SAPISIDHASH.
+const GOOGLE_HTTP_ONLY_COOKIES = new Set([
+  "HSID",
+  "SSID",
+  "__Secure-1PSID",
+  "__Secure-3PSID",
+  "__Secure-1PSIDTS",
+  "__Secure-3PSIDTS",
+  "__Secure-1PSIDCC",
+  "__Secure-3PSIDCC",
+  "OSID",
+  "__Secure-OSID",
+  "NID",
+  ...ACCOUNTS_HOST_ONLY_COOKIES,
+]);
+
+const GOOGLE_REVOCATION_MESSAGE =
+  "检测到导入的 Cookie 在加载后被 Google 服务端主动吊销（核心会话 Cookie 已被清空）。常见原因：① 原浏览器（如新版 Chrome）开启了设备绑定会话（DBSC），跨设备/跨 Profile 导出的 Cookie 会被 Google 撤回；② 本地与插件代理出口 IP 差异过大或双端同时在线触发轮换冲突；③ 粘贴的 Cookie 请求头缺少 domain/httpOnly/sameSite 属性。建议：桌面环境优先使用「独立窗口登录」；无桌面 Linux 建议在 Firefox 无痕窗口登录后用 Cookie-Editor 导出完整 JSON，确保与插件使用相同代理节点，导出后直接关闭无痕窗口。";
+
+export function detectCookiesInputFormat(rawText) {
+  const text = String(rawText || "").trim();
+  if (!text) return "empty";
+  if (text.startsWith("[") || text.startsWith("{")) return "json";
+  const lines = text
+    .split(/\r?\n/)
+    .map((l) => l.replace(/\r$/, ""))
+    .filter((l) => l.trim() && (!l.trimStart().startsWith("#") || /^#HttpOnly_/i.test(l)));
+  if (lines.length > 0 && lines.filter((l) => l.split("\t").length >= 7).length >= lines.length / 2) {
+    return "netscape";
+  }
+  return "header";
+}
+
+export function classifyCookieAuthSnapshot(flowCookies = [], accCookies = []) {
+  const flowNames = new Set((flowCookies || []).map((c) => c?.name).filter(Boolean));
+  const accNames = new Set((accCookies || []).map((c) => c?.name).filter(Boolean));
+  const hasGoogleAuthCookie = ["SID", "__Secure-1PSID", "__Secure-3PSID", "SAPISID"].some((n) =>
+    flowNames.has(n)
+  );
+  const hasFlowOsid = ["OSID", "__Secure-OSID"].some((n) => flowNames.has(n));
+  const accountsRefreshCookieNames = ["__Host-1PLSID", "__Host-3PLSID", "LSID"].filter((n) =>
+    accNames.has(n)
+  );
+  const hasAccountsRefreshCookies = accountsRefreshCookieNames.length > 0;
+  const hasRevocationResidue =
+    !hasGoogleAuthCookie &&
+    !hasAccountsRefreshCookies &&
+    (hasFlowOsid ||
+      flowNames.has("__Secure-1PSIDRTS") ||
+      flowNames.has("__Secure-3PSIDRTS") ||
+      accNames.has("ACCOUNT_CHOOSER") ||
+      accNames.has("__Host-GAPS"));
+
+  return {
+    hasGoogleAuthCookie,
+    hasFlowOsid,
+    hasAccountsRefreshCookies,
+    accountsRefreshCookieNames,
+    hasRevocationResidue,
+  };
+}
+
+export function mergeImportedCookies(primaryCookies = [], extraCookies = []) {
+  const byKey = new Map();
+  const keyOf = (c) => {
+    const scope = c.url ? `url:${c.url}` : `dom:${c.domain || ""}|${c.path || "/"}`;
+    return `${c.name}|${scope}`;
+  };
+  for (const c of extraCookies || []) {
+    if (c && c.name) {
+      byKey.set(keyOf(c), c);
+    }
+  }
+  for (const c of primaryCookies || []) {
+    if (c && c.name) {
+      byKey.set(keyOf(c), c);
+    }
+  }
+  return [...byKey.values()];
+}
 
 function normalizePlaywrightCookie(c, { defaultHost = "" } = {}) {
   const name = String(c.name || "").trim();
@@ -681,6 +769,11 @@ function normalizePlaywrightCookie(c, { defaultHost = "" } = {}) {
     domain = "accounts.google.com";
   } else if (!domain) {
     domain = defaultHost || ".google.com";
+  }
+
+  // Strip leading dot when explicitly marked hostOnly so Chromium does not create a shadow domain cookie.
+  if (c.hostOnly === true && domain.startsWith(".")) {
+    domain = domain.replace(/^\./, "");
   }
 
   const secure =
@@ -700,7 +793,7 @@ function normalizePlaywrightCookie(c, { defaultHost = "" } = {}) {
     value,
     domain,
     path: pathVal,
-    httpOnly: c.httpOnly !== undefined ? Boolean(c.httpOnly) : isAccountsHostCookie,
+    httpOnly: c.httpOnly !== undefined ? Boolean(c.httpOnly) : GOOGLE_HTTP_ONLY_COOKIES.has(name),
     secure: effectiveSecure,
     sameSite,
   };
@@ -866,7 +959,7 @@ export function parseCookiesInput(rawText, { defaultHost = "" } = {}) {
         domain,
         hostOnly,
         path: "/",
-        httpOnly: ACCOUNTS_HOST_ONLY_COOKIES.has(name),
+        httpOnly: GOOGLE_HTTP_ONLY_COOKIES.has(name),
         secure:
           name.startsWith("__Secure-") ||
           name.startsWith("__Host-") ||
@@ -904,10 +997,11 @@ export function withEnglishLocaleUrl(rawUrl, fallback = "https://flow.google.com
 }
 
 export class FlowBrowserManager {
-  constructor(store, { idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS } = {}) {
+  constructor(store, { idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS, postImportVerifyDelayMs = 3000 } = {}) {
     this.store = store;
     this.profileDir = path.join(store.dataDir, "chrome-profile");
     this.idleTimeoutMs = idleTimeoutMs;
+    this.postImportVerifyDelayMs = Math.max(0, Number(postImportVerifyDelayMs) || 0);
     this.chromeProc = null;
     this.browser = null;
     this.context = null;
@@ -1385,24 +1479,20 @@ export class FlowBrowserManager {
 
     const isAboutPage = /\/about(\/|$|\?)/i.test(url);
     if (isAboutPage || (domProbe.hasSignInCta && !domProbe.hasWorkspaceCue)) {
-      let hasGoogleAuthCookie = false;
-      let hasAccountsRefreshCookie = false;
+      let cookieSnap = classifyCookieAuthSnapshot([], []);
       if (this.context) {
         try {
           const [flowCookies, accCookies] = await Promise.all([
             this.context.cookies("https://flow.google.com").catch(() => []),
             this.context.cookies("https://accounts.google.com").catch(() => []),
           ]);
-          hasGoogleAuthCookie = flowCookies.some((c) =>
-            ["SID", "__Secure-1PSID", "__Secure-3PSID", "SAPISID"].includes(c?.name)
-          );
-          hasAccountsRefreshCookie = accCookies.some((c) =>
-            ["__Host-1PLSID", "__Host-3PLSID", "LSID"].includes(c?.name)
-          );
+          cookieSnap = classifyCookieAuthSnapshot(flowCookies, accCookies);
         } catch {
           // ignore cookie inspection errors
         }
       }
+      const hasGoogleAuthCookie = cookieSnap.hasGoogleAuthCookie;
+      const hasAccountsRefreshCookie = cookieSnap.hasAccountsRefreshCookies;
 
       if (allowTransientRetry && this.context && (hasAccountsRefreshCookie || (isAboutPage && hasGoogleAuthCookie))) {
         try {
@@ -1435,8 +1525,9 @@ export class FlowBrowserManager {
         await page.goto("about:blank", { waitUntil: "domcontentloaded", timeout: 5000 }).catch(() => {});
       }
 
-      const message =
-        hasGoogleAuthCookie && !hasAccountsRefreshCookie
+      const message = cookieSnap.hasRevocationResidue
+        ? GOOGLE_REVOCATION_MESSAGE
+        : hasGoogleAuthCookie && !hasAccountsRefreshCookie
           ? "短期登录 Cookie 已过期（缺少 accounts.google.com 续期 Cookie）。建议使用「独立窗口登录」或同时导入 flow.google.com 与 accounts.google.com 的 Cookie 以长期保活。"
           : "当前页面显示未登录 Google Flow，请从本地浏览器重新登录或导入最新 Cookie。";
 
@@ -1444,6 +1535,7 @@ export class FlowBrowserManager {
         blocked: true,
         code: "AUTH_REQUIRED",
         authStatus: "logged_out",
+        sessionRevokedByGoogle: cookieSnap.hasRevocationResidue,
         url,
         title,
         message,
@@ -1684,6 +1776,17 @@ export class FlowBrowserManager {
     };
   }
 
+  async _readCookieAuthSnapshot(context = this.context) {
+    if (!context || typeof context.cookies !== "function") {
+      return classifyCookieAuthSnapshot([], []);
+    }
+    const [flowCookies, accCookies] = await Promise.all([
+      context.cookies("https://flow.google.com").catch(() => []),
+      context.cookies("https://accounts.google.com").catch(() => []),
+    ]);
+    return classifyCookieAuthSnapshot(flowCookies, accCookies);
+  }
+
   async getAccountStatus({ refresh = true, checkRecaptcha = false } = {}) {
     if (!refresh) {
       const state = this.store.getState();
@@ -1697,10 +1800,88 @@ export class FlowBrowserManager {
     }
 
     return this.runExclusive(async () => {
-      const { page } = await this.ensureStarted();
+      const { context, page } = await this.ensureStarted();
       const baseUrl = withEnglishLocaleUrl(
         this.store.getState().settings.flowUrl || "https://flow.google.com"
       );
+
+      // Fast path: when already warm on an authenticated Flow page and not probing reCAPTCHA,
+      // refresh credits & projects via batchexecute RPC without forcing a full page reload.
+      if (!checkRecaptcha && page && typeof page.url === "function") {
+        const currentUrl = page.url() || "";
+        const isOnFlowApp =
+          /^https:\/\/(?:flow\.google\.com|labs\.google)\b/i.test(currentUrl) &&
+          !/\/about(\/|$|\?)/i.test(currentUrl) &&
+          !currentUrl.includes("accounts.google.com");
+        if (isOnFlowApp) {
+          const cookieSnap = await this._readCookieAuthSnapshot(context);
+          if (cookieSnap.hasGoogleAuthCookie) {
+            const wiz = await this.readWizGlobalData(page);
+            if (wiz.hasToken) {
+              const creditRes = await this.callBatchExecute(page, "nzlxg", []).catch(() => null);
+              const creditErr = creditRes ? getBatchExecuteRpcError(creditRes, "nzlxg") : "RPC_FAILED";
+              if (!creditErr && creditRes?.rpcResult?.data) {
+                const parsedCredits = extractCreditsFromNzlxg(creditRes.rpcResult.data);
+                if (parsedCredits.credits !== null) {
+                  let projects = [];
+                  try {
+                    const projRes = await this.callBatchExecute(page, "UpteDb", []);
+                    if (!getBatchExecuteRpcError(projRes, "UpteDb") && projRes.rpcResult?.data) {
+                      projects = extractProjectsFromUpteDb(projRes.rpcResult.data);
+                    }
+                  } catch {
+                    // non-fatal
+                  }
+
+                  const cur = this.store.getAccount();
+                  const mergedProjects =
+                    projects.length > 0
+                      ? this._mergeProjectLists(projects, cur.projects || [])
+                      : cur.projects || [];
+                  let activeProjectId = cur.activeProjectId || "";
+                  if (
+                    mergedProjects.length > 0 &&
+                    (!activeProjectId || !mergedProjects.some((p) => p.id === activeProjectId))
+                  ) {
+                    activeProjectId = mergedProjects[0].id;
+                  }
+                  const activeObj = mergedProjects.find((p) => p.id === activeProjectId);
+                  const activeProjectTitle =
+                    activeObj?.title ||
+                    (activeProjectId === cur.activeProjectId ? cur.activeProjectTitle : "") ||
+                    "";
+
+                  this.store.setAuthStatus({
+                    status: "logged_in",
+                    accountHint: wiz.email || cur.email || undefined,
+                    notes: "已验证 Google Flow 登录成功，会话已持久化保存。",
+                  });
+                  const state = this.store.updateAccount({
+                    email: wiz.email || cur.email || "",
+                    credits: parsedCredits.credits,
+                    ...(parsedCredits.creditsResetAt ? { creditsResetAt: parsedCredits.creditsResetAt } : {}),
+                    projects: mergedProjects,
+                    activeProjectId,
+                    activeProjectTitle,
+                    lastError: "",
+                  });
+                  return {
+                    ok: true,
+                    refreshedViaRpc: true,
+                    auth: state.auth,
+                    account: state.account,
+                    projects: mergedProjects,
+                    models: null,
+                    queueSummary: summarizeQueue(state.jobs),
+                    state,
+                  };
+                }
+              }
+            }
+          }
+        }
+      }
+
       await this._gotoTarget(page, baseUrl, 30000);
       await page.waitForTimeout(1500);
       const sync = await this._syncAccountFromFlowPage(page, { checkRecaptcha });
@@ -1742,13 +1923,17 @@ export class FlowBrowserManager {
   ) {
     const primaryText = String(rawText || "").trim();
     const extraText = String(accountsCookiesText || "").trim();
-    const cookies = [];
-    if (extraText) {
-      cookies.push(...parseCookiesInput(extraText, { defaultHost: "accounts.google.com" }));
-    }
-    if (primaryText) {
-      cookies.push(...parseCookiesInput(primaryText, { defaultHost: "flow.google.com" }));
-    }
+    const primaryFormat = detectCookiesInputFormat(primaryText);
+    const extraFormat = detectCookiesInputFormat(extraText);
+    const usedHeaderFormat = primaryFormat === "header" || extraFormat === "header";
+
+    const extraCookies = extraText
+      ? parseCookiesInput(extraText, { defaultHost: "accounts.google.com" })
+      : [];
+    const primaryCookies = primaryText
+      ? parseCookiesInput(primaryText, { defaultHost: "flow.google.com" })
+      : [];
+    const cookies = mergeImportedCookies(primaryCookies, extraCookies);
     if (cookies.length === 0) {
       throw new FlowBrowserError("INVALID_ARGUMENT", "请至少粘贴一份有效的 Cookie 内容。");
     }
@@ -1781,15 +1966,10 @@ export class FlowBrowserManager {
         );
       }
 
-      const [flowCookies, accCookies] = await Promise.all([
-        context.cookies("https://flow.google.com").catch(() => []),
-        context.cookies("https://accounts.google.com").catch(() => []),
-      ]);
-      const hasFlowOsid = flowCookies.some((c) => ["OSID", "__Secure-OSID"].includes(c?.name));
-      const accountsRefreshCookieNames = accCookies
-        .map((c) => c?.name)
-        .filter((name) => ["__Host-1PLSID", "__Host-3PLSID", "LSID"].includes(name));
-      const hasAccountsRefreshCookies = accountsRefreshCookieNames.length > 0;
+      const beforeSnap = await this._readCookieAuthSnapshot(context);
+      const hasFlowOsid = beforeSnap.hasFlowOsid;
+      const accountsRefreshCookieNames = beforeSnap.accountsRefreshCookieNames;
+      const hasAccountsRefreshCookies = beforeSnap.hasAccountsRefreshCookies;
 
       const flowUrl = withEnglishLocaleUrl(
         targetUrl || this.store.getState().settings.flowUrl || "https://flow.google.com"
@@ -1798,20 +1978,67 @@ export class FlowBrowserManager {
       await page.waitForTimeout(2000);
       const result = await this.inspectAuth(page);
 
-      if (result.auth?.status !== "logged_in") {
-        const missing = [];
-        if (!hasFlowOsid) missing.push("flow.google.com 的 OSID/__Secure-OSID");
-        if (!hasAccountsRefreshCookies) missing.push("accounts.google.com 的 LSID/__Host-1PLSID");
-        if (missing.length > 0) {
-          const hint = `导入的 Cookie 缺少 ${missing.join("、")}。请确认第 1 框从已进入工作台的 flow.google.com 导出，第 2 框从同一无痕窗口的 accounts.google.com/robots.txt 导出。`;
+      // Guard against false-positive login: Google's background accounts.google.com RotateCookies
+      // check runs ~2-4s after initial load and can revoke cross-device/DBSC-bound cookies.
+      let sessionRevokedByGoogle = false;
+      if (result.auth?.status === "logged_in") {
+        if (this.postImportVerifyDelayMs > 0) {
+          await page.waitForTimeout(this.postImportVerifyDelayMs);
+        }
+        const afterSnap = await this._readCookieAuthSnapshot(context);
+        if (
+          (beforeSnap.hasGoogleAuthCookie && !afterSnap.hasGoogleAuthCookie) ||
+          (beforeSnap.hasAccountsRefreshCookies &&
+            !afterSnap.hasAccountsRefreshCookies &&
+            !afterSnap.hasGoogleAuthCookie)
+        ) {
+          sessionRevokedByGoogle = true;
+          const headerNote = usedHeaderFormat
+            ? "（检测到本次使用 Cookie 请求头格式，丢失了 domain/httpOnly/sameSite 属性，建议改用完整 JSON 导出）"
+            : "";
+          const revokeMsg = `${GOOGLE_REVOCATION_MESSAGE}${headerNote}`;
           const updated = this.store.setAuthStatus({
-            status: result.auth?.status || "logged_out",
-            notes: hint,
+            status: "logged_out",
+            notes: revokeMsg,
           });
-          this.store.updateAccount({ lastError: hint });
+          this.store.updateAccount({ lastError: revokeMsg });
           result.auth = updated.auth;
           result.account = updated.account;
           result.state = this.store.getState();
+        }
+      } else {
+        const afterSnap = await this._readCookieAuthSnapshot(context);
+        sessionRevokedByGoogle =
+          (beforeSnap.hasGoogleAuthCookie && !afterSnap.hasGoogleAuthCookie) ||
+          afterSnap.hasRevocationResidue;
+        if (sessionRevokedByGoogle) {
+          const headerNote = usedHeaderFormat
+            ? "（检测到本次使用 Cookie 请求头格式，丢失了 domain/httpOnly/sameSite 属性，建议改用完整 JSON 导出）"
+            : "";
+          const revokeMsg = `${GOOGLE_REVOCATION_MESSAGE}${headerNote}`;
+          const updated = this.store.setAuthStatus({
+            status: "logged_out",
+            notes: revokeMsg,
+          });
+          this.store.updateAccount({ lastError: revokeMsg });
+          result.auth = updated.auth;
+          result.account = updated.account;
+          result.state = this.store.getState();
+        } else {
+          const missing = [];
+          if (!hasFlowOsid) missing.push("flow.google.com 的 OSID/__Secure-OSID");
+          if (!hasAccountsRefreshCookies) missing.push("accounts.google.com 的 LSID/__Host-1PLSID");
+          if (missing.length > 0) {
+            const hint = `导入的 Cookie 缺少 ${missing.join("、")}。请确认第 1 框从已进入工作台的 flow.google.com 导出，第 2 框从同一无痕窗口的 accounts.google.com/robots.txt 导出。`;
+            const updated = this.store.setAuthStatus({
+              status: result.auth?.status || "logged_out",
+              notes: hint,
+            });
+            this.store.updateAccount({ lastError: hint });
+            result.auth = updated.auth;
+            result.account = updated.account;
+            result.state = this.store.getState();
+          }
         }
       }
 
@@ -1821,6 +2048,8 @@ export class FlowBrowserManager {
         hasFlowOsid,
         hasAccountsRefreshCookies,
         accountsRefreshCookieNames,
+        sessionRevokedByGoogle,
+        usedHeaderFormat,
         url: result.url,
         title: result.title,
         auth: result.auth,

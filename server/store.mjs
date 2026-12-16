@@ -316,6 +316,9 @@ function normalizeJob(raw) {
     referenceImagePaths: refs.referenceImagePaths,
     endFramePath,
     projectId: typeof raw.projectId === "string" ? raw.projectId : "",
+    workflowId: typeof raw.workflowId === "string" ? raw.workflowId.trim() : "",
+    workflowRunId: typeof raw.workflowRunId === "string" ? raw.workflowRunId.trim() : "",
+    nodeId: typeof raw.nodeId === "string" ? raw.nodeId.trim() : "",
     maxCredits:
       raw.maxCredits !== null &&
       raw.maxCredits !== undefined &&
@@ -771,6 +774,9 @@ export class FlowStore {
     referenceImagePaths,
     endFramePath,
     projectId,
+    workflowId,
+    workflowRunId,
+    nodeId,
     maxCredits,
     autoTranslatePrompt,
   }) {
@@ -831,6 +837,9 @@ export class FlowStore {
       projectId: projectId
         ? String(projectId).trim()
         : String(state.account?.activeProjectId || "").trim(),
+      workflowId: workflowId ? String(workflowId).trim() : "",
+      workflowRunId: workflowRunId ? String(workflowRunId).trim() : "",
+      nodeId: nodeId ? String(nodeId).trim() : "",
       maxCredits:
         maxCredits !== null &&
         maxCredits !== undefined &&
@@ -1316,7 +1325,7 @@ export class FlowStore {
     };
   }
 
-  _assertRecordedOutput(filePath) {
+  _assertRecordedOutput(filePath, { allowPathCheck } = {}) {
     if (typeof filePath !== "string" || !filePath.trim() || filePath.includes("\0")) {
       throw new FlowStoreError("ACCESS_DENIED", "Access denied: invalid file path");
     }
@@ -1351,7 +1360,16 @@ export class FlowStore {
         })
     );
 
-    if (!recorded) {
+    let allowed = recorded;
+    if (!allowed && typeof allowPathCheck === "function") {
+      try {
+        allowed = Boolean(allowPathCheck(target));
+      } catch {
+        allowed = false;
+      }
+    }
+
+    if (!allowed) {
       throw new FlowStoreError(
         "ACCESS_DENIED",
         "Access denied: file is not a recorded Flow output"
@@ -1383,8 +1401,9 @@ export class FlowStore {
           : {};
     const filePath = opts.path;
     const includeVideoDataUrl = Boolean(opts.includeVideoDataUrl);
+    const allowPathCheck = typeof opts.allowPathCheck === "function" ? opts.allowPathCheck : undefined;
 
-    const { target, realTarget, stat } = this._assertRecordedOutput(filePath);
+    const { target, realTarget, stat } = this._assertRecordedOutput(filePath, { allowPathCheck });
     const mimeType = guessMimeType(target);
     const filename = path.basename(target);
 
@@ -1454,8 +1473,8 @@ export class FlowStore {
     };
   }
 
-  saveMediaCopy({ sourcePath, targetPath } = {}) {
-    const { realTarget, stat } = this._assertRecordedOutput(sourcePath);
+  saveMediaCopy({ sourcePath, targetPath, allowPathCheck } = {}) {
+    const { realTarget, stat } = this._assertRecordedOutput(sourcePath, { allowPathCheck });
     const baseFilename = path.basename(realTarget);
 
     if (targetPath !== undefined && targetPath !== null && String(targetPath).trim() !== "") {

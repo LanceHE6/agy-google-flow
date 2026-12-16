@@ -10,16 +10,23 @@ import {
   Plus,
   RefreshCw,
   Settings2,
+  Sparkles,
+  Workflow,
   X,
 } from "lucide-react";
 import { cn } from "../../lib/cn";
 import { useI18n, type I18nKey } from "../../lib/i18n";
-import type { FilterView, StudioState, SyncProgress } from "../../lib/studio-types";
+import type { FilterView, StudioState, StudioView, SyncProgress } from "../../lib/studio-types";
+import type { WorkflowDefinition } from "../../lib/workflow-types";
 
 export interface SidebarProps {
   state: StudioState;
+  activeView: StudioView;
   activeFilter: FilterView;
   counts: { all: number; image: number; video: number; queue: number };
+  workflows: WorkflowDefinition[];
+  presets: WorkflowDefinition[];
+  activeWorkflowId: string;
   isNarrow: boolean;
   sidebarCollapsedWide: boolean;
   sidebarOpenNarrow: boolean;
@@ -28,6 +35,9 @@ export interface SidebarProps {
   syncProgress?: SyncProgress | null;
   onCloseNarrow: () => void;
   onSelectFilter: (filter: FilterView) => void;
+  onSelectWorkflow: (workflowId: string) => void;
+  onCreateWorkflow: () => void;
+  onOpenPresetsModal: () => void;
   onRefreshProjects: () => void;
   onOpenCreateProject: () => void;
   onSelectProject: (projectId: string) => void;
@@ -48,8 +58,12 @@ const NAV_ITEMS: Array<{
 
 export const Sidebar: React.FC<SidebarProps> = ({
   state,
+  activeView,
   activeFilter,
   counts,
+  workflows,
+  presets,
+  activeWorkflowId,
   isNarrow,
   sidebarCollapsedWide,
   sidebarOpenNarrow,
@@ -58,6 +72,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
   syncProgress,
   onCloseNarrow,
   onSelectFilter,
+  onSelectWorkflow,
+  onCreateWorkflow,
+  onOpenPresetsModal,
   onRefreshProjects,
   onOpenCreateProject,
   onSelectProject,
@@ -152,43 +169,145 @@ export const Sidebar: React.FC<SidebarProps> = ({
         aria-label={t("navLabel")}
         aria-hidden={isHidden ? "true" : "false"}
       >
-        <div className="sidebar-section">
-          <div className="sidebar-section-header">
-            <span className="sidebar-label">{t("library")}</span>
-            <button
-              className="sidebar-close-btn"
-              id="btn-close-sidebar"
-              type="button"
-              title={t("collapseSidebar")}
-              aria-label={t("collapseSidebar")}
-              onClick={onCloseNarrow}
-            >
-              <X size={15} strokeWidth={1.75} aria-hidden="true" />
-            </button>
-          </div>
-          <nav className="sidebar-nav" aria-label={t("mediaCategories")}>
-            {NAV_ITEMS.map(({ id, labelKey, Icon }) => {
-              const isActive = activeFilter === id;
-              return (
+        {activeView === "workflow" ? (
+          <div className="sidebar-section">
+            <div className="sidebar-section-header">
+              <span className="sidebar-label">{t("wfListTitle")}</span>
+              <div className="row" style={{ gap: 4 }}>
                 <button
-                  key={id}
-                  className={cn("sidebar-nav-item", isActive && "active")}
-                  id={`sidebar-filter-${id}`}
-                  data-filter={id}
+                  className="btn btn-xs btn-tinted"
+                  id="btn-sidebar-new-workflow"
                   type="button"
-                  aria-current={isActive ? "page" : undefined}
-                  onClick={() => onSelectFilter(id)}
+                  title={t("wfNew")}
+                  onClick={() => {
+                    onCreateWorkflow();
+                    if (isNarrow) onCloseNarrow();
+                  }}
                 >
-                  <span className="sidebar-nav-left">
-                    <Icon size={15} strokeWidth={1.75} aria-hidden="true" />
-                    <span>{t(labelKey)}</span>
-                  </span>
-                  <span className="sidebar-count">{counts[id]}</span>
+                  <Plus size={12} strokeWidth={1.75} aria-hidden="true" />
+                  <span>{t("wfNew")}</span>
                 </button>
-              );
-            })}
-          </nav>
-        </div>
+                <button
+                  className="sidebar-close-btn"
+                  id="btn-close-sidebar"
+                  type="button"
+                  title={t("collapseSidebar")}
+                  aria-label={t("collapseSidebar")}
+                  onClick={onCloseNarrow}
+                >
+                  <X size={15} strokeWidth={1.75} aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+
+            <nav className="sidebar-nav" aria-label={t("wfListTitle")}>
+              {workflows.length === 0 ? (
+                <div className="sidebar-empty-hint">{t("wfNoUserWorkflows")}</div>
+              ) : (
+                workflows.map((wf) => {
+                  const isActive = activeWorkflowId === wf.id;
+                  return (
+                    <button
+                      key={wf.id}
+                      className={cn("sidebar-nav-item", isActive && "active")}
+                      data-sidebar-workflow={wf.id}
+                      type="button"
+                      title={wf.name}
+                      onClick={() => {
+                        onSelectWorkflow(wf.id);
+                        if (isNarrow) onCloseNarrow();
+                      }}
+                    >
+                      <span className="sidebar-nav-left">
+                        <Workflow size={14} strokeWidth={1.75} aria-hidden="true" />
+                        <span className="sidebar-wf-name">{wf.name}</span>
+                      </span>
+                      <span className="sidebar-count">{wf.nodes.length}</span>
+                    </button>
+                  );
+                })
+              )}
+            </nav>
+
+            <div className="sidebar-section-header" style={{ marginTop: 8 }}>
+              <span className="sidebar-label">{t("wfPresetsTitle")}</span>
+              <button
+                className="btn btn-xs"
+                id="btn-sidebar-presets"
+                type="button"
+                onClick={() => {
+                  onOpenPresetsModal();
+                  if (isNarrow) onCloseNarrow();
+                }}
+              >
+                <Sparkles size={11} strokeWidth={1.75} aria-hidden="true" />
+                <span>{t("details")}</span>
+              </button>
+            </div>
+            <nav className="sidebar-nav" aria-label={t("wfPresetsTitle")}>
+              {presets.map((preset) => {
+                const isActive = activeWorkflowId === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    className={cn("sidebar-nav-item", isActive && "active")}
+                    data-sidebar-workflow={preset.id}
+                    type="button"
+                    title={preset.description || preset.name}
+                    onClick={() => {
+                      onSelectWorkflow(preset.id);
+                      if (isNarrow) onCloseNarrow();
+                    }}
+                  >
+                    <span className="sidebar-nav-left">
+                      <Sparkles size={13} strokeWidth={1.75} aria-hidden="true" />
+                      <span className="sidebar-wf-name">{preset.name}</span>
+                    </span>
+                    <span className="sidebar-count">{t("wfPresetBadge")}</span>
+                  </button>
+                );
+              })}
+            </nav>
+          </div>
+        ) : (
+          <div className="sidebar-section">
+            <div className="sidebar-section-header">
+              <span className="sidebar-label">{t("library")}</span>
+              <button
+                className="sidebar-close-btn"
+                id="btn-close-sidebar"
+                type="button"
+                title={t("collapseSidebar")}
+                aria-label={t("collapseSidebar")}
+                onClick={onCloseNarrow}
+              >
+                <X size={15} strokeWidth={1.75} aria-hidden="true" />
+              </button>
+            </div>
+            <nav className="sidebar-nav" aria-label={t("mediaCategories")}>
+              {NAV_ITEMS.map(({ id, labelKey, Icon }) => {
+                const isActive = activeFilter === id;
+                return (
+                  <button
+                    key={id}
+                    className={cn("sidebar-nav-item", isActive && "active")}
+                    id={`sidebar-filter-${id}`}
+                    data-filter={id}
+                    type="button"
+                    aria-current={isActive ? "page" : undefined}
+                    onClick={() => onSelectFilter(id)}
+                  >
+                    <span className="sidebar-nav-left">
+                      <Icon size={15} strokeWidth={1.75} aria-hidden="true" />
+                      <span>{t(labelKey)}</span>
+                    </span>
+                    <span className="sidebar-count">{counts[id]}</span>
+                  </button>
+                );
+              })}
+            </nav>
+          </div>
+        )}
 
         <div className="sidebar-footer">
           <div className="sidebar-meta-box">

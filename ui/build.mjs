@@ -1,10 +1,12 @@
 import fs from "node:fs";
 import path from "node:path";
+import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import * as esbuild from "esbuild";
 import { compile, optimize } from "@tailwindcss/node";
 import { Scanner } from "@tailwindcss/oxide";
 
+const require = createRequire(import.meta.url);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const distDir = path.join(__dirname, "dist");
 const srcDir = path.join(__dirname, "src");
@@ -22,9 +24,11 @@ const scanner = new Scanner({
 });
 const candidates = scanner.scan();
 
-// 2. Compile Tailwind v4 + tokens.css + app.css and minify
+// 2. Compile Tailwind v4 + tokens.css + app.css + @xyflow/react CSS and minify
 const appCssPath = path.join(srcDir, "styles", "app.css");
 const appCssSource = fs.readFileSync(appCssPath, "utf8");
+const xyflowCssPath = require.resolve("@xyflow/react/dist/style.css");
+const xyflowCssSource = fs.readFileSync(xyflowCssPath, "utf8");
 
 const compiled = await compile(appCssSource, {
   base: path.dirname(appCssPath),
@@ -32,11 +36,16 @@ const compiled = await compile(appCssSource, {
   onDependency: () => {},
 });
 
-const rawCss = compiled.build(candidates);
-const optimizedCss = optimize(rawCss, {
+const rawTailwindCss = compiled.build(candidates);
+const combinedCss = `${xyflowCssSource}\n${rawTailwindCss}`;
+const optimizedCss = optimize(combinedCss, {
   file: appCssPath,
   minify: true,
 });
+
+if (!optimizedCss.code.includes(".react-flow__") || !optimizedCss.code.includes("--xy-")) {
+  throw new Error("@xyflow/react CSS rules or --xy- custom properties were stripped during optimization");
+}
 
 // 3. Bundle React + TypeScript entrypoint with esbuild
 const entryPath = path.join(srcDir, "main.tsx");

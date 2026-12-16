@@ -8,6 +8,8 @@ import { z } from "zod";
 import { FlowStore, FlowStoreError, validateMediaInputPaths } from "./store.mjs";
 import { FlowBrowserManager, sanitizeErrorMessage } from "./browser.mjs";
 import { FlowJobRunner } from "./job-runner.mjs";
+import { FlowWorkflowStore } from "./workflow-store.mjs";
+import { FlowWorkflowRunner } from "./workflow-runner.mjs";
 import { applyPluginUpdate, checkPluginUpdate, getPluginInfo } from "./updater.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -50,12 +52,22 @@ const opts = parseArgs(process.argv.slice(2));
 const store = new FlowStore(opts.dataDir);
 const browserMgr = new FlowBrowserManager(store);
 const runner = new FlowJobRunner({ store, browserMgr });
+const workflowStore = new FlowWorkflowStore(opts.dataDir);
+const workflowRunner = new FlowWorkflowRunner({
+  store,
+  workflowStore,
+  jobRunner: runner,
+  browserMgr,
+});
 
 let shuttingDown = false;
 async function gracefulShutdown(exitCode = 0) {
   if (shuttingDown) return;
   shuttingDown = true;
   try {
+    await workflowRunner.shutdown().catch((err) => {
+      console.error("[google-flow] workflowRunner shutdown error:", err?.message || err);
+    });
     await runner.shutdown().catch((err) => {
       console.error("[google-flow] runner shutdown error:", err?.message || err);
     });
@@ -210,10 +222,18 @@ server.registerTool(
   {
     title: "Google Flow Studio",
     description:
-      "Open or refresh the Google Flow Studio interactive panel in the side pane. Call with empty arguments to launch or push updated state to the open panel.",
+      "Open or refresh the Google Flow Studio interactive panel in the side pane. Call with empty arguments to launch or push updated state to the open panel, or specify view/workflowId to switch to the workflow canvas.",
     inputSchema: {
       focusJobId: z.string().optional().describe("Optional job ID to highlight in the panel"),
       notice: z.string().optional().describe("Optional short status banner to display in the panel"),
+      view: z
+        .enum(["gallery", "workflow"])
+        .optional()
+        .describe("Optional Studio view to switch to (gallery or workflow)"),
+      workflowId: z
+        .string()
+        .optional()
+        .describe("Optional workflow ID to select when opening the workflow view"),
     },
     _meta: {
       ui: { resourceUri: APP_URI },
@@ -225,7 +245,7 @@ server.registerTool(
       },
     },
   },
-  wrapTool(async ({ focusJobId, notice }) => {
+  wrapTool(async ({ focusJobId, notice, view, workflowId }) => {
     const [state, pluginInfo] = await Promise.all([
       Promise.resolve(store.getState()),
       getPluginInfo(PLUGIN_ROOT),
@@ -239,6 +259,8 @@ server.registerTool(
         syncProgress: browserMgr.getSyncProgress(),
         focusJobId: focusJobId || null,
         notice: notice || null,
+        view: view || null,
+        workflowId: workflowId || null,
       },
     };
   })
@@ -499,6 +521,7 @@ server.registerTool(
     const preview = store.readRecordedMediaPreview({
       path: filePath,
       includeVideoDataUrl: Boolean(includeVideoDataUrl),
+      allowPathCheck: (p) => workflowStore.isRecordedWorkflowMedia(p),
     });
     return {
       content: [{ type: "text", text: preview.previewable ? "ok" : "not previewable" }],
@@ -916,7 +939,11 @@ server.registerTool(
     _meta: { ui: { visibility: ["app"] } },
   },
   wrapTool(async ({ sourcePath, targetPath }) => {
-    const res = store.saveMediaCopy({ sourcePath, targetPath });
+    const res = store.saveMediaCopy({
+      sourcePath,
+      targetPath,
+      allowPathCheck: (p) => workflowStore.isRecordedWorkflowMedia(p),
+    });
     return {
       content: [{ type: "text", text: `已保存副本至 ${res.savedPath}` }],
       structuredContent: res,
@@ -1346,6 +1373,415 @@ server.registerTool(
     return {
       content: [{ type: "text", text: res.message }],
       structuredContent: { ...res, pluginInfo },
+    };
+  })
+);
+
+async function awaitWorkflowRunResponse(initialRun, { wait, waitTimeoutMs } = {}) {
+  if (wait === false) {
+    return {
+      content: [
+        {
+          type: "text",
+          text: `已启动工作流运行 ${initialRun.id}（${initialRun.workflowName || initialRun.workflowId}，当前状态：${initialRun.status}）。`,
+        },
+      ],
+      structuredContent: {
+        ok: true,
+        timedOutWhileWaiting: false,
+        run: initialRun,
+      },
+    };
+  }
+
+  const timeoutMs =
+    waitTimeoutMs !== undefined
+      ? Math.max(100, Math.min(600000, Number(waitTimeoutMs)))
+      : 50000;
+
+  const waitRes = await workflowRunner.waitForRun(initialRun.id, timeoutMs);
+  const run = waitRes.run;
+
+  if (waitRes.timedOutWhileWaiting) {
+    return {
+      content: [
+        {
+          type: "text",
+          text: `工作流运行 ${run?.id || initialRun.id} 仍在后台执行中（状态：${run?.status || "running"}）。请调用 flow_get_workflow_run({ runId: "${run?.id || initialRun.id}" }) 继续轮询。`,
+        },
+      ],
+      structuredContent: {
+        ok: true,
+        timedOutWhileWaiting: true,
+        run,
+      },
+    };
+  }
+
+  if (!run) {
+    return errorEnvelope("NOT_FOUND", `工作流运行 ${initialRun.id} 不存在。`);
+  }
+
+  if (run.status === "waiting_input") {
+    const waitingNodeId = run.waitingNodeId;
+    const candidates = run.nodeStates?.[waitingNodeId]?.outputs?.candidates ?? [];
+    return {
+      content: [
+        {
+          type: "text",
+          text: `工作流运行 ${run.id} 已暂停等待选图（节点：${waitingNodeId}，共 ${candidates.length} 张候选图）。请调用 flow_resume_workflow_run({ runId: "${run.id}", selectedIndices: [...] }) 继续执行。`,
+        },
+      ],
+      structuredContent: {
+        ok: true,
+        timedOutWhileWaiting: false,
+        waitingForInput: true,
+        waitingNodeId,
+        candidates,
+        run,
+      },
+    };
+  }
+
+  if (run.status === "failed") {
+    return errorEnvelope(run.errorCode || "WORKFLOW_FAILED", run.error || "Workflow failed", {
+      run,
+    });
+  }
+
+  if (run.status === "cancelled") {
+    return {
+      content: [{ type: "text", text: `工作流运行 ${run.id} 已取消。` }],
+      structuredContent: {
+        ok: true,
+        cancelled: true,
+        timedOutWhileWaiting: false,
+        run,
+      },
+    };
+  }
+
+  return {
+    content: [
+      {
+        type: "text",
+        text: `工作流运行 ${run.id}（${run.workflowName || run.workflowId}）已完成。`,
+      },
+    ],
+    structuredContent: {
+      ok: true,
+      timedOutWhileWaiting: false,
+      run,
+    },
+  };
+}
+
+// 27. List built-in presets and user workflows
+server.registerTool(
+  "flow_list_workflows",
+  {
+    title: "List Google Flow workflows",
+    description: "Return built-in read-only workflow presets and saved user workflows.",
+    inputSchema: {},
+  },
+  wrapTool(async () => {
+    const { presets, workflows } = workflowStore.listWorkflows();
+    return {
+      content: [
+        {
+          type: "text",
+          text: `共有 ${presets.length} 个内置预设工作流与 ${workflows.length} 个自定义工作流。`,
+        },
+      ],
+      structuredContent: {
+        ok: true,
+        presets,
+        workflows,
+      },
+    };
+  })
+);
+
+// 28. Get workflow definition by ID
+server.registerTool(
+  "flow_get_workflow",
+  {
+    title: "Get Google Flow workflow",
+    description: "Fetch a built-in preset or user workflow definition by ID.",
+    inputSchema: {
+      id: z.string().min(1),
+    },
+  },
+  wrapTool(async ({ id }) => {
+    const workflow = workflowStore.getWorkflow(id);
+    if (!workflow) {
+      throw new FlowStoreError("NOT_FOUND", `工作流不存在: ${id}`);
+    }
+    return {
+      content: [
+        {
+          type: "text",
+          text: `工作流 ${workflow.name}（${workflow.id}），共 ${workflow.nodes.length} 个节点、${workflow.edges.length} 条连线。`,
+        },
+      ],
+      structuredContent: {
+        ok: true,
+        workflow,
+      },
+    };
+  })
+);
+
+// 29. Save or duplicate a user workflow (validates Zod + DAG)
+server.registerTool(
+  "flow_save_workflow",
+  {
+    title: "Save Google Flow workflow",
+    description:
+      "Create, update, or duplicate a creative node workflow after validating node schemas, port compatibility, and DAG acyclicity. Built-in presets are read-only and must be duplicated.",
+    inputSchema: {
+      id: z.string().optional().describe("Existing user workflow ID to update (omit to create new)"),
+      name: z.string().optional().describe("Workflow name (1-120 chars; optional when duplicateFromId is set)"),
+      description: z.string().optional(),
+      nodes: z.array(z.record(z.unknown())).optional().describe("Array of workflow nodes"),
+      edges: z.array(z.record(z.unknown())).optional().describe("Array of workflow edges"),
+      duplicateFromId: z
+        .string()
+        .optional()
+        .describe("Optional source workflow/preset ID to duplicate"),
+    },
+  },
+  wrapTool(async (args) => {
+    const workflow = workflowStore.saveWorkflow(args);
+    return {
+      content: [
+        {
+          type: "text",
+          text: `已保存工作流 ${workflow.name}（${workflow.id}），共 ${workflow.nodes.length} 个节点。`,
+        },
+      ],
+      structuredContent: {
+        ok: true,
+        workflow,
+      },
+    };
+  })
+);
+
+// 30. Delete a user workflow
+server.registerTool(
+  "flow_delete_workflow",
+  {
+    title: "Delete Google Flow workflow",
+    description: "Delete a saved user workflow by ID (built-in presets cannot be deleted).",
+    inputSchema: {
+      id: z.string().min(1),
+    },
+  },
+  wrapTool(async ({ id }) => {
+    const res = workflowStore.deleteWorkflow(id);
+    return {
+      content: [{ type: "text", text: `已删除工作流 ${res.id}。` }],
+      structuredContent: res,
+    };
+  })
+);
+
+// 31. Run a workflow (full / from_node / node)
+server.registerTool(
+  "flow_run_workflow",
+  {
+    title: "Run Google Flow workflow",
+    description:
+      "Execute a creative workflow (full graph, from_node, or single node) with cross-run caching, active project gallery sync, and optional wait/waitTimeoutMs.",
+    inputSchema: {
+      workflowId: z.string().min(1),
+      granularity: z.enum(["full", "from_node", "node"]).optional(),
+      startNodeId: z.string().optional(),
+      force: z.boolean().optional(),
+      reuseRunId: z.string().optional(),
+      projectId: z.string().optional(),
+      wait: z.boolean().optional(),
+      waitTimeoutMs: z.number().int().min(100).max(600000).optional(),
+    },
+  },
+  wrapTool(async (args) => {
+    const { run } = workflowRunner.startRun({
+      workflowId: args.workflowId,
+      granularity: args.granularity,
+      startNodeId: args.startNodeId,
+      force: args.force,
+      reuseRunId: args.reuseRunId,
+      projectId: args.projectId,
+    });
+    return awaitWorkflowRunResponse(run, {
+      wait: args.wait,
+      waitTimeoutMs: args.waitTimeoutMs,
+    });
+  })
+);
+
+// 32. Resume a paused (waiting_input) or failed/cancelled workflow run
+server.registerTool(
+  "flow_resume_workflow_run",
+  {
+    title: "Resume Google Flow workflow run",
+    description:
+      "Resume a workflow run paused at a picker node (supplying selectedIndices or selectedPaths) or retry from failed/cancelled nodes while reusing completed caches.",
+    inputSchema: {
+      runId: z.string().min(1),
+      nodeId: z.string().optional(),
+      selectedIndices: z.array(z.number().int().min(0)).optional(),
+      selectedPaths: z.array(z.string()).optional(),
+      force: z.boolean().optional(),
+      wait: z.boolean().optional(),
+      waitTimeoutMs: z.number().int().min(100).max(600000).optional(),
+    },
+  },
+  wrapTool(async (args) => {
+    const { run } = workflowRunner.resumeRun({
+      runId: args.runId,
+      nodeId: args.nodeId,
+      selectedIndices: args.selectedIndices,
+      selectedPaths: args.selectedPaths,
+      force: args.force,
+    });
+    return awaitWorkflowRunResponse(run, {
+      wait: args.wait,
+      waitTimeoutMs: args.waitTimeoutMs,
+    });
+  })
+);
+
+// 33. Get workflow run status & node states
+server.registerTool(
+  "flow_get_workflow_run",
+  {
+    title: "Get Google Flow workflow run",
+    description: "Fetch the latest status, nodeStates, outputs, and errors for a workflow runId.",
+    inputSchema: {
+      runId: z.string().min(1),
+    },
+  },
+  wrapTool(async ({ runId }) => {
+    const run = workflowStore.getRun(runId);
+    if (!run) {
+      throw new FlowStoreError("NOT_FOUND", `Workflow run not found: ${runId}`);
+    }
+    return {
+      content: [
+        {
+          type: "text",
+          text: `工作流运行 ${run.id}：状态=${run.status}${run.waitingNodeId ? `，等待节点=${run.waitingNodeId}` : ""}${run.error ? `，错误=${run.error}` : ""}`,
+        },
+      ],
+      structuredContent: {
+        ok: true,
+        run,
+      },
+    };
+  })
+);
+
+// 34. Cancel an active or waiting workflow run
+server.registerTool(
+  "flow_cancel_workflow_run",
+  {
+    title: "Cancel Google Flow workflow run",
+    description: "Cancel a running, queued, or waiting_input workflow run and any active generation job.",
+    inputSchema: {
+      runId: z.string().min(1),
+    },
+  },
+  wrapTool(async ({ runId }) => {
+    const res = workflowRunner.cancelRun(runId, "用户取消工作流运行");
+    return {
+      content: [
+        {
+          type: "text",
+          text: res.cancelled
+            ? `已取消工作流运行 ${runId}。`
+            : `工作流运行 ${runId} 当前已处于终态 (${res.run?.status})。`,
+        },
+      ],
+      structuredContent: {
+        ok: true,
+        ...res,
+      },
+    };
+  })
+);
+
+// 35. App-only: export sanitized workflow JSON
+server.registerTool(
+  "export_workflow",
+  {
+    title: "Export sanitized workflow JSON",
+    description:
+      "App-only tool to export a workflow definition as a sanitized google-flow-workflow JSON envelope.",
+    inputSchema: {
+      id: z.string().min(1),
+    },
+    _meta: { ui: { visibility: ["app"] } },
+  },
+  wrapTool(async ({ id }) => {
+    const exported = workflowStore.exportWorkflow(id);
+    return {
+      content: [{ type: "text", text: `已导出工作流 ${exported.workflow.name}` }],
+      structuredContent: {
+        ok: true,
+        ...exported,
+        exported,
+        jsonText: JSON.stringify(exported, null, 2),
+      },
+    };
+  })
+);
+
+// 36. App-only: import and validate workflow JSON
+server.registerTool(
+  "import_workflow",
+  {
+    title: "Import workflow JSON",
+    description:
+      "App-only tool to validate and import a google-flow-workflow JSON string into user workflows.",
+    inputSchema: {
+      jsonText: z.string().min(1),
+    },
+    _meta: { ui: { visibility: ["app"] } },
+  },
+  wrapTool(async ({ jsonText }) => {
+    const workflow = workflowStore.importWorkflow(jsonText);
+    return {
+      content: [{ type: "text", text: `已导入工作流 ${workflow.name}（${workflow.id}）` }],
+      structuredContent: {
+        ok: true,
+        workflow,
+      },
+    };
+  })
+);
+
+// 37. App-only: list recent workflow runs
+server.registerTool(
+  "list_workflow_runs",
+  {
+    title: "List recent workflow runs",
+    description: "App-only tool to list recent workflow execution runs for canvas status sync.",
+    inputSchema: {
+      workflowId: z.string().optional(),
+      limit: z.number().int().min(1).max(50).optional(),
+    },
+    _meta: { ui: { visibility: ["app"] } },
+  },
+  wrapTool(async ({ workflowId, limit } = {}) => {
+    const runs = workflowStore.listRuns({ workflowId, limit });
+    return {
+      content: [{ type: "text", text: `共 ${runs.length} 条运行记录` }],
+      structuredContent: {
+        ok: true,
+        runs,
+      },
     };
   })
 );

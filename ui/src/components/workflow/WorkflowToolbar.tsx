@@ -1,0 +1,490 @@
+import * as React from "react";
+import {
+  Braces,
+  CheckSquare,
+  Clapperboard,
+  Copy,
+  Download,
+  FilePlus2,
+  FolderOpen,
+  Images,
+  Loader2,
+  Map as MapIcon,
+  Maximize2,
+  MonitorPlay,
+  Play,
+  Plus,
+  Redo2,
+  RotateCcw,
+  Save,
+  Scissors,
+  Sparkles,
+  Square,
+  Trash2,
+  Type,
+  Undo2,
+  Upload,
+} from "lucide-react";
+import { cn } from "../../lib/cn";
+import { useI18n, type I18nKey } from "../../lib/i18n";
+import type {
+  WorkflowDefinition,
+  WorkflowNodeType,
+  WorkflowRun,
+} from "../../lib/workflow-types";
+
+export interface WorkflowToolbarProps {
+  workflows: WorkflowDefinition[];
+  presets: WorkflowDefinition[];
+  activeWorkflow: WorkflowDefinition;
+  activeRun: WorkflowRun | null;
+  isDirty: boolean;
+  busySave: boolean;
+  busyRun: boolean;
+  canUndo: boolean;
+  canRedo: boolean;
+  showMinimap: boolean;
+  onSelectWorkflow: (id: string) => void;
+  onChangeName: (name: string) => void;
+  onNewWorkflow: () => void;
+  onOpenPresetsModal: () => void;
+  onClonePreset: () => void;
+  onSaveWorkflow: () => void;
+  onDeleteWorkflow: () => void;
+  onAddNode: (type: WorkflowNodeType) => void;
+  onImportJson: (jsonText: string) => void;
+  onExportJson: () => void;
+  onRunFull: (force: boolean) => void;
+  onCancelRun: () => void;
+  onResumeRun: () => void;
+  onUndo: () => void;
+  onRedo: () => void;
+  onFitView: () => void;
+  onToggleMinimap: () => void;
+}
+
+const NODE_PALETTE: Array<{
+  type: WorkflowNodeType;
+  labelKey: I18nKey;
+  Icon: React.FC<{ size?: number; strokeWidth?: number }>;
+}> = [
+  { type: "prompt", labelKey: "wfNodePrompt", Icon: Type },
+  { type: "template", labelKey: "wfNodeTemplate", Icon: Braces },
+  { type: "media", labelKey: "wfNodeMedia", Icon: Images },
+  { type: "image_gen", labelKey: "wfNodeImageGen", Icon: Sparkles },
+  { type: "video_gen", labelKey: "wfNodeVideoGen", Icon: Clapperboard },
+  { type: "picker", labelKey: "wfNodePicker", Icon: CheckSquare },
+  { type: "frame_extract", labelKey: "wfNodeFrameExtract", Icon: Scissors },
+  { type: "output", labelKey: "wfNodeOutput", Icon: MonitorPlay },
+];
+
+function getRunStatusBadge(
+  run: WorkflowRun | null,
+  t: ReturnType<typeof useI18n>["t"]
+): { label: string; cls: string; spinning?: boolean } {
+  if (!run) {
+    return { label: t("wfStatusIdle"), cls: "badge-muted" };
+  }
+  switch (run.status) {
+    case "queued":
+      return { label: t("wfStatusQueued"), cls: "badge-muted", spinning: true };
+    case "running":
+      return { label: t("wfStatusRunning"), cls: "badge-accent", spinning: true };
+    case "waiting_input":
+      return { label: t("wfStatusWaitingInput"), cls: "badge-warn" };
+    case "completed":
+      return { label: t("wfStatusCompleted"), cls: "badge-ok" };
+    case "failed":
+      return { label: t("wfStatusFailed"), cls: "badge-err" };
+    case "cancelled":
+      return { label: t("wfStatusCancelled"), cls: "badge-warn" };
+    default:
+      return { label: t("wfStatusIdle"), cls: "badge-muted" };
+  }
+}
+
+export const WorkflowToolbar: React.FC<WorkflowToolbarProps> = ({
+  workflows,
+  presets,
+  activeWorkflow,
+  activeRun,
+  isDirty,
+  busySave,
+  busyRun,
+  canUndo,
+  canRedo,
+  showMinimap,
+  onSelectWorkflow,
+  onChangeName,
+  onNewWorkflow,
+  onOpenPresetsModal,
+  onClonePreset,
+  onSaveWorkflow,
+  onDeleteWorkflow,
+  onAddNode,
+  onImportJson,
+  onExportJson,
+  onRunFull,
+  onCancelRun,
+  onResumeRun,
+  onUndo,
+  onRedo,
+  onFitView,
+  onToggleMinimap,
+}) => {
+  const { t } = useI18n();
+  const [paletteOpen, setPaletteOpen] = React.useState(false);
+  const paletteWrapRef = React.useRef<HTMLDivElement | null>(null);
+
+  React.useEffect(() => {
+    if (!paletteOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (paletteWrapRef.current && !paletteWrapRef.current.contains(e.target as Node)) {
+        setPaletteOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    return () => document.removeEventListener("mousedown", onPointerDown);
+  }, [paletteOpen]);
+
+  const isPreset = Boolean(activeWorkflow.isPreset);
+  const isRunning = activeRun?.status === "running" || activeRun?.status === "queued";
+  const canResume =
+    !isRunning &&
+    (activeRun?.status === "failed" || activeRun?.status === "cancelled");
+  const statusBadge = getRunStatusBadge(activeRun, t);
+
+  return (
+    <div className="wf-toolbar" id="wf-toolbar" role="toolbar" aria-label={t("wfListTitle")}>
+      {/* Row 1: Workflow selection, name, CRUD & Run controls */}
+      <div className="wf-toolbar-row">
+        <div className="wf-toolbar-group">
+          <select
+            id="wf-selector"
+            className="wf-toolbar-select"
+            value={activeWorkflow.id || "__draft__"}
+            aria-label={t("wfSelectPlaceholder")}
+            onChange={(e) => {
+              const val = e.target.value;
+              if (val === "__draft__") {
+                onNewWorkflow();
+              } else {
+                onSelectWorkflow(val);
+              }
+            }}
+          >
+            {!activeWorkflow.id ? (
+              <option value="__draft__">{activeWorkflow.name || t("wfNewPromptName")}</option>
+            ) : null}
+            {workflows.length > 0 ? (
+              <optgroup label={t("wfUserBadge")}>
+                {workflows.map((wf) => (
+                  <option key={wf.id} value={wf.id}>
+                    {wf.name}
+                  </option>
+                ))}
+              </optgroup>
+            ) : null}
+            {presets.length > 0 ? (
+              <optgroup label={t("wfPresetsTitle")}>
+                {presets.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    [{t("wfPresetBadge")}] {p.name}
+                  </option>
+                ))}
+              </optgroup>
+            ) : null}
+          </select>
+
+          {!isPreset ? (
+            <input
+              id="wf-name-input"
+              className="wf-toolbar-name-input"
+              type="text"
+              value={activeWorkflow.name}
+              placeholder={t("wfNamePlaceholder")}
+              aria-label={t("wfNamePlaceholder")}
+              onChange={(e) => onChangeName(e.target.value)}
+            />
+          ) : (
+            <span className="badge badge-muted">{t("wfPresetBadge")}</span>
+          )}
+
+          <button
+            type="button"
+            className="btn btn-xs"
+            id="btn-wf-new"
+            title={t("wfNew")}
+            onClick={onNewWorkflow}
+          >
+            <FilePlus2 size={12} strokeWidth={1.85} aria-hidden="true" />
+            <span>{t("wfNew")}</span>
+          </button>
+
+          <button
+            type="button"
+            className="btn btn-xs"
+            id="btn-wf-presets"
+            title={t("wfPresetsBtn")}
+            onClick={onOpenPresetsModal}
+          >
+            <Sparkles size={12} strokeWidth={1.85} aria-hidden="true" />
+            <span>{t("wfPresetsBtn")}</span>
+          </button>
+
+          {isPreset ? (
+            <button
+              type="button"
+              className="btn btn-xs btn-tinted"
+              id="btn-wf-clone-preset"
+              disabled={busySave}
+              onClick={onClonePreset}
+            >
+              <Copy size={12} strokeWidth={1.85} aria-hidden="true" />
+              <span>{t("wfClonePreset")}</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              className={cn("btn btn-xs", isDirty ? "btn-primary" : "btn-tinted")}
+              id="btn-wf-save"
+              disabled={busySave}
+              onClick={onSaveWorkflow}
+            >
+              <Save size={12} strokeWidth={1.85} aria-hidden="true" />
+              <span>
+                {busySave
+                  ? t("wfSaving")
+                  : isDirty
+                    ? `${t("wfSave")} *`
+                    : t("wfSave")}
+              </span>
+            </button>
+          )}
+
+          {!isPreset && activeWorkflow.id ? (
+            <button
+              type="button"
+              className="btn btn-xs btn-danger"
+              id="btn-wf-delete"
+              title={t("wfDelete")}
+              aria-label={t("wfDelete")}
+              disabled={busySave || isRunning}
+              onClick={onDeleteWorkflow}
+            >
+              <Trash2 size={12} strokeWidth={1.85} aria-hidden="true" />
+            </button>
+          ) : null}
+        </div>
+
+        <div className="wf-toolbar-group wf-toolbar-right">
+          <span
+            className={cn("badge", statusBadge.cls)}
+            id="wf-run-status-badge"
+            data-run-status={activeRun?.status || "idle"}
+          >
+            {statusBadge.spinning ? (
+              <Loader2 size={11} strokeWidth={2} className="is-spinning" aria-hidden="true" />
+            ) : null}
+            <span>{statusBadge.label}</span>
+          </span>
+
+          {isRunning ? (
+            <button
+              type="button"
+              className="btn btn-xs btn-danger"
+              id="btn-wf-cancel"
+              onClick={onCancelRun}
+            >
+              <Square size={11} strokeWidth={2} aria-hidden="true" />
+              <span>{t("wfCancelRun")}</span>
+            </button>
+          ) : (
+            <>
+              <button
+                type="button"
+                className="btn btn-xs btn-primary"
+                id="btn-wf-run-full"
+                disabled={busyRun}
+                onClick={() => onRunFull(false)}
+              >
+                <Play size={11} strokeWidth={2.2} aria-hidden="true" />
+                <span>{t("wfRunFull")}</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn-xs"
+                id="btn-wf-force-rerun"
+                disabled={busyRun}
+                title={t("wfForceRerun")}
+                onClick={() => onRunFull(true)}
+              >
+                <RotateCcw size={11} strokeWidth={1.85} aria-hidden="true" />
+                <span>{t("wfForceRerun")}</span>
+              </button>
+              {canResume ? (
+                <button
+                  type="button"
+                  className="btn btn-xs btn-tinted"
+                  id="btn-wf-resume"
+                  disabled={busyRun}
+                  onClick={onResumeRun}
+                >
+                  <Play size={11} strokeWidth={2} aria-hidden="true" />
+                  <span>{t("wfResumeFailed")}</span>
+                </button>
+              ) : null}
+            </>
+          )}
+        </div>
+      </div>
+
+      {/* Row 2: Add Node palette, Import/Export, Undo/Redo, FitView/MiniMap */}
+      <div className="wf-toolbar-row wf-toolbar-row-sub">
+        <div className="wf-toolbar-group">
+          <div className="wf-palette-wrap" ref={paletteWrapRef}>
+            <button
+              type="button"
+              className={cn("btn btn-xs btn-tinted", paletteOpen && "active-toggle")}
+              id="btn-wf-add-node"
+              aria-expanded={paletteOpen}
+              aria-haspopup="menu"
+              onClick={() => setPaletteOpen((prev) => !prev)}
+            >
+              <Plus size={12} strokeWidth={2} aria-hidden="true" />
+              <span>{t("wfAddNode")}</span>
+            </button>
+
+            {paletteOpen ? (
+              <div className="wf-palette-menu" id="wf-node-palette-menu" role="menu">
+                {NODE_PALETTE.map(({ type, labelKey, Icon }) => (
+                  <button
+                    key={type}
+                    type="button"
+                    role="menuitem"
+                    className="wf-palette-item"
+                    data-add-node={type}
+                    onClick={() => {
+                      onAddNode(type);
+                      setPaletteOpen(false);
+                    }}
+                  >
+                    <Icon size={13} strokeWidth={1.85} aria-hidden="true" />
+                    <span>{t(labelKey)}</span>
+                  </button>
+                ))}
+              </div>
+            ) : null}
+          </div>
+
+          <div className="wf-quick-palette" aria-label={t("wfAddNode")}>
+            {NODE_PALETTE.map(({ type, labelKey, Icon }) => (
+              <button
+                key={type}
+                type="button"
+                className="wf-quick-node-chip"
+                data-quick-add-node={type}
+                title={t(labelKey)}
+                onClick={() => onAddNode(type)}
+              >
+                <Icon size={11} strokeWidth={1.85} aria-hidden="true" />
+                <span>{t(labelKey)}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="wf-toolbar-group wf-toolbar-right">
+          <label
+            htmlFor="wf-import-json-input"
+            className="btn btn-xs"
+            id="btn-wf-import"
+            title={t("wfImportJson")}
+          >
+            <Upload size={11} strokeWidth={1.85} aria-hidden="true" />
+            <span>{t("wfImportJson")}</span>
+          </label>
+          <input
+            id="wf-import-json-input"
+            className="hidden-file-input"
+            type="file"
+            accept=".json,application/json"
+            onChange={async (e) => {
+              const file = e.target.files?.[0];
+              e.target.value = "";
+              if (!file) return;
+              try {
+                const text = await file.text();
+                onImportJson(text);
+              } catch {
+                // ignore file read failure
+              }
+            }}
+          />
+          <button
+            type="button"
+            className="btn btn-xs"
+            id="btn-wf-export"
+            disabled={!activeWorkflow.id}
+            title={t("wfExportJson")}
+            onClick={onExportJson}
+          >
+            <Download size={11} strokeWidth={1.85} aria-hidden="true" />
+            <span>{t("wfExportJson")}</span>
+          </button>
+
+          <button
+            type="button"
+            className="btn btn-xs"
+            id="btn-wf-undo"
+            disabled={!canUndo}
+            title={t("wfUndo")}
+            aria-label={t("wfUndo")}
+            onClick={onUndo}
+          >
+            <Undo2 size={12} strokeWidth={1.85} aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            className="btn btn-xs"
+            id="btn-wf-redo"
+            disabled={!canRedo}
+            title={t("wfRedo")}
+            aria-label={t("wfRedo")}
+            onClick={onRedo}
+          >
+            <Redo2 size={12} strokeWidth={1.85} aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            className="btn btn-xs"
+            id="btn-wf-fit-view"
+            title={t("wfFitView")}
+            aria-label={t("wfFitView")}
+            onClick={onFitView}
+          >
+            <Maximize2 size={12} strokeWidth={1.85} aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            className={cn("btn btn-xs", showMinimap && "active-toggle")}
+            id="btn-wf-toggle-minimap"
+            title={t("wfToggleMinimap")}
+            aria-label={t("wfToggleMinimap")}
+            aria-pressed={showMinimap}
+            onClick={onToggleMinimap}
+          >
+            <MapIcon size={12} strokeWidth={1.85} aria-hidden="true" />
+          </button>
+        </div>
+      </div>
+
+      {isPreset ? (
+        <div className="wf-readonly-bar" id="wf-readonly-banner">
+          <FolderOpen size={13} strokeWidth={1.85} aria-hidden="true" />
+          <span>{t("wfReadonlyBanner")}</span>
+        </div>
+      ) : null}
+    </div>
+  );
+};

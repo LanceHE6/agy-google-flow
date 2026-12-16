@@ -1,6 +1,6 @@
 {
   "name": "google-flow-plugin",
-  "version": "1.0.6",
+  "version": "1.1.0-alpha.1",
   "private": true,
   "type": "module",
   "scripts": {
@@ -12,6 +12,7 @@
     "@modelcontextprotocol/ext-apps": "^1.0.0",
     "@modelcontextprotocol/sdk": "^1.27.0",
     "@paper-design/shaders-react": "^0.0.84",
+    "@xyflow/react": "^13.1.0",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "lucide-react": "^1.88.0",

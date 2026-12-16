@@ -34,6 +34,7 @@ export type ImageResolution = "1k" | "2k";
 export type VideoResolution = "360p" | "720p";
 export type UiLanguage = "zh-CN" | "en";
 export type BatchActionKind = "download" | "delete" | null;
+export type StudioView = "gallery" | "workflow";
 
 export interface SyncProgress {
   active: boolean;
@@ -95,6 +96,9 @@ export interface Job {
   referenceImagePaths?: string[];
   endFramePath?: string;
   projectId?: string;
+  workflowId?: string;
+  workflowRunId?: string;
+  nodeId?: string;
   maxCredits?: number | null;
   autoTranslatePrompt?: boolean;
   status: JobStatus;
@@ -188,6 +192,8 @@ export interface StudioState {
   outputDir: string;
   dataDir?: string;
   focusJobId?: string | null;
+  view?: StudioView;
+  workflowId?: string;
   notice?: StudioNotice;
 }
 

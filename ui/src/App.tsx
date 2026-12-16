@@ -56,11 +56,24 @@ import type {
   ResolvedAlert,
   SelectedMediaItem,
   StudioState,
+  StudioView,
   SyncProgress,
   ThinkingLevel,
   UiLanguage,
   VideoMode,
 } from "./lib/studio-types";
+import type {
+  WorkflowDefinition,
+  WorkflowEdge,
+  WorkflowNode,
+  WorkflowRun,
+} from "./lib/workflow-types";
+import {
+  createEmptyDraftWorkflow,
+  createWorkflowNode,
+  isVideoPath,
+  sanitizeWorkflowFilename,
+} from "./lib/workflow-utils";
 import {
   applyInitialHostContext,
   applyLiveHostContextChange,
@@ -69,10 +82,12 @@ import {
   toggleManualTheme,
   type ThemeMode,
 } from "./lib/theme";
+import { cn } from "./lib/cn";
 import { AmbientShader } from "./components/ui/ambient-shader";
 import { Topbar } from "./components/studio/Topbar";
 import { Sidebar } from "./components/studio/Sidebar";
 import { MainStage } from "./components/studio/MainStage";
+import { GalleryWorkflowBridgeContext } from "./components/studio/GalleryCard";
 import { ToastAlert } from "./components/studio/ToastAlert";
 import { ComposerDock } from "./components/studio/ComposerDock";
 import { AuthModal } from "./components/studio/AuthModal";
@@ -82,6 +97,9 @@ import { PromptModal } from "./components/studio/PromptModal";
 import { CreateProjectModal } from "./components/studio/CreateProjectModal";
 import { LightboxModal } from "./components/studio/LightboxModal";
 import { ConfirmModal } from "./components/studio/ConfirmModal";
+import { WorkflowWorkspace } from "./components/workflow/WorkflowWorkspace";
+import { WorkflowPresetsModal } from "./components/workflow/WorkflowPresetsModal";
+import { WorkflowGalleryPickerModal } from "./components/workflow/WorkflowGalleryPickerModal";
 
 const INITIAL_DIR_BROWSER: DirBrowserState = {
   open: false,
@@ -136,12 +154,26 @@ function mergeStudioState(prev: StudioState, incoming: Record<string, unknown>):
 export const App: React.FC = () => {
   const [theme, setTheme] = React.useState<ThemeMode>(() => initializePreConnectTheme());
   const [state, setState] = React.useState<StudioState>(DEFAULT_STUDIO_STATE);
+  const [activeView, setActiveView] = React.useState<StudioView>("gallery");
   const [activeFilter, setActiveFilter] = React.useState<FilterView>("all");
   const [isNarrow, setIsNarrow] = React.useState<boolean>(() =>
     typeof window !== "undefined" ? window.innerWidth < 768 : false
   );
   const [sidebarCollapsedWide, setSidebarCollapsedWide] = React.useState(false);
   const [sidebarOpenNarrow, setSidebarOpenNarrow] = React.useState(false);
+
+  const [workflows, setWorkflows] = React.useState<WorkflowDefinition[]>([]);
+  const [presets, setPresets] = React.useState<WorkflowDefinition[]>([]);
+  const [activeWorkflow, setActiveWorkflow] = React.useState<WorkflowDefinition>(() =>
+    createEmptyDraftWorkflow(loadInitialLanguage())
+  );
+  const [workflowRevision, setWorkflowRevision] = React.useState(0);
+  const [isWorkflowDirty, setIsWorkflowDirty] = React.useState(false);
+  const [activeWorkflowRun, setActiveWorkflowRun] = React.useState<WorkflowRun | null>(null);
+  const [busyWorkflowSave, setBusyWorkflowSave] = React.useState(false);
+  const [busyWorkflowRun, setBusyWorkflowRun] = React.useState(false);
+  const [presetsModalOpen, setPresetsModalOpen] = React.useState(false);
+  const [galleryPickerNodeId, setGalleryPickerNodeId] = React.useState<string | null>(null);
 
   const [showAuthDrawer, setShowAuthDrawer] = React.useState(false);
   const [showSettingsDrawer, setShowSettingsDrawer] = React.useState(false);
@@ -218,9 +250,18 @@ export const App: React.FC = () => {
   const knownJobStatusesRef = React.useRef<Map<string, string>>(new Map());
   const autoProjectSyncDoneRef = React.useRef(false);
   const syncPollTimerRef = React.useRef<ReturnType<typeof setInterval> | null>(null);
+  const workflowPollTimerRef = React.useRef<ReturnType<typeof setInterval> | null>(null);
   const toastTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const pollTimerRef = React.useRef<ReturnType<typeof setInterval> | null>(null);
   const promptInputRef = React.useRef<HTMLTextAreaElement | null>(null);
+  const workflowsRef = React.useRef(workflows);
+  workflowsRef.current = workflows;
+  const presetsRef = React.useRef(presets);
+  presetsRef.current = presets;
+  const activeWorkflowRef = React.useRef(activeWorkflow);
+  activeWorkflowRef.current = activeWorkflow;
+  const activeWorkflowRunRef = React.useRef(activeWorkflowRun);
+  activeWorkflowRunRef.current = activeWorkflowRun;
 
   const previewCacheRef = React.useRef(previewCache);
   previewCacheRef.current = previewCache;
@@ -251,12 +292,24 @@ export const App: React.FC = () => {
     }
   }, []);
 
+  const stopWorkflowPolling = React.useCallback(() => {
+    if (workflowPollTimerRef.current) {
+      clearInterval(workflowPollTimerRef.current);
+      workflowPollTimerRef.current = null;
+    }
+  }, []);
+
   const stopPolling = React.useCallback(() => {
     if (pollTimerRef.current) {
       clearInterval(pollTimerRef.current);
       pollTimerRef.current = null;
     }
   }, []);
+
+  const stopAllPolling = React.useCallback(() => {
+    stopPolling();
+    stopWorkflowPolling();
+  }, [stopPolling, stopWorkflowPolling]);
 
   const runPreviewWorker = React.useCallback(async () => {
     const app = appRef.current;
@@ -352,6 +405,28 @@ export const App: React.FC = () => {
     [enqueuePreviewPath, pumpPreviewWorkers]
   );
 
+  const loadLatestRunForWorkflow = React.useCallback(async (workflowId: string) => {
+    const app = appRef.current;
+    if (!app || !workflowId) {
+      setActiveWorkflowRun(null);
+      return;
+    }
+    try {
+      const res = await callServerTool<{ runs?: WorkflowRun[] }>(
+        app,
+        "list_workflow_runs",
+        { workflowId, limit: 1 }
+      );
+      if (res.ok && Array.isArray(res.data?.runs) && res.data.runs.length > 0) {
+        setActiveWorkflowRun(res.data.runs[0]);
+      } else {
+        setActiveWorkflowRun(null);
+      }
+    } catch {
+      // ignore optional workflow run fetch errors
+    }
+  }, []);
+
   const applyIncomingState = React.useCallback(
     (incoming: Record<string, unknown>) => {
       if (!incoming || typeof incoming !== "object") return;
@@ -413,6 +488,39 @@ export const App: React.FC = () => {
         }
       }
 
+      // Switch view / active workflow ONLY when explicitly pushed (e.g. open_studio),
+      // never during background get_state polling.
+      if (raw.view === "gallery" || raw.view === "workflow") {
+        setActiveView(raw.view);
+      }
+      if (typeof raw.workflowId === "string" && raw.workflowId.trim()) {
+        const targetWfId = raw.workflowId.trim();
+        const found =
+          workflowsRef.current.find((w) => w.id === targetWfId) ||
+          presetsRef.current.find((p) => p.id === targetWfId);
+        if (found) {
+          setActiveWorkflow(structuredClone(found));
+          setWorkflowRevision((r) => r + 1);
+          setIsWorkflowDirty(false);
+          loadLatestRunForWorkflow(targetWfId);
+        } else if (appRef.current) {
+          callServerTool<{ workflow?: WorkflowDefinition }>(
+            appRef.current,
+            "flow_get_workflow",
+            { id: targetWfId }
+          )
+            .then((res) => {
+              if (res.ok && res.data?.workflow) {
+                setActiveWorkflow(res.data.workflow);
+                setWorkflowRevision((r) => r + 1);
+                setIsWorkflowDirty(false);
+                loadLatestRunForWorkflow(res.data.workflow.id || targetWfId);
+              }
+            })
+            .catch(() => {});
+        }
+      }
+
       if (!authDrawerToggledByUserRef.current) {
         setShowAuthDrawer(nextState.auth?.status !== "logged_in");
       } else if (
@@ -466,7 +574,7 @@ export const App: React.FC = () => {
 
       loadMissingImagePreviews(nextState.jobs || []);
     },
-    [loadMissingImagePreviews, setBanner]
+    [loadLatestRunForWorkflow, loadMissingImagePreviews, setBanner]
   );
 
   const refreshState = React.useCallback(
@@ -520,6 +628,37 @@ export const App: React.FC = () => {
     }
   }, []);
 
+  const loadWorkflows = React.useCallback(
+    async ({ selectFirstIfEmpty = false }: { selectFirstIfEmpty?: boolean } = {}) => {
+      const app = appRef.current;
+      if (!app) return;
+      try {
+        const res = await callServerTool<{
+          presets?: WorkflowDefinition[];
+          workflows?: WorkflowDefinition[];
+        }>(app, "flow_list_workflows", {});
+        if (!res.ok || !res.data) return;
+        const nextPresets = Array.isArray(res.data.presets) ? res.data.presets : [];
+        const nextWorkflows = Array.isArray(res.data.workflows) ? res.data.workflows : [];
+        setPresets(nextPresets);
+        setWorkflows(nextWorkflows);
+
+        if (selectFirstIfEmpty && !activeWorkflowRef.current?.id) {
+          const initial = nextWorkflows[0] || nextPresets[0] || null;
+          if (initial) {
+            setActiveWorkflow(structuredClone(initial));
+            setWorkflowRevision((r) => r + 1);
+            setIsWorkflowDirty(false);
+            loadLatestRunForWorkflow(initial.id);
+          }
+        }
+      } catch {
+        // Optional if server does not expose workflow tools
+      }
+    },
+    [loadLatestRunForWorkflow]
+  );
+
   // Theme listener & viewport resize listener
   React.useEffect(() => {
     const unsub = subscribeThemeChange(setTheme);
@@ -530,17 +669,17 @@ export const App: React.FC = () => {
       }
     };
     window.addEventListener("resize", onResize);
-    window.addEventListener("beforeunload", stopPolling);
+    window.addEventListener("beforeunload", stopAllPolling);
     return () => {
       unsub();
       window.removeEventListener("resize", onResize);
-      window.removeEventListener("beforeunload", stopPolling);
-      stopPolling();
+      window.removeEventListener("beforeunload", stopAllPolling);
+      stopAllPolling();
       if (toastTimerRef.current) {
         clearTimeout(toastTimerRef.current);
       }
     };
-  }, [stopPolling]);
+  }, [stopAllPolling]);
 
   // Connect MCP App once on mount
   React.useEffect(() => {
@@ -558,7 +697,7 @@ export const App: React.FC = () => {
       applyLiveHostContextChange(ctx);
     };
     app.onteardown = async () => {
-      stopPolling();
+      stopAllPolling();
       return {};
     };
 
@@ -572,6 +711,7 @@ export const App: React.FC = () => {
         applyInitialHostContext(ctx);
         await refreshState({ silent: true });
         await loadModelsList();
+        await loadWorkflows({ selectFirstIfEmpty: true });
       } catch (err) {
         if (mounted) {
           setBanner(
@@ -584,9 +724,9 @@ export const App: React.FC = () => {
 
     return () => {
       mounted = false;
-      stopPolling();
+      stopAllPolling();
     };
-  }, [applyIncomingState, loadModelsList, refreshState, setBanner, stopPolling]);
+  }, [applyIncomingState, loadModelsList, loadWorkflows, refreshState, setBanner, stopAllPolling]);
 
   // 2s Active queue polling
   const activeJobsPresent = hasActiveJobs(state.jobs);
@@ -677,10 +817,18 @@ export const App: React.FC = () => {
       if (res.data) {
         applyIncomingState(res.data);
       }
-      setBanner(
-        `已同步账号状态与积分（${formatCredits(stateRef.current.account?.credits)}）。`,
-        "info"
-      );
+      const nextAuth = stateRef.current.auth;
+      if (nextAuth?.status === "logged_in") {
+        setBanner(
+          `已同步账号状态与积分（${formatCredits(stateRef.current.account?.credits)}）。`,
+          "info"
+        );
+      } else {
+        setBanner(
+          nextAuth?.notes || "当前会话未登录或已过期，请重新登录或导入最新 Cookie。",
+          "warn"
+        );
+      }
     } catch (err) {
       setBusyCredits(false);
       setBanner(
@@ -1564,6 +1712,8 @@ export const App: React.FC = () => {
         const res = await callServerTool<{
           importedCount?: number;
           hasAccountsRefreshCookies?: boolean;
+          sessionRevokedByGoogle?: boolean;
+          usedHeaderFormat?: boolean;
           auth?: StudioState["auth"];
           state?: Record<string, unknown>;
         }>(app, "browser_import_cookies", {
@@ -1592,19 +1742,24 @@ export const App: React.FC = () => {
             : accountsCookiesText
               ? "（警告：第 2 框未检测到 LSID / __Host-1PLSID，可能误导出自 myaccount.google.com，短期 Cookie 约 1-2 小时后会过期）"
               : "（未包含 accounts.google.com 续期 Cookie，短期会话可能很快过期）";
+          const headerWarn = payload.usedHeaderFormat
+            ? "；提示：建议改用完整 JSON 格式导入以保留 Cookie 属性"
+            : "";
           setBanner(
             `会话验证通过，已导入 ${payload.importedCount || 0} 条 Cookie${
               payload.auth.accountHint ? `（${payload.auth.accountHint}）` : ""
-            }${refreshNote}`,
-            payload.hasAccountsRefreshCookies ? "ok" : "warn"
+            }${refreshNote}${headerWarn}`,
+            payload.hasAccountsRefreshCookies && !payload.usedHeaderFormat ? "ok" : "warn"
           );
         } else {
           setShowAuthDrawer(true);
           setBanner(
-            `已导入 ${payload?.importedCount || 0} 条 Cookie，但尚未通过验证：${
-              payload?.auth?.notes || "请确认 Cookie 包含完整 .google.com 会话后重试。"
-            }`,
-            "warn"
+            payload?.sessionRevokedByGoogle
+              ? payload?.auth?.notes || "导入的 Cookie 已被 Google 服务端吊销，请更换导出方式或使用独立窗口登录。"
+              : `已导入 ${payload?.importedCount || 0} 条 Cookie，但尚未通过验证：${
+                  payload?.auth?.notes || "请确认 Cookie 包含完整 .google.com 会话后重试。"
+                }`,
+            payload?.sessionRevokedByGoogle ? "err" : "warn"
           );
         }
       } catch (err) {
@@ -2282,6 +2437,630 @@ export const App: React.FC = () => {
     [promptModalJobId, state.jobs]
   );
 
+  // Workflow Run Polling (active when run is queued/running)
+  const activeRunId = activeWorkflowRun?.id || "";
+  const activeRunStatus = activeWorkflowRun?.status || "";
+  React.useEffect(() => {
+    if (!activeRunId || (activeRunStatus !== "queued" && activeRunStatus !== "running")) {
+      stopWorkflowPolling();
+      return;
+    }
+    if (workflowPollTimerRef.current) return;
+    workflowPollTimerRef.current = setInterval(async () => {
+      const app = appRef.current;
+      if (!app) return;
+      try {
+        const res = await callServerTool<{ run?: WorkflowRun }>(
+          app,
+          "flow_get_workflow_run",
+          { runId: activeRunId }
+        );
+        if (!res.ok || !res.data?.run) return;
+        const nextRun = res.data.run;
+        setActiveWorkflowRun(nextRun);
+        if (nextRun.status !== "queued" && nextRun.status !== "running") {
+          stopWorkflowPolling();
+          if (nextRun.status === "completed") {
+            setBanner(
+              language === "en"
+                ? `Workflow "${nextRun.workflowName || nextRun.workflowId}" completed.`
+                : `工作流「${nextRun.workflowName || nextRun.workflowId}」执行完成。`,
+              "ok"
+            );
+            refreshState({ silent: true });
+          } else if (nextRun.status === "waiting_input") {
+            setBanner(
+              language === "en"
+                ? "Workflow paused at Picker node — select images and click Continue."
+                : "工作流已暂停在选图节点，请点选图片后点击「确认继续」。",
+              "warn"
+            );
+          } else if (nextRun.status === "failed") {
+            setBanner(
+              language === "en"
+                ? `Workflow failed: ${nextRun.error || "Check node details"}`
+                : `工作流执行失败：${nextRun.error || "请查看节点详情"}`,
+              "err"
+            );
+            refreshState({ silent: true });
+          } else if (nextRun.status === "cancelled") {
+            setBanner(
+              language === "en" ? "Workflow run cancelled." : "工作流运行已取消。",
+              "warn"
+            );
+            refreshState({ silent: true });
+          }
+        }
+      } catch {
+        // ignore transient poll failure
+      }
+    }, 2000);
+
+    return () => {
+      stopWorkflowPolling();
+    };
+  }, [activeRunId, activeRunStatus, language, refreshState, setBanner, stopWorkflowPolling]);
+
+  // Workflow CRUD & Execution Handlers
+  const handleSelectWorkflow = React.useCallback(
+    (workflowId: string) => {
+      const found =
+        workflowsRef.current.find((w) => w.id === workflowId) ||
+        presetsRef.current.find((p) => p.id === workflowId);
+      if (!found) return;
+      setActiveWorkflow(structuredClone(found));
+      setWorkflowRevision((r) => r + 1);
+      setIsWorkflowDirty(false);
+      loadLatestRunForWorkflow(found.id);
+    },
+    [loadLatestRunForWorkflow]
+  );
+
+  const handleNewWorkflow = React.useCallback(() => {
+    const fresh = createEmptyDraftWorkflow(language);
+    setActiveWorkflow(fresh);
+    setWorkflowRevision((r) => r + 1);
+    setIsWorkflowDirty(true);
+    setActiveWorkflowRun(null);
+  }, [language]);
+
+  const handleChangeWorkflowGraph = React.useCallback(
+    (nodes: WorkflowNode[], edges: WorkflowEdge[]) => {
+      setActiveWorkflow((prev) => {
+        if (prev.isPreset) {
+          return {
+            ...prev,
+            id: "",
+            name: `${prev.name} (${language === "en" ? "Copy" : "副本"})`,
+            isPreset: false,
+            nodes,
+            edges,
+          };
+        }
+        return { ...prev, nodes, edges };
+      });
+      setIsWorkflowDirty(true);
+    },
+    [language]
+  );
+
+  const handleChangeWorkflowName = React.useCallback(
+    (name: string) => {
+      setActiveWorkflow((prev) => {
+        if (prev.isPreset) {
+          return {
+            ...prev,
+            id: "",
+            isPreset: false,
+            name,
+          };
+        }
+        return { ...prev, name };
+      });
+      setIsWorkflowDirty(true);
+    },
+    []
+  );
+
+  const handleSaveWorkflowInternal = React.useCallback(
+    async (overrideWf?: WorkflowDefinition): Promise<WorkflowDefinition | null> => {
+      const app = appRef.current;
+      if (!app) return null;
+      const target = overrideWf || activeWorkflowRef.current;
+      if (target.isPreset) return target;
+      const cleanName = String(target.name || "").trim() || (language === "en" ? "Untitled Workflow" : "未命名工作流");
+      setBusyWorkflowSave(true);
+      try {
+        const res = await callServerTool<{ workflow?: WorkflowDefinition }>(
+          app,
+          "flow_save_workflow",
+          {
+            ...(target.id ? { id: target.id } : {}),
+            name: cleanName,
+            description: target.description || "",
+            nodes: target.nodes,
+            edges: target.edges,
+          }
+        );
+        if (!res.ok || !res.data?.workflow) {
+          setBanner(
+            `${language === "en" ? "Failed to save workflow: " : "保存工作流失败："}${extractToolError(res.raw, "未知错误")}`,
+            "err"
+          );
+          return null;
+        }
+        const saved = res.data.workflow;
+        setActiveWorkflow(structuredClone(saved));
+        setIsWorkflowDirty(false);
+        await loadWorkflows();
+        setBanner(
+          language === "en" ? `Workflow "${saved.name}" saved.` : `工作流「${saved.name}」已保存。`,
+          "ok"
+        );
+        return saved;
+      } catch (err) {
+        setBanner(
+          `${language === "en" ? "Failed to save workflow: " : "保存工作流失败："}${err instanceof Error ? err.message : String(err)}`,
+          "err"
+        );
+        return null;
+      } finally {
+        setBusyWorkflowSave(false);
+      }
+    },
+    [language, loadWorkflows, setBanner]
+  );
+
+  const handleClonePreset = React.useCallback(
+    async (presetId?: string) => {
+      const app = appRef.current;
+      if (!app) return;
+      const sourceId = presetId || activeWorkflowRef.current.id;
+      const sourcePreset =
+        presetsRef.current.find((p) => p.id === sourceId) || activeWorkflowRef.current;
+      if (!sourcePreset) return;
+      setBusyWorkflowSave(true);
+      try {
+        const res = await callServerTool<{ workflow?: WorkflowDefinition }>(
+          app,
+          "flow_save_workflow",
+          {
+            duplicateFromId: sourcePreset.id,
+            name: `${sourcePreset.name} (${language === "en" ? "Copy" : "副本"})`,
+            description: sourcePreset.description || "",
+            nodes: sourcePreset.nodes,
+            edges: sourcePreset.edges,
+          }
+        );
+        if (!res.ok || !res.data?.workflow) {
+          setBanner(
+            `${language === "en" ? "Failed to clone preset: " : "复制预设失败："}${extractToolError(res.raw, "未知错误")}`,
+            "err"
+          );
+          return;
+        }
+        const cloned = res.data.workflow;
+        await loadWorkflows();
+        setActiveWorkflow(structuredClone(cloned));
+        setWorkflowRevision((r) => r + 1);
+        setIsWorkflowDirty(false);
+        setActiveWorkflowRun(null);
+        setBanner(
+          language === "en"
+            ? `Cloned preset to "${cloned.name}".`
+            : `已将预设复制为可编辑工作流「${cloned.name}」。`,
+          "ok"
+        );
+      } catch (err) {
+        setBanner(
+          `${language === "en" ? "Failed to clone preset: " : "复制预设失败："}${err instanceof Error ? err.message : String(err)}`,
+          "err"
+        );
+      } finally {
+        setBusyWorkflowSave(false);
+      }
+    },
+    [language, loadWorkflows, setBanner]
+  );
+
+  const handleDeleteActiveWorkflow = React.useCallback(() => {
+    const cur = activeWorkflowRef.current;
+    if (!cur.id || cur.isPreset) return;
+    setConfirmModal({
+      title: language === "en" ? "Delete Workflow" : "删除工作流确认",
+      message:
+        language === "en"
+          ? `Delete workflow "${cur.name}"? This cannot be undone.`
+          : `确定要删除工作流「${cur.name}」吗？此操作不可撤销。`,
+      confirmText: language === "en" ? "Delete" : "确认删除",
+      onConfirm: async () => {
+        const app = appRef.current;
+        if (!app) return;
+        try {
+          const res = await callServerTool(app, "flow_delete_workflow", { id: cur.id });
+          if (!res.ok) {
+            setBanner(
+              `${language === "en" ? "Delete failed: " : "删除失败："}${extractToolError(res.raw, "未知错误")}`,
+              "err"
+            );
+            return;
+          }
+          await loadWorkflows();
+          const next =
+            workflowsRef.current.find((w) => w.id !== cur.id) ||
+            presetsRef.current[0] ||
+            createEmptyDraftWorkflow(language);
+          setActiveWorkflow(structuredClone(next));
+          setWorkflowRevision((r) => r + 1);
+          setIsWorkflowDirty(false);
+          setActiveWorkflowRun(null);
+          setBanner(
+            language === "en" ? "Workflow deleted." : "已删除工作流。",
+            "info"
+          );
+        } catch (err) {
+          setBanner(
+            `${language === "en" ? "Delete failed: " : "删除失败："}${err instanceof Error ? err.message : String(err)}`,
+            "err"
+          );
+        }
+      },
+    });
+  }, [language, loadWorkflows, setBanner]);
+
+  const handleImportWorkflowJson = React.useCallback(
+    async (jsonText: string) => {
+      const app = appRef.current;
+      if (!app || !jsonText.trim()) return;
+      try {
+        const res = await callServerTool<{ workflow?: WorkflowDefinition }>(
+          app,
+          "import_workflow",
+          { jsonText }
+        );
+        if (!res.ok || !res.data?.workflow) {
+          setBanner(
+            `${language === "en" ? "Import failed: " : "导入工作流失败："}${extractToolError(res.raw, "JSON 格式无效")}`,
+            "err"
+          );
+          return;
+        }
+        const imported = res.data.workflow;
+        await loadWorkflows();
+        setActiveWorkflow(structuredClone(imported));
+        setWorkflowRevision((r) => r + 1);
+        setIsWorkflowDirty(false);
+        setActiveWorkflowRun(null);
+        setBanner(
+          language === "en"
+            ? `Imported workflow "${imported.name}".`
+            : `已导入工作流「${imported.name}」。`,
+          "ok"
+        );
+      } catch (err) {
+        setBanner(
+          `${language === "en" ? "Import failed: " : "导入工作流失败："}${err instanceof Error ? err.message : String(err)}`,
+          "err"
+        );
+      }
+    },
+    [language, loadWorkflows, setBanner]
+  );
+
+  const handleExportWorkflowJson = React.useCallback(async () => {
+    const app = appRef.current;
+    const cur = activeWorkflowRef.current;
+    if (!app || !cur.id) return;
+    try {
+      const res = await callServerTool<{
+        jsonText?: string;
+        exported?: Record<string, unknown>;
+        exportData?: Record<string, unknown>;
+      }>(
+        app,
+        "export_workflow",
+        { id: cur.id }
+      );
+      if (!res.ok || !res.data) {
+        setBanner(
+          `${language === "en" ? "Export failed: " : "导出工作流失败："}${extractToolError(res.raw, "未知错误")}`,
+          "err"
+        );
+        return;
+      }
+      const jsonStr =
+        typeof res.data.jsonText === "string"
+          ? res.data.jsonText
+          : JSON.stringify(res.data.exported || res.data.exportData || res.data, null, 2);
+      const blob = new Blob([jsonStr], { type: "application/json;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = sanitizeWorkflowFilename(cur.name);
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+      setBanner(
+        language === "en" ? "Exported workflow JSON." : "已导出脱敏工作流 JSON。",
+        "ok"
+      );
+    } catch (err) {
+      setBanner(
+        `${language === "en" ? "Export failed: " : "导出工作流失败："}${err instanceof Error ? err.message : String(err)}`,
+        "err"
+      );
+    }
+  }, [language, setBanner]);
+
+  const handleRunWorkflow = React.useCallback(
+    async ({
+      granularity,
+      startNodeId,
+      force = false,
+    }: {
+      granularity: "full" | "from_node" | "node";
+      startNodeId?: string;
+      force?: boolean;
+    }) => {
+      const app = appRef.current;
+      if (!app || busyWorkflowRun) return;
+      let targetWf = activeWorkflowRef.current;
+      if (!targetWf.isPreset && (!targetWf.id || isWorkflowDirty)) {
+        const saved = await handleSaveWorkflowInternal(targetWf);
+        if (!saved) return;
+        targetWf = saved;
+      }
+      if (!targetWf.id) return;
+
+      setBusyWorkflowRun(true);
+      try {
+        const args: Record<string, unknown> = {
+          workflowId: targetWf.id,
+          granularity,
+          force,
+          wait: false,
+        };
+        if (startNodeId) args.startNodeId = startNodeId;
+        if (stateRef.current.account?.activeProjectId) {
+          args.projectId = stateRef.current.account.activeProjectId;
+        }
+        const res = await callServerTool<{ run?: WorkflowRun }>(
+          app,
+          "flow_run_workflow",
+          args
+        );
+        if (!res.ok || !res.data?.run) {
+          setBanner(
+            `${language === "en" ? "Failed to run workflow: " : "启动工作流失败："}${extractToolError(res.raw, "未知错误")}`,
+            "err"
+          );
+          return;
+        }
+        setActiveWorkflowRun(res.data.run);
+        setBanner(
+          language === "en" ? "Workflow execution started…" : "工作流已开始执行…",
+          "info"
+        );
+      } catch (err) {
+        setBanner(
+          `${language === "en" ? "Failed to run workflow: " : "启动工作流失败："}${err instanceof Error ? err.message : String(err)}`,
+          "err"
+        );
+      } finally {
+        setBusyWorkflowRun(false);
+      }
+    },
+    [busyWorkflowRun, handleSaveWorkflowInternal, isWorkflowDirty, language, setBanner]
+  );
+
+  const handleResumeWorkflowRun = React.useCallback(
+    async (nodeId?: string, selectedIndices?: number[], selectedPaths?: string[]) => {
+      const app = appRef.current;
+      const run = activeWorkflowRunRef.current;
+      if (!app || !run || busyWorkflowRun) return;
+      setBusyWorkflowRun(true);
+      try {
+        const args: Record<string, unknown> = {
+          runId: run.id,
+          wait: false,
+        };
+        if (nodeId) args.nodeId = nodeId;
+        if (selectedIndices) args.selectedIndices = selectedIndices;
+        if (selectedPaths) args.selectedPaths = selectedPaths;
+
+        const res = await callServerTool<{ run?: WorkflowRun }>(
+          app,
+          "flow_resume_workflow_run",
+          args
+        );
+        if (!res.ok || !res.data?.run) {
+          setBanner(
+            `${language === "en" ? "Resume failed: " : "继续执行失败："}${extractToolError(res.raw, "未知错误")}`,
+            "err"
+          );
+          return;
+        }
+        setActiveWorkflowRun(res.data.run);
+        setBanner(
+          language === "en" ? "Workflow resumed…" : "已恢复执行工作流…",
+          "info"
+        );
+      } catch (err) {
+        setBanner(
+          `${language === "en" ? "Resume failed: " : "继续执行失败："}${err instanceof Error ? err.message : String(err)}`,
+          "err"
+        );
+      } finally {
+        setBusyWorkflowRun(false);
+      }
+    },
+    [busyWorkflowRun, language, setBanner]
+  );
+
+  const handleCancelWorkflowRun = React.useCallback(async () => {
+    const app = appRef.current;
+    const run = activeWorkflowRunRef.current;
+    if (!app || !run) return;
+    try {
+      const res = await callServerTool<{ run?: WorkflowRun }>(
+        app,
+        "flow_cancel_workflow_run",
+        { runId: run.id }
+      );
+      if (!res.ok) {
+        setBanner(
+          `${language === "en" ? "Cancel failed: " : "取消失败："}${extractToolError(res.raw, "未知错误")}`,
+          "err"
+        );
+        return;
+      }
+      if (res.data?.run) {
+        setActiveWorkflowRun(res.data.run);
+      }
+      stopWorkflowPolling();
+      setBanner(
+        language === "en" ? "Workflow cancellation requested." : "已请求停止工作流。",
+        "warn"
+      );
+    } catch (err) {
+      setBanner(
+        `${language === "en" ? "Cancel failed: " : "取消失败："}${err instanceof Error ? err.message : String(err)}`,
+        "err"
+      );
+    }
+  }, [language, setBanner, stopWorkflowPolling]);
+
+  const handleUploadMediaToWorkflowNode = React.useCallback(
+    async (nodeId: string, file: File) => {
+      const app = appRef.current;
+      if (!app || !file || busyUpload) return;
+      if (file.size > MAX_UPLOAD_BYTES) {
+        setBanner(
+          `文件「${file.name}」超过 10 MiB 大小限制，请选择更小的图片。`,
+          "err"
+        );
+        return;
+      }
+      setBusyUpload(true);
+      try {
+        const dataUrl = await readFileAsDataUrl(file);
+        const res = await callServerTool<{ path?: string; mimeType?: string }>(
+          app,
+          "upload_reference_media",
+          {
+            filename: file.name || "upload.png",
+            mimeType: file.type || undefined,
+            dataBase64: dataUrl,
+          }
+        );
+        if (!res.ok || !res.data?.path) {
+          setBanner(
+            `上传图片失败：${extractToolError(res.raw, "未知错误")}`,
+            "err"
+          );
+          return;
+        }
+        const uploadedPath = res.data.path;
+        setPreviewCache((prev) => ({
+          ...prev,
+          [uploadedPath]: {
+            previewable: true,
+            dataUrl,
+            mimeType: res.data?.mimeType || file.type || "image/png",
+          },
+        }));
+        setActiveWorkflow((prev) => {
+          const base = prev.isPreset
+            ? {
+                ...prev,
+                id: "",
+                name: `${prev.name} (${language === "en" ? "Copy" : "副本"})`,
+                isPreset: false,
+              }
+            : prev;
+          return {
+            ...base,
+            nodes: base.nodes.map((n) => {
+              if (n.id !== nodeId) return n;
+              const existing = Array.isArray((n.data?.config as { mediaPaths?: string[] })?.mediaPaths)
+                ? ((n.data.config as { mediaPaths: string[] }).mediaPaths)
+                : [];
+              return {
+                ...n,
+                data: {
+                  ...n.data,
+                  config: {
+                    ...(n.data.config as unknown as Record<string, unknown>),
+                    mediaPaths: existing.includes(uploadedPath)
+                      ? existing
+                      : [...existing, uploadedPath],
+                  } as WorkflowNode["data"]["config"],
+                },
+              };
+            }),
+          };
+        });
+        setIsWorkflowDirty(true);
+      } catch (err) {
+        setBanner(
+          `上传图片失败：${err instanceof Error ? err.message : String(err)}`,
+          "err"
+        );
+      } finally {
+        setBusyUpload(false);
+      }
+    },
+    [busyUpload, language, setBanner]
+  );
+
+  const handleEnsureWorkflowPreview = React.useCallback(
+    (filePath: string, isVideo?: boolean) => {
+      if (!filePath) return;
+      enqueuePreviewPath(filePath, isVideo ?? isVideoPath(filePath));
+      pumpPreviewWorkers();
+    },
+    [enqueuePreviewPath, pumpPreviewWorkers]
+  );
+
+  const handleSendToCanvas = React.useCallback(
+    (mediaPath: string) => {
+      if (!mediaPath) return;
+      setActiveView("workflow");
+      setActiveWorkflow((prev) => {
+        const base = prev.isPreset
+          ? {
+              ...prev,
+              id: "",
+              name: `${prev.name} (${language === "en" ? "Copy" : "副本"})`,
+              isPreset: false,
+            }
+          : prev;
+        const maxX = base.nodes.reduce((acc, n) => Math.max(acc, n.position?.x || 0), 0);
+        const mediaNode = createWorkflowNode(
+          "media",
+          { x: base.nodes.length > 0 ? Math.min(maxX + 60, 420) : 80, y: 120 + (base.nodes.length % 3) * 60 },
+          base.nodes,
+          language,
+          { mediaPaths: [mediaPath], mode: "list" }
+        );
+        return {
+          ...base,
+          nodes: [...base.nodes, mediaNode],
+        };
+      });
+      setIsWorkflowDirty(true);
+      handleEnsureWorkflowPreview(mediaPath, false);
+      setBanner(
+        language === "en"
+          ? `Added "${basenameOf(mediaPath)}" as a Media node on Canvas.`
+          : `已将「${basenameOf(mediaPath)}」添加为画布素材节点。`,
+        "ok"
+      );
+    },
+    [handleEnsureWorkflowPreview, language, setBanner]
+  );
+
   // Global Keyboard Shortcuts: Lightbox ArrowLeft/ArrowRight & nested Escape order
   React.useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -2319,7 +3098,7 @@ export const App: React.FC = () => {
       if (e.key !== "Escape") return;
 
       // Exact Escape layering:
-      // ConfirmModal > LightboxModal > CreateProjectModal > DirBrowserModal > PromptModal > ComposerPopover > SettingsModal > AuthModal > NarrowSidebar
+      // ConfirmModal > LightboxModal > CreateProjectModal > DirBrowserModal > PromptModal > WorkflowGalleryPicker > WorkflowPresets > ComposerPopover > SettingsModal > AuthModal > NarrowSidebar
       if (confirmModal) {
         setConfirmModal(null);
         return;
@@ -2340,6 +3119,14 @@ export const App: React.FC = () => {
       }
       if (promptModalJobId) {
         setPromptModalJobId(null);
+        return;
+      }
+      if (galleryPickerNodeId) {
+        setGalleryPickerNodeId(null);
+        return;
+      }
+      if (presetsModalOpen) {
+        setPresetsModalOpen(false);
         return;
       }
       if (activePopover) {
@@ -2368,9 +3155,11 @@ export const App: React.FC = () => {
     confirmModal,
     createProjectModalOpen,
     dirBrowser.open,
+    galleryPickerNodeId,
     handleOpenLightbox,
     lightboxMedia,
     navSequence,
+    presetsModalOpen,
     promptModalJobId,
     showAuthDrawer,
     showSettingsDrawer,
@@ -2388,9 +3177,17 @@ export const App: React.FC = () => {
         <Topbar
           state={state}
           theme={theme}
+          activeView={activeView}
           sidebarActive={sidebarActive}
           busyCredits={busyCredits}
           showAuthDrawer={showAuthDrawer}
+          onSwitchView={(view) => {
+            setActiveView(view);
+            setActivePopover(null);
+            if (view === "workflow" && workflowsRef.current.length === 0 && presetsRef.current.length === 0) {
+              loadWorkflows({ selectFirstIfEmpty: true });
+            }
+          }}
           onToggleSidebar={() => {
             if (isNarrow) {
               setSidebarOpenNarrow((v) => !v);
@@ -2415,8 +3212,12 @@ export const App: React.FC = () => {
         <div className="studio-body">
           <Sidebar
             state={state}
+            activeView={activeView}
             activeFilter={activeFilter}
             counts={counts}
+            workflows={workflows}
+            presets={presets}
+            activeWorkflowId={activeWorkflow.id}
             isNarrow={isNarrow}
             sidebarCollapsedWide={sidebarCollapsedWide}
             sidebarOpenNarrow={sidebarOpenNarrow}
@@ -2425,6 +3226,9 @@ export const App: React.FC = () => {
             syncProgress={syncProgress}
             onCloseNarrow={() => setSidebarOpenNarrow(false)}
             onSelectFilter={handleSelectFilter}
+            onSelectWorkflow={handleSelectWorkflow}
+            onCreateWorkflow={handleNewWorkflow}
+            onOpenPresetsModal={() => setPresetsModalOpen(true)}
             onRefreshProjects={handleRefreshProjects}
             onOpenCreateProject={() => {
               setNewProjectTitleDraft("");
@@ -2449,123 +3253,182 @@ export const App: React.FC = () => {
             }}
           />
 
-          <div className="studio-main-col">
-            <MainStage
-              jobs={projectJobs}
-              focusJobId={state.focusJobId}
-              activeFilter={activeFilter}
-              counts={counts}
-              previewCache={previewCache}
-              multiSelectMode={multiSelectMode}
-              selectedMediaMap={selectedMediaMap}
-              busyBatchAction={busyBatchAction}
-              deletingMediaMap={deletingMediaMap}
-              retryingJobIds={retryingJobIds}
-              onSelectFilter={handleSelectFilter}
-              onToggleMultiselect={() => {
-                setMultiSelectMode((prev) => {
-                  const next = !prev;
-                  if (!next) setSelectedMediaMap(new Map());
-                  return next;
-                });
-              }}
-              onSelectAllMedia={() => {
-                const seq = getGalleryMediaSequence(projectJobs, activeFilter);
-                const next = new Map<string, SelectedMediaItem>();
-                for (const item of seq) {
-                  next.set(item.path, { path: item.path, jobId: item.jobId });
-                }
-                setSelectedMediaMap(next);
-              }}
-              onClearSelectedMedia={() => setSelectedMediaMap(new Map())}
-              onBatchDownload={() => {
-                const paths = Array.from(selectedMediaMap.keys());
-                if (paths.length === 0) return;
-                openDirBrowser(state.outputDir || state.settings?.outputDir || "", {
-                  mode: "download",
-                  downloadPaths: paths,
-                });
-              }}
-              onBatchDelete={() => {
-                const items = Array.from(selectedMediaMap.values());
-                if (items.length === 0) return;
-                setConfirmModal({
-                  title: "批量删除确认",
-                  message: `确定要删除选中的 ${items.length} 个媒体文件及其记录吗？此操作不可撤销。`,
-                  confirmText: `确认删除 (${items.length})`,
-                  checkboxLabel: "同时删除 Google Flow 网页项目中的对应媒体",
-                  checkboxDefaultChecked: state.auth?.status === "logged_in",
-                  onConfirm: (checked) => handleBatchDeleteMedia(items, Boolean(checked)),
-                });
-              }}
-              onToggleSelectMedia={(p, jid) => {
-                setSelectedMediaMap((prev) => {
-                  const next = new Map(prev);
-                  if (next.has(p)) next.delete(p);
-                  else next.set(p, { path: p, jobId: jid });
-                  return next;
-                });
-              }}
-              onOpenLightbox={handleOpenLightbox}
-              onPreviewVideo={handleLoadVideoPreview}
-              onOpenInSidePane={handleOpenInSidePane}
-              onDownloadMedia={(p) =>
-                openDirBrowser(state.outputDir || state.settings?.outputDir || "", {
-                  mode: "download",
-                  downloadPaths: [p],
-                })
-              }
-              onViewPrompt={(jid) => setPromptModalJobId(jid)}
-              onCancelJob={handleCancelJob}
-              onRetryJob={handleRetryJob}
-              onReuseJob={handleReuseJob}
-              onSetRef={(p) => {
-                setDraft((prev) => {
-                  const nextRefs =
-                    prev.mode === "video" && prev.endFramePath.trim()
-                      ? [p]
-                      : prev.referenceImagePaths.includes(p)
-                        ? prev.referenceImagePaths
-                        : [...prev.referenceImagePaths, p];
-                  return { ...prev, referenceImagePaths: nextRefs };
-                });
-                setBanner(
-                  language === "en" ? "Added as reference image." : "已设为创作参考图。",
-                  "info"
-                );
-              }}
-              onDeleteJob={(jid) => {
-                const targetJob = (state.jobs || []).find((j) => j.id === jid);
-                const hasRemote = Boolean(targetJob && (targetJob.outputs?.length || 0) > 0);
-                setConfirmModal({
-                  title: "删除任务确认",
-                  message: "确定要删除这条任务记录吗？此操作不可撤销。",
-                  confirmText: "确认删除",
-                  ...(hasRemote
-                    ? {
+          <div className={cn("studio-main-col", activeView === "workflow" && "is-workflow-view")}>
+            {activeView === "workflow" ? (
+              <>
+                <WorkflowWorkspace
+                  theme={theme}
+                  workflows={workflows}
+                  presets={presets}
+                  activeWorkflow={activeWorkflow}
+                  workflowRevision={workflowRevision}
+                  activeRun={activeWorkflowRun}
+                  previewCache={previewCache}
+                  modelsState={state.models}
+                  isDirty={isWorkflowDirty}
+                  busySave={busyWorkflowSave}
+                  busyRun={busyWorkflowRun}
+                  busyUpload={busyUpload}
+                  onSelectWorkflow={handleSelectWorkflow}
+                  onChangeName={handleChangeWorkflowName}
+                  onChangeGraph={handleChangeWorkflowGraph}
+                  onNewWorkflow={handleNewWorkflow}
+                  onOpenPresetsModal={() => setPresetsModalOpen(true)}
+                  onClonePreset={() => handleClonePreset()}
+                  onSaveWorkflow={() => {
+                    handleSaveWorkflowInternal();
+                  }}
+                  onDeleteWorkflow={handleDeleteActiveWorkflow}
+                  onImportJson={handleImportWorkflowJson}
+                  onExportJson={handleExportWorkflowJson}
+                  onRunFull={(force) =>
+                    handleRunWorkflow({ granularity: "full", force })
+                  }
+                  onRunFromNode={(nodeId, granularity) =>
+                    handleRunWorkflow({ granularity, startNodeId: nodeId, force: false })
+                  }
+                  onCancelRun={handleCancelWorkflowRun}
+                  onResumeRun={() => handleResumeWorkflowRun()}
+                  onResumePicker={(nodeId, selectedIndices, selectedPaths) =>
+                    handleResumeWorkflowRun(nodeId, selectedIndices, selectedPaths)
+                  }
+                  onUploadMediaToNode={handleUploadMediaToWorkflowNode}
+                  onOpenGalleryPicker={(nodeId) => setGalleryPickerNodeId(nodeId)}
+                  onOpenLightbox={(filePath, jobId) =>
+                    handleOpenLightbox(filePath, jobId || "")
+                  }
+                  onSaveMediaCopy={(filePath) =>
+                    openDirBrowser(state.outputDir || state.settings?.outputDir || "", {
+                      mode: "download",
+                      downloadPaths: [filePath],
+                    })
+                  }
+                  onEnsurePreview={handleEnsureWorkflowPreview}
+                />
+                <ToastAlert alert={activeAlert} onDismiss={dismissActiveAlert} />
+              </>
+            ) : (
+              <>
+                <GalleryWorkflowBridgeContext.Provider
+                  value={{ onSendToCanvas: handleSendToCanvas }}
+                >
+                  <MainStage
+                    jobs={projectJobs}
+                    focusJobId={state.focusJobId}
+                    activeFilter={activeFilter}
+                    counts={counts}
+                    previewCache={previewCache}
+                    multiSelectMode={multiSelectMode}
+                    selectedMediaMap={selectedMediaMap}
+                    busyBatchAction={busyBatchAction}
+                    deletingMediaMap={deletingMediaMap}
+                    retryingJobIds={retryingJobIds}
+                    onSelectFilter={handleSelectFilter}
+                    onToggleMultiselect={() => {
+                      setMultiSelectMode((prev) => {
+                        const next = !prev;
+                        if (!next) setSelectedMediaMap(new Map());
+                        return next;
+                      });
+                    }}
+                    onSelectAllMedia={() => {
+                      const seq = getGalleryMediaSequence(projectJobs, activeFilter);
+                      const next = new Map<string, SelectedMediaItem>();
+                      for (const item of seq) {
+                        next.set(item.path, { path: item.path, jobId: item.jobId });
+                      }
+                      setSelectedMediaMap(next);
+                    }}
+                    onClearSelectedMedia={() => setSelectedMediaMap(new Map())}
+                    onBatchDownload={() => {
+                      const paths = Array.from(selectedMediaMap.keys());
+                      if (paths.length === 0) return;
+                      openDirBrowser(state.outputDir || state.settings?.outputDir || "", {
+                        mode: "download",
+                        downloadPaths: paths,
+                      });
+                    }}
+                    onBatchDelete={() => {
+                      const items = Array.from(selectedMediaMap.values());
+                      if (items.length === 0) return;
+                      setConfirmModal({
+                        title: "批量删除确认",
+                        message: `确定要删除选中的 ${items.length} 个媒体文件及其记录吗？此操作不可撤销。`,
+                        confirmText: `确认删除 (${items.length})`,
                         checkboxLabel: "同时删除 Google Flow 网页项目中的对应媒体",
                         checkboxDefaultChecked: state.auth?.status === "logged_in",
-                      }
-                    : {}),
-                  onConfirm: (checked) => handleDeleteJob(jid, Boolean(checked)),
-                });
-              }}
-              onDeleteMedia={(p, jid) =>
-                setConfirmModal({
-                  title: "删除媒体确认",
-                  message: `确定要删除「${basenameOf(p)}」及其本地文件吗？此操作不可撤销。`,
-                  confirmText: "确认删除",
-                  checkboxLabel: "同时删除 Google Flow 网页项目中的对应媒体",
-                  checkboxDefaultChecked: state.auth?.status === "logged_in",
-                  onConfirm: (checked) => handleDeleteMedia(p, jid, Boolean(checked)),
-                })
-              }
-            />
+                        onConfirm: (checked) => handleBatchDeleteMedia(items, Boolean(checked)),
+                      });
+                    }}
+                    onToggleSelectMedia={(p, jid) => {
+                      setSelectedMediaMap((prev) => {
+                        const next = new Map(prev);
+                        if (next.has(p)) next.delete(p);
+                        else next.set(p, { path: p, jobId: jid });
+                        return next;
+                      });
+                    }}
+                    onOpenLightbox={handleOpenLightbox}
+                    onPreviewVideo={handleLoadVideoPreview}
+                    onOpenInSidePane={handleOpenInSidePane}
+                    onDownloadMedia={(p) =>
+                      openDirBrowser(state.outputDir || state.settings?.outputDir || "", {
+                        mode: "download",
+                        downloadPaths: [p],
+                      })
+                    }
+                    onViewPrompt={(jid) => setPromptModalJobId(jid)}
+                    onCancelJob={handleCancelJob}
+                    onRetryJob={handleRetryJob}
+                    onReuseJob={handleReuseJob}
+                    onSetRef={(p) => {
+                      setDraft((prev) => {
+                        const nextRefs =
+                          prev.mode === "video" && prev.endFramePath.trim()
+                            ? [p]
+                            : prev.referenceImagePaths.includes(p)
+                              ? prev.referenceImagePaths
+                              : [...prev.referenceImagePaths, p];
+                        return { ...prev, referenceImagePaths: nextRefs };
+                      });
+                      setBanner(
+                        language === "en" ? "Added as reference image." : "已设为创作参考图。",
+                        "info"
+                      );
+                    }}
+                    onDeleteJob={(jid) => {
+                      const targetJob = (state.jobs || []).find((j) => j.id === jid);
+                      const hasRemote = Boolean(targetJob && (targetJob.outputs?.length || 0) > 0);
+                      setConfirmModal({
+                        title: "删除任务确认",
+                        message: "确定要删除这条任务记录吗？此操作不可撤销。",
+                        confirmText: "确认删除",
+                        ...(hasRemote
+                          ? {
+                              checkboxLabel: "同时删除 Google Flow 网页项目中的对应媒体",
+                              checkboxDefaultChecked: state.auth?.status === "logged_in",
+                            }
+                          : {}),
+                        onConfirm: (checked) => handleDeleteJob(jid, Boolean(checked)),
+                      });
+                    }}
+                    onDeleteMedia={(p, jid) =>
+                      setConfirmModal({
+                        title: "删除媒体确认",
+                        message: `确定要删除「${basenameOf(p)}」及其本地文件吗？此操作不可撤销。`,
+                        confirmText: "确认删除",
+                        checkboxLabel: "同时删除 Google Flow 网页项目中的对应媒体",
+                        checkboxDefaultChecked: state.auth?.status === "logged_in",
+                        onConfirm: (checked) => handleDeleteMedia(p, jid, Boolean(checked)),
+                      })
+                    }
+                  />
+                </GalleryWorkflowBridgeContext.Provider>
 
-            <div className="composer-area-wrap">
-              <ToastAlert alert={activeAlert} onDismiss={dismissActiveAlert} />
+                <div className="composer-area-wrap">
+                  <ToastAlert alert={activeAlert} onDismiss={dismissActiveAlert} />
 
-              <ComposerDock
+                  <ComposerDock
                 draft={draft}
                 modelsState={state.models}
                 activePopover={activePopover}
@@ -2681,10 +3544,73 @@ export const App: React.FC = () => {
                   })
                 }
                 onGenerate={handleDirectGenerate}
-              />
-            </div>
+                  />
+                </div>
+              </>
+            )}
           </div>
         </div>
+
+        <WorkflowPresetsModal
+          open={presetsModalOpen}
+          presets={presets}
+          onClose={() => setPresetsModalOpen(false)}
+          onPreviewPreset={(presetId) => {
+            handleSelectWorkflow(presetId);
+            setActiveView("workflow");
+          }}
+          onClonePreset={(presetId) => {
+            handleClonePreset(presetId);
+            setActiveView("workflow");
+          }}
+        />
+
+        <WorkflowGalleryPickerModal
+          open={Boolean(galleryPickerNodeId)}
+          jobs={projectJobs}
+          previewCache={previewCache}
+          initialSelectedPaths={(() => {
+            if (!galleryPickerNodeId) return [];
+            const target = activeWorkflow.nodes.find((n) => n.id === galleryPickerNodeId);
+            const raw = (target?.data?.config as { mediaPaths?: string[] } | undefined)?.mediaPaths;
+            return Array.isArray(raw) ? raw : [];
+          })()}
+          onEnsurePreview={handleEnsureWorkflowPreview}
+          onClose={() => setGalleryPickerNodeId(null)}
+          onConfirm={(selectedPaths) => {
+            const targetId = galleryPickerNodeId;
+            if (!targetId) return;
+            setActiveWorkflow((prev) => {
+              const base = prev.isPreset
+                ? {
+                    ...prev,
+                    id: "",
+                    name: `${prev.name} (${language === "en" ? "Copy" : "副本"})`,
+                    isPreset: false,
+                  }
+                : prev;
+              return {
+                ...base,
+                nodes: base.nodes.map((n) =>
+                  n.id === targetId
+                    ? {
+                        ...n,
+                        data: {
+                          ...n.data,
+                          config: {
+                            ...(n.data.config as unknown as Record<string, unknown>),
+                            mediaPaths: selectedPaths,
+                          } as WorkflowNode["data"]["config"],
+                        },
+                      }
+                    : n
+                ),
+              };
+            });
+            setIsWorkflowDirty(true);
+            setGalleryPickerNodeId(null);
+          }}
+        />
 
         <AuthModal
           open={showAuthDrawer}
