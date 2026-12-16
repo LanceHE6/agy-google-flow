@@ -1210,6 +1210,7 @@
   .studio-textarea,
   .studio-select,
   input[type="text"],
+  input[type="number"],
   input[type="url"],
   input[type="password"],
   input[type="search"],
@@ -1261,6 +1262,7 @@
   .studio-textarea:focus,
   .studio-select:focus,
   input[type="text"]:focus,
+  input[type="number"]:focus,
   input[type="url"]:focus,
   input[type="password"]:focus,
   input[type="search"]:focus,
@@ -5228,7 +5230,15 @@
     border: 1px solid transparent;
     display: inline-flex;
     align-items: center;
-    gap: 4px;
+    justify-content: center;
+    gap: 5px;
+    min-height: 28px;
+    height: 28px;
+    padding: 5px 10px;
+    font-size: 12px;
+    line-height: 1;
+    border-radius: var(--radius-sm);
+    white-space: nowrap;
     transition: filter 0.14s ease;
   }
 
@@ -5237,8 +5247,8 @@
   }
 
   .wf-status-count {
-    opacity: 0.85;
-    font-size: 10.5px;
+    opacity: 0.9;
+    font-size: 11.5px;
   }
 
   .wf-run-progress-bar {
