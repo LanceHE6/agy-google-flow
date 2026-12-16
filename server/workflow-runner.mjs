@@ -19,6 +19,30 @@ function sha256Json(value) {
   return crypto.createHash("sha256").update(JSON.stringify(value)).digest("hex");
 }
 
+function canonicalizeConfigForFingerprint(nodeType, rawConfig) {
+  const cfg = rawConfig && typeof rawConfig === "object" ? { ...rawConfig } : {};
+  if (nodeType === "video_gen") {
+    // Keep cache fingerprint 100% backward-compatible with pre-musicPrompt runs when empty
+    if (!String(cfg.musicPrompt || "").trim()) {
+      delete cfg.musicPrompt;
+    } else {
+      cfg.musicPrompt = String(cfg.musicPrompt).trim();
+    }
+  } else if (nodeType === "video_concat") {
+    // Omit new BGM fields when BGM is unused and original audio is not muted
+    const hasBgm = Boolean(String(cfg.bgmPath || "").trim());
+    const muteOrig = Boolean(cfg.muteOriginalAudio);
+    if (!hasBgm && !muteOrig) {
+      delete cfg.bgmPath;
+      delete cfg.bgmPlaceholderFilename;
+      delete cfg.bgmVolume;
+      delete cfg.muteOriginalAudio;
+      delete cfg.bgmFadeOut;
+    }
+  }
+  return cfg;
+}
+
 function parseJobErrorCodeAndMessage(rawErr = "") {
   const text = String(rawErr || "执行失败").trim();
   const match = /^\[([A-Z0-9_]+)\]\s*(.*)$/s.exec(text);
@@ -292,7 +316,7 @@ export class FlowWorkflowRunner {
 
     const payload = {
       type: node.type,
-      config: node.data?.config || {},
+      config: canonicalizeConfigForFingerprint(node.type, node.data?.config),
       inputs: inputBindings,
     };
     return sha256Json(payload);

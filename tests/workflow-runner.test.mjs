@@ -464,3 +464,63 @@ test("cancelRun cancels active job and preserves completed nodes; shutdown() pre
   await runner.shutdown();
   assert.equal(workflowStore.getRun(waitingRun.id).status, "waiting_input");
 });
+
+test("video_gen & video_concat cache fingerprints remain backward-compatible when optional music/BGM fields are empty", (t) => {
+  const { runner } = setupEnv(t);
+  const emptyWf = { nodes: [], edges: [] };
+  const resolvedOutputs = new Map();
+  const resolvedFingerprints = new Map();
+
+  const legacyVideoNode = {
+    id: "vid1",
+    type: "video_gen",
+    data: {
+      config: {
+        prompt: "sunset road",
+        videoMode: "frames",
+        model: "Omni 1.2 Flash",
+        aspectRatio: "16:9",
+        resolution: "720p",
+        duration: 8,
+        count: 1,
+        autoTranslatePrompt: true,
+      },
+    },
+  };
+  const newDefaultVideoNode = {
+    ...legacyVideoNode,
+    data: { config: { ...legacyVideoNode.data.config, musicPrompt: "" } },
+  };
+  const withMusicVideoNode = {
+    ...legacyVideoNode,
+    data: { config: { ...legacyVideoNode.data.config, musicPrompt: "upbeat piano" } },
+  };
+
+  const fpLegacy = runner._computeNodeFingerprint(legacyVideoNode, emptyWf, resolvedOutputs, resolvedFingerprints);
+  const fpNewEmpty = runner._computeNodeFingerprint(newDefaultVideoNode, emptyWf, resolvedOutputs, resolvedFingerprints);
+  const fpWithMusic = runner._computeNodeFingerprint(withMusicVideoNode, emptyWf, resolvedOutputs, resolvedFingerprints);
+
+  assert.equal(fpNewEmpty, fpLegacy, "Empty musicPrompt must preserve exact legacy fingerprint");
+  assert.notEqual(fpWithMusic, fpLegacy, "Non-empty musicPrompt must invalidate cache fingerprint");
+
+  const legacyConcatNode = {
+    id: "concat1",
+    type: "video_concat",
+    data: { config: { slots: ["clip_1", "clip_2"], transition: "none", transitionDuration: 0.5 } },
+  };
+  const newDefaultConcatNode = {
+    ...legacyConcatNode,
+    data: {
+      config: {
+        ...legacyConcatNode.data.config,
+        bgmPath: "",
+        bgmVolume: 0.35,
+        muteOriginalAudio: false,
+        bgmFadeOut: 1.0,
+      },
+    },
+  };
+  const fpConcatLegacy = runner._computeNodeFingerprint(legacyConcatNode, emptyWf, resolvedOutputs, resolvedFingerprints);
+  const fpConcatNew = runner._computeNodeFingerprint(newDefaultConcatNode, emptyWf, resolvedOutputs, resolvedFingerprints);
+  assert.equal(fpConcatNew, fpConcatLegacy, "Default unused BGM fields must preserve legacy video_concat fingerprint");
+});
