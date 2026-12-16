@@ -46,11 +46,12 @@ export const TemplateNode: React.FC<NodeProps<RfWorkflowNode>> = ({ id, data, se
       outputs={[{ id: "out", label: t("wfPortOut"), portType: "text" }]}
     >
       <textarea
-        className="wf-textarea nodrag nopan"
-        rows={3}
+        className="wf-textarea wf-textarea-lg nodrag nopan nowheel"
+        rows={6}
         value={cfg.template || ""}
         placeholder={t("wfTemplateTextPlaceholder")}
         aria-label={t("wfNodeTemplate")}
+        onWheel={(e) => e.stopPropagation()}
         onChange={(e) => {
           const nextTemplate = e.target.value;
           const nextVars = extractTemplateVariables(nextTemplate);
@@ -80,7 +81,11 @@ export const TemplateNode: React.FC<NodeProps<RfWorkflowNode>> = ({ id, data, se
       </div>
 
       {renderedOut ? (
-        <div className="wf-preview-text-box" title={renderedOut}>
+        <div
+          className="wf-preview-text-box nodrag nopan nowheel"
+          title={renderedOut}
+          onWheel={(e) => e.stopPropagation()}
+        >
           {renderedOut}
         </div>
       ) : null}

@@ -82,6 +82,10 @@ const STATIC_PORT_SPECS: Record<Exclude<WorkflowNodeType, "template" | "video_co
     inputs: [],
     outputs: [{ id: "out", type: "text" }],
   },
+  motion_script: {
+    inputs: [{ id: "subject", type: "text", accepts: ["text"], multiple: false }],
+    outputs: [{ id: "out", type: "text" }],
+  },
   media: {
     inputs: [],
     outputs: [
@@ -285,6 +289,16 @@ export function getDefaultNodeConfig(type: WorkflowNodeType): WorkflowNodeConfig
       return { text: "" };
     case "template":
       return { template: "{{subject}}, {{style}}", variables: ["subject", "style"] };
+    case "motion_script":
+      return {
+        subject: "",
+        style: "",
+        pacing: "normal",
+        beats: [
+          { startSec: 0, endSec: 3, action: "", camera: "", expression: "" },
+          { startSec: 3, endSec: 6, action: "", camera: "", expression: "" },
+        ],
+      };
     case "media":
       return { mediaPaths: [], mode: "list" };
     case "image_gen":
@@ -332,6 +346,7 @@ export function getDefaultNodeLabel(type: WorkflowNodeType, lang: "zh-CN" | "en"
   const zh: Record<WorkflowNodeType, string> = {
     prompt: "提示词",
     template: "模板拼接",
+    motion_script: "动作脚本",
     media: "参考素材",
     image_gen: "图片生成",
     video_gen: "视频生成",
@@ -343,6 +358,7 @@ export function getDefaultNodeLabel(type: WorkflowNodeType, lang: "zh-CN" | "en"
   const en: Record<WorkflowNodeType, string> = {
     prompt: "Prompt",
     template: "Template",
+    motion_script: "Motion Script",
     media: "Media",
     image_gen: "Image Gen",
     video_gen: "Video Gen",
@@ -361,6 +377,7 @@ export function generateUniqueNodeId(
   const prefixMap: Record<WorkflowNodeType, string> = {
     prompt: "prompt",
     template: "tpl",
+    motion_script: "motion",
     media: "media",
     image_gen: "img",
     video_gen: "vid",

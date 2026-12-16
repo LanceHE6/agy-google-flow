@@ -1,6 +1,7 @@
 # Google Flow Studio 插件规则
 
-- 与 Google Flow 交互时，优先直接调用 `google-flow_studio` MCP 工具：`flow_get_account_status`、`flow_generate`、`flow_get_job`、`flow_cancel_job`、`flow_list_models`、`open_studio`，以及节点画布工作流工具 `flow_list_workflows`、`flow_get_workflow`、`flow_save_workflow`、`flow_delete_workflow`、`flow_run_workflow`、`flow_resume_workflow_run`、`flow_get_workflow_run`、`flow_cancel_workflow_run`。
+- 与 Google Flow 交互时，优先直接调用 `google-flow_studio` MCP 工具：`flow_get_account_status`、`flow_generate`、`flow_get_job`、`flow_cancel_job`、`flow_list_models`、`open_studio`、`flow_extract_keyframes`，以及节点画布工作流工具 `flow_list_workflows`、`flow_get_workflow`、`flow_save_workflow`、`flow_delete_workflow`、`flow_run_workflow`、`flow_resume_workflow_run`、`flow_get_workflow_run`、`flow_cancel_workflow_run`。
+- **参考视频复刻工作流**：当用户提供本地参考视频要求复刻动作与内容时，可先调用 `flow_extract_keyframes` 批量抽取动作关键帧，再在工作流中使用 `motion_script`（时间轴动作脚本节点）结合 `image_gen`（角色换装/关键帧）与 `video_gen`（首尾帧模式）+ `video_concat` 完成分段复刻与拼接。
 - 当用户说「打开 Google Flow」「用 Flow 生图 / 生视频」或询问账号、积分与队列状态时，遵循 `google-flow` skill，使用上述直接 MCP 工具并按需调用 `open_studio`（可传 `view: "workflow"` 与 `workflowId` 打开节点画布）打开或刷新侧边栏工作台。
 - **工作流运行与选图卡点处理**：
   - 调用 `flow_run_workflow` 后若返回 `waitingForInput: true`（`picker` 选图卡点），向用户展示 `candidates` 候选图供选择，随后调用 `flow_resume_workflow_run({ runId, selectedIndices })`（或 `selectedPaths`）继续执行下游；若返回 `timedOutWhileWaiting: true`，轮询 `flow_get_workflow_run({ runId })` 直至完成、暂停或中止。

@@ -13,6 +13,7 @@ import {
   Film,
   FolderOpen,
   Images,
+  ListVideo,
   Loader2,
   Map as MapIcon,
   Maximize2,
@@ -79,6 +80,7 @@ const NODE_PALETTE: Array<{
 }> = [
   { type: "prompt", labelKey: "wfNodePrompt", Icon: Type },
   { type: "template", labelKey: "wfNodeTemplate", Icon: Braces },
+  { type: "motion_script", labelKey: "wfNodeMotionScript", Icon: ListVideo },
   { type: "media", labelKey: "wfNodeMedia", Icon: Images },
   { type: "image_gen", labelKey: "wfNodeImageGen", Icon: Sparkles },
   { type: "video_gen", labelKey: "wfNodeVideoGen", Icon: Clapperboard },
@@ -116,6 +118,7 @@ function getRunStatusBadge(
 const NODE_TYPE_LABEL_KEY: Record<WorkflowNodeType, I18nKey> = {
   prompt: "wfNodePrompt",
   template: "wfNodeTemplate",
+  motion_script: "wfNodeMotionScript",
   media: "wfNodeMedia",
   image_gen: "wfNodeImageGen",
   video_gen: "wfNodeVideoGen",

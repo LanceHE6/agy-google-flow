@@ -6,13 +6,14 @@ import { sanitizeErrorMessage } from "./browser.mjs";
 import { extractVideoFrame } from "./frame-extractor.mjs";
 import { concatVideos } from "./video-concat.mjs";
 import {
+  compileMotionScript,
   getNodePortSpec,
   normalizeVideoConcatSlots,
   renderTemplate,
   validateWorkflowGraph,
 } from "./workflow-schemas.mjs";
 
-const LOCAL_SYNC_NODE_TYPES = new Set(["prompt", "media", "template"]);
+const LOCAL_SYNC_NODE_TYPES = new Set(["prompt", "media", "template", "motion_script"]);
 const WAIT_STOP_STATUSES = new Set(["completed", "failed", "cancelled", "waiting_input"]);
 
 function sha256Json(value) {
@@ -351,6 +352,16 @@ export class FlowWorkflowRunner {
         }
       }
       return { out: renderTemplate(cfg.template || "", valuesByVar) };
+    }
+    if (node.type === "motion_script") {
+      const incoming = collectIncomingEdgesForNode(workflow.edges, node.id);
+      const subjectEdge = incoming.find((e) => e.targetHandle === "subject");
+      const rawSubject = subjectEdge
+        ? readPortValue(resolvedOutputs.get(subjectEdge.source), subjectEdge.sourceHandle)
+        : "";
+      const upstreamSubject =
+        rawSubject === undefined || rawSubject === null ? "" : String(rawSubject);
+      return { out: compileMotionScript(cfg, upstreamSubject) };
     }
     throw new FlowStoreError("INTERNAL", `Unsupported local sync node type: ${node.type}`);
   }

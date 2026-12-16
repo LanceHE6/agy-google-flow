@@ -709,3 +709,164 @@ export async function extractVideoFrame({
     signal,
   });
 }
+
+async function probeVideoDurationWithFfmpeg(videoPath, ffmpegBin, { signal, execFileFn = nodeExecFile } = {}) {
+  try {
+    await execFileAsync(ffmpegBin, ["-hide_banner", "-i", videoPath], {
+      signal,
+      timeout: 15000,
+      execFileFn,
+    });
+  } catch (err) {
+    if (err instanceof FlowStoreError) throw err;
+    if (err?.code === "ENOENT") {
+      throw new FlowStoreError("FFMPEG_NOT_FOUND", "未检测到可用的 ffmpeg，无法批量抽取关键帧");
+    }
+    const parsed = parseDurationFromFfmpegStderr(err?.stderr || err?.message || "");
+    if (parsed !== null) {
+      return parsed;
+    }
+  }
+  throw new FlowStoreError("FRAME_EXTRACT_FAILED", "无法解析视频时长，请确认文件为有效视频");
+}
+
+function buildKeyframeTimestamps({ duration, timestamps, count = 4 }) {
+  const maxTs = Math.max(0, Number((duration - 0.1).toFixed(3)));
+  if (Array.isArray(timestamps) && timestamps.length > 0) {
+    const cleaned = timestamps
+      .map((t) => Number(t))
+      .filter((t) => Number.isFinite(t) && t >= 0)
+      .map((t) => Number(Math.min(t, maxTs).toFixed(3)));
+    if (cleaned.length === 0) {
+      throw new FlowStoreError("INVALID_ARGUMENT", "timestamps 至少需要一个有效的非负秒数");
+    }
+    const dedup = [...new Set(cleaned)].sort((a, b) => a - b);
+    return dedup.slice(0, 12);
+  }
+
+  const n = Math.max(2, Math.min(12, Math.round(Number(count) || 4)));
+  if (maxTs <= 0.05) {
+    return [0];
+  }
+  const result = [];
+  for (let i = 0; i < n; i += 1) {
+    const ratio = i / (n - 1);
+    const ts = Number((maxTs * ratio).toFixed(3));
+    if (result.length === 0 || ts > result[result.length - 1] + 0.01) {
+      result.push(ts);
+    }
+  }
+  return result;
+}
+
+/**
+ * Batch-extract multiple keyframe PNGs from a local video at explicit timestamps
+ * or evenly spaced intervals using bundled ffmpeg-static / system ffmpeg.
+ */
+export async function extractVideoKeyframes({
+  videoPath,
+  timestamps,
+  count = 4,
+  outputDir,
+  prefix = "kf",
+  signal,
+  execFileFn = nodeExecFile,
+  ffmpegBin,
+} = {}) {
+  checkAborted(signal);
+  if (typeof videoPath !== "string" || !videoPath.trim() || videoPath.includes("\0")) {
+    throw new FlowStoreError("INVALID_ARGUMENT", "视频路径无效");
+  }
+  if (typeof outputDir !== "string" || !outputDir.trim() || outputDir.includes("\0")) {
+    throw new FlowStoreError("INVALID_ARGUMENT", "关键帧输出目录无效");
+  }
+
+  const resolvedVideo = path.resolve(videoPath.trim());
+  const resolvedOutDir = path.resolve(outputDir.trim());
+  if (!fs.existsSync(resolvedVideo)) {
+    throw new FlowStoreError("INVALID_ARGUMENT", `视频文件不存在: ${resolvedVideo}`);
+  }
+  const vStat = fs.statSync(resolvedVideo);
+  if (!vStat.isFile() || vStat.size === 0) {
+    throw new FlowStoreError("INVALID_ARGUMENT", `目标不是有效的非空视频文件: ${resolvedVideo}`);
+  }
+  const mime = guessMimeType(resolvedVideo);
+  if (!mime.startsWith("video/")) {
+    throw new FlowStoreError("INVALID_ARGUMENT", `不支持的视频格式: ${path.extname(resolvedVideo) || "(none)"}`);
+  }
+
+  const resolvedFfmpegBin =
+    typeof ffmpegBin === "string" && ffmpegBin.trim()
+      ? ffmpegBin.trim()
+      : execFileFn === nodeExecFile
+        ? resolveFfmpegBinary()
+        : "ffmpeg";
+  if (!resolvedFfmpegBin) {
+    throw new FlowStoreError("FFMPEG_NOT_FOUND", "未检测到可用的 ffmpeg，无法批量抽取关键帧");
+  }
+
+  const duration = await probeVideoDurationWithFfmpeg(resolvedVideo, resolvedFfmpegBin, {
+    signal,
+    execFileFn,
+  });
+  const targetTimestamps = buildKeyframeTimestamps({ duration, timestamps, count });
+
+  fs.mkdirSync(resolvedOutDir, { recursive: true });
+  const safePrefix = String(prefix || "kf").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 40) || "kf";
+  const stamp = Date.now().toString(36);
+  const frames = [];
+
+  for (let i = 0; i < targetTimestamps.length; i += 1) {
+    checkAborted(signal);
+    const ts = targetTimestamps[i];
+    const tsTag = String(ts).replace(".", "p");
+    const filename = `${safePrefix}_${stamp}_${String(i + 1).padStart(2, "0")}_${tsTag}s.png`;
+    const outPath = path.join(resolvedOutDir, filename);
+    try {
+      await execFileAsync(
+        resolvedFfmpegBin,
+        [
+          "-y",
+          "-hide_banner",
+          "-loglevel",
+          "error",
+          "-ss",
+          String(ts),
+          "-i",
+          resolvedVideo,
+          "-frames:v",
+          "1",
+          "-f",
+          "image2",
+          outPath,
+        ],
+        { signal, timeout: 25000, execFileFn }
+      );
+    } catch (err) {
+      if (err instanceof FlowStoreError) throw err;
+      throw new FlowStoreError(
+        "FRAME_EXTRACT_FAILED",
+        `抽取第 ${i + 1} 帧 (${ts}s) 失败: ${err?.stderr || err?.message || err}`
+      );
+    }
+
+    if (!fs.existsSync(outPath) || fs.statSync(outPath).size === 0) {
+      throw new FlowStoreError("FRAME_EXTRACT_FAILED", `第 ${i + 1} 帧 (${ts}s) 输出文件为空`);
+    }
+    const stat = fs.statSync(outPath);
+    frames.push({
+      index: i,
+      timestampSec: ts,
+      path: outPath,
+      filename,
+      size: stat.size,
+    });
+  }
+
+  return {
+    videoPath: resolvedVideo,
+    duration: Number(duration.toFixed(3)),
+    count: frames.length,
+    frames,
+  };
+}

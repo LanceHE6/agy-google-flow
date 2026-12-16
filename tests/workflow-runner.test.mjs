@@ -524,3 +524,55 @@ test("video_gen & video_concat cache fingerprints remain backward-compatible whe
   const fpConcatNew = runner._computeNodeFingerprint(newDefaultConcatNode, emptyWf, resolvedOutputs, resolvedFingerprints);
   assert.equal(fpConcatNew, fpConcatLegacy, "Default unused BGM fields must preserve legacy video_concat fingerprint");
 });
+
+test("motion_script node compiles upstream subject + timeline beats into structured prompt for downstream video_gen", async (t) => {
+  const { workflowStore, runner } = setupEnv(t);
+  const wf = workflowStore.saveWorkflow({
+    name: "Motion Script Test",
+    description: "",
+    nodes: [
+      {
+        id: "p_subj",
+        type: "prompt",
+        position: { x: 0, y: 0 },
+        data: { config: { text: "Blue-haired anime girl in maid outfit" } },
+      },
+      {
+        id: "ms_1",
+        type: "motion_script",
+        position: { x: 240, y: 0 },
+        data: {
+          config: {
+            subject: "on a sunlit wooden stage",
+            style: "3D anime, 9:16 vertical",
+            pacing: "dynamic",
+            beats: [
+              { startSec: 3, endSec: 6, action: "spins gracefully and waves", camera: "orbit right", expression: "cheerful smile" },
+              { startSec: 0, endSec: 3, action: "raises both hands in cat-paw pose", camera: "slow push-in", expression: "playful wink" },
+            ],
+          },
+        },
+      },
+    ],
+    edges: [
+      {
+        id: "e1",
+        source: "p_subj",
+        sourceHandle: "out",
+        target: "ms_1",
+        targetHandle: "subject",
+      },
+    ],
+  });
+
+  const { run } = runner.startRun({ workflowId: wf.id, granularity: "full" });
+  const { run: done } = await runner.waitForRun(run.id, 10000);
+  assert.equal(done.status, "completed");
+  const outText = done.nodeStates.ms_1?.outputs?.out || "";
+  assert.ok(outText.includes("Blue-haired anime girl in maid outfit on a sunlit wooden stage"));
+  assert.ok(outText.includes("3D anime, 9:16 vertical"));
+  assert.ok(outText.includes("dynamic energetic motion"));
+  const idx0 = outText.indexOf("0s-3s: raises both hands in cat-paw pose | Camera: slow push-in | Expression: playful wink");
+  const idx3 = outText.indexOf("3s-6s: spins gracefully and waves | Camera: orbit right | Expression: cheerful smile");
+  assert.ok(idx0 > 0 && idx3 > idx0, "Timeline beats must be sorted chronologically");
+});

@@ -211,10 +211,11 @@ export const VideoGenNode: React.FC<NodeProps<RfWorkflowNode>> = ({ id, data, se
         <div className="wf-field">
           <label>{t("wfFallbackPromptLabel")}</label>
           <textarea
-            className="wf-textarea"
-            rows={2}
+            className="wf-textarea nodrag nopan nowheel"
+            rows={4}
             value={cfg.prompt || ""}
             placeholder={t("wfPromptTextPlaceholder")}
+            onWheel={(e) => e.stopPropagation()}
             onChange={(e) => {
               const val = e.target.value;
               runtime.onUpdateNodeConfig(id, (prev) => ({ ...prev, prompt: val }));

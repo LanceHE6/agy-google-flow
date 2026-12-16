@@ -12,6 +12,7 @@ import { FlowWorkflowStore } from "./workflow-store.mjs";
 import { FlowWorkflowRunner } from "./workflow-runner.mjs";
 import { applyPluginUpdate, checkPluginUpdate, getPluginInfo } from "./updater.mjs";
 import { LocalMediaServer, getOrCreateVideoPosterDataUrl } from "./media-server.mjs";
+import { extractVideoKeyframes } from "./frame-extractor.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = path.resolve(__dirname, "..");
@@ -1894,6 +1895,61 @@ server.registerTool(
         workflowsChanged,
         runsChanged,
         changed,
+      },
+    };
+  })
+);
+
+// 39. Extract batch keyframes from a local reference video
+server.registerTool(
+  "flow_extract_keyframes",
+  {
+    title: "Extract keyframes from a local video",
+    description:
+      "Batch-extract keyframe PNGs from a local video file at explicit timestamps (seconds) or evenly spaced intervals into workflow-frames so they can be used as reference images or start/end frames in generation workflows.",
+    inputSchema: {
+      videoPath: z.string().min(1).describe("Absolute local path to the reference video (.mp4/.webm/.mov)"),
+      timestamps: z
+        .array(z.number().min(0))
+        .min(1)
+        .max(12)
+        .optional()
+        .describe("Optional list of target timestamps in seconds (e.g. [0, 2.5, 5, 8]). Overrides count when provided."),
+      count: z
+        .number()
+        .int()
+        .min(2)
+        .max(12)
+        .optional()
+        .describe("Optional number of evenly spaced keyframes to extract (2-12, default 4) when timestamps is omitted."),
+      prefix: z
+        .string()
+        .max(40)
+        .optional()
+        .describe("Optional filename prefix for extracted PNGs"),
+    },
+  },
+  wrapTool(async ({ videoPath, timestamps, count, prefix }) => {
+    const res = await extractVideoKeyframes({
+      videoPath,
+      timestamps,
+      count,
+      prefix,
+      outputDir: workflowStore.workflowFramesDir,
+    });
+    const summaryLines = res.frames.map(
+      (f) => `  #${f.index + 1} (${f.timestampSec}s): ${f.path}`
+    );
+    return {
+      content: [
+        {
+          type: "text",
+          text: `已从视频抽取 ${res.count} 张关键帧（总时长 ${res.duration}s）：\n${summaryLines.join("\n")}`,
+        },
+      ],
+      structuredContent: {
+        ok: true,
+        ...res,
       },
     };
   })

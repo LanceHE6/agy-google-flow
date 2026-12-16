@@ -13,6 +13,7 @@ export type HandlePortType = PortType | "media";
 export type WorkflowNodeType =
   | "prompt"
   | "template"
+  | "motion_script"
   | "media"
   | "image_gen"
   | "video_gen"
@@ -59,6 +60,23 @@ export interface PromptNodeConfig {
 export interface TemplateNodeConfig {
   template: string;
   variables: string[];
+}
+
+export type MotionPacing = "slow" | "normal" | "dynamic" | "fast";
+
+export interface MotionScriptBeat {
+  startSec: number;
+  endSec: number;
+  action: string;
+  camera: string;
+  expression: string;
+}
+
+export interface MotionScriptNodeConfig {
+  subject: string;
+  style: string;
+  pacing: MotionPacing;
+  beats: MotionScriptBeat[];
 }
 
 export interface MediaNodeConfig {
@@ -119,6 +137,7 @@ export interface OutputNodeConfig {
 export type WorkflowNodeConfig =
   | PromptNodeConfig
   | TemplateNodeConfig
+  | MotionScriptNodeConfig
   | MediaNodeConfig
   | ImageGenNodeConfig
   | VideoGenNodeConfig

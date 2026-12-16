@@ -4583,11 +4583,64 @@
 
   .wf-textarea {
     width: 100%;
-    padding: 6px 8px;
+    padding: 7px 9px;
     font-size: 12px;
-    line-height: 1.4;
+    line-height: 1.48;
     resize: vertical;
-    min-height: 54px;
+    min-height: 76px;
+    overflow-y: auto;
+  }
+
+  .wf-textarea-lg {
+    min-height: 120px;
+  }
+
+  .wf-motion-beat-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    max-height: 240px;
+    overflow-y: auto;
+    padding-right: 2px;
+  }
+
+  .wf-motion-beat-card {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    padding: 6px 7px;
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--border);
+    background: var(--bg-subtle);
+  }
+
+  .wf-motion-beat-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .wf-motion-time-range {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .wf-motion-sec-input {
+    width: 52px;
+    text-align: center;
+    padding: 3px 4px;
+  }
+
+  .wf-motion-time-sep,
+  .wf-motion-time-unit {
+    font-size: 11px;
+    color: var(--fg-3);
+  }
+
+  .wf-motion-action-textarea {
+    min-height: 52px;
   }
 
   .wf-select {

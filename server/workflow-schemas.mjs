@@ -20,6 +20,7 @@ export const PORT_COLORS = Object.freeze({
 export const NODE_TYPES = /** @type {const} */ ([
   "prompt",
   "template",
+  "motion_script",
   "media",
   "image_gen",
   "video_gen",
@@ -121,6 +122,95 @@ export const TemplateConfigSchema = z
     template: cfg.template,
     variables: normalizeTemplateVariables(cfg.template, cfg.variables),
   }));
+
+export const MotionBeatSchema = z.object({
+  startSec: z.number().min(0).max(60).default(0),
+  endSec: z.number().min(0).max(60).default(3),
+  action: z.string().default(""),
+  camera: z.string().default(""),
+  expression: z.string().default(""),
+});
+
+export const MotionScriptConfigSchema = z
+  .object({
+    subject: z.string().default(""),
+    style: z.string().default(""),
+    pacing: z.enum(["slow", "normal", "dynamic", "fast"]).default("normal"),
+    beats: z
+      .array(MotionBeatSchema)
+      .min(1)
+      .max(12)
+      .default([
+        { startSec: 0, endSec: 3, action: "", camera: "", expression: "" },
+        { startSec: 3, endSec: 6, action: "", camera: "", expression: "" },
+      ]),
+  })
+  .default({
+    subject: "",
+    style: "",
+    pacing: "normal",
+    beats: [
+      { startSec: 0, endSec: 3, action: "", camera: "", expression: "" },
+      { startSec: 3, endSec: 6, action: "", camera: "", expression: "" },
+    ],
+  });
+
+const PACING_LABELS = Object.freeze({
+  slow: "slow, deliberate, fluid motion",
+  normal: "natural steady pacing",
+  dynamic: "dynamic energetic motion with clear beats",
+  fast: "fast-paced snappy motion",
+});
+
+function fmtSec(val) {
+  const n = Number(val);
+  if (!Number.isFinite(n) || n < 0) return "0s";
+  return Number.isInteger(n) ? `${n}s` : `${Number(n.toFixed(1))}s`;
+}
+
+export function compileMotionScript(config = {}, upstreamSubject = "") {
+  const cfg = config && typeof config === "object" ? config : {};
+  const lines = [];
+  const combinedSubject = [String(upstreamSubject || "").trim(), String(cfg.subject || "").trim()]
+    .filter(Boolean)
+    .join(" ");
+  if (combinedSubject) {
+    lines.push(`Subject & Scene: ${combinedSubject}`);
+  }
+  const style = String(cfg.style || "").trim();
+  if (style) {
+    lines.push(`Style & Framing: ${style}`);
+  }
+  const pacing = String(cfg.pacing || "normal");
+  if (pacing !== "normal" && PACING_LABELS[pacing]) {
+    lines.push(`Pacing: ${PACING_LABELS[pacing]}`);
+  }
+
+  const rawBeats = Array.isArray(cfg.beats) ? cfg.beats : [];
+  const sortedBeats = [...rawBeats]
+    .map((b) => ({
+      startSec: Number.isFinite(Number(b?.startSec)) ? Math.max(0, Number(b.startSec)) : 0,
+      endSec: Number.isFinite(Number(b?.endSec)) ? Math.max(0, Number(b.endSec)) : 0,
+      action: String(b?.action || "").trim(),
+      camera: String(b?.camera || "").trim(),
+      expression: String(b?.expression || "").trim(),
+    }))
+    .filter((b) => b.action || b.camera || b.expression)
+    .sort((a, b) => a.startSec - b.startSec || a.endSec - b.endSec);
+
+  if (sortedBeats.length > 0) {
+    lines.push("Timeline Motion Script:");
+    for (const beat of sortedBeats) {
+      const end = Math.max(beat.startSec, beat.endSec);
+      const parts = [];
+      if (beat.action) parts.push(beat.action);
+      if (beat.camera) parts.push(`Camera: ${beat.camera}`);
+      if (beat.expression) parts.push(`Expression: ${beat.expression}`);
+      lines.push(`- ${fmtSec(beat.startSec)}-${fmtSec(end)}: ${parts.join(" | ")}`);
+    }
+  }
+  return lines.join("\n").trim();
+}
 
 export const MediaConfigSchema = z
   .object({
@@ -273,6 +363,7 @@ function makeNodeSchema(type, configSchema) {
 export const WorkflowNodeSchema = z.discriminatedUnion("type", [
   makeNodeSchema("prompt", PromptConfigSchema),
   makeNodeSchema("template", TemplateConfigSchema),
+  makeNodeSchema("motion_script", MotionScriptConfigSchema),
   makeNodeSchema("media", MediaConfigSchema),
   makeNodeSchema("image_gen", ImageGenConfigSchema),
   makeNodeSchema("video_gen", VideoGenConfigSchema),
@@ -361,6 +452,10 @@ export const WorkflowRunSchema = z.object({
 const STATIC_PORT_SPECS = Object.freeze({
   prompt: {
     inputs: [],
+    outputs: [{ id: "out", type: "text" }],
+  },
+  motion_script: {
+    inputs: [{ id: "subject", type: "text", accepts: ["text"], multiple: false }],
     outputs: [{ id: "out", type: "text" }],
   },
   media: {

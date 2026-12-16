@@ -44,6 +44,7 @@ import { TypedEdge } from "./TypedEdge";
 import { WorkflowToolbar } from "./WorkflowToolbar";
 import { PromptNode } from "./nodes/PromptNode";
 import { TemplateNode } from "./nodes/TemplateNode";
+import { MotionScriptNode } from "./nodes/MotionScriptNode";
 import { MediaNode } from "./nodes/MediaNode";
 import { ImageGenNode } from "./nodes/ImageGenNode";
 import { VideoGenNode } from "./nodes/VideoGenNode";
@@ -55,6 +56,7 @@ import { OutputNode } from "./nodes/OutputNode";
 const NODE_TYPES: NodeTypes = {
   prompt: PromptNode as NodeTypes[string],
   template: TemplateNode as NodeTypes[string],
+  motion_script: MotionScriptNode as NodeTypes[string],
   media: MediaNode as NodeTypes[string],
   image_gen: ImageGenNode as NodeTypes[string],
   video_gen: VideoGenNode as NodeTypes[string],

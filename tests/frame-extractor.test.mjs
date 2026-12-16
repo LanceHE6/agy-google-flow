@@ -3,13 +3,16 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { execFileSync } from "node:child_process";
 import { chromium } from "playwright-core";
 
 import { FlowStoreError } from "../server/store.mjs";
 import {
   extractVideoFrame,
+  extractVideoKeyframes,
   findLocalChromiumExecutable,
 } from "../server/frame-extractor.mjs";
+import { resolveFfmpegBinary } from "../server/video-concat.mjs";
 
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
@@ -219,4 +222,58 @@ test("extractVideoFrame uses browserMgr.runExclusive + ephemeral page when brows
       }),
     (err) => err instanceof FlowStoreError && err.code === "LOGIN_WINDOW_OPEN"
   );
+});
+
+test("extractVideoKeyframes batch-extracts PNG keyframes by count and explicit timestamps", async () => {
+  const ffmpegBin = resolveFfmpegBinary();
+  assert.ok(ffmpegBin, "ffmpeg-static or system ffmpeg must be available");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gf-kf-test-"));
+  const videoPath = path.join(tmpDir, "dance.mp4");
+  const outDir = path.join(tmpDir, "frames");
+  try {
+    execFileSync(
+      ffmpegBin,
+      [
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc=duration=3:size=320x180:rate=10",
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        videoPath,
+      ],
+      { stdio: "pipe", timeout: 15000 }
+    );
+
+    const byCount = await extractVideoKeyframes({
+      videoPath,
+      count: 4,
+      outputDir: outDir,
+      prefix: "ref",
+      ffmpegBin,
+    });
+    assert.equal(byCount.count, 4);
+    assert.ok(byCount.duration >= 2.8);
+    for (const f of byCount.frames) {
+      assert.ok(fs.existsSync(f.path));
+      assert.ok(fs.readFileSync(f.path).subarray(0, 8).equals(PNG_SIGNATURE));
+    }
+
+    const byTs = await extractVideoKeyframes({
+      videoPath,
+      timestamps: [0, 1.5, 99],
+      outputDir: outDir,
+      prefix: "ts",
+      ffmpegBin,
+    });
+    assert.equal(byTs.count, 3);
+    assert.equal(byTs.frames[0].timestampSec, 0);
+    assert.equal(byTs.frames[1].timestampSec, 1.5);
+    assert.ok(byTs.frames[2].timestampSec <= byTs.duration);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

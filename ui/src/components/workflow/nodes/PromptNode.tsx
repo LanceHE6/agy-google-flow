@@ -22,11 +22,12 @@ export const PromptNode: React.FC<NodeProps<RfWorkflowNode>> = ({ id, data, sele
       outputs={[{ id: "out", label: t("wfPortOut"), portType: "text" }]}
     >
       <textarea
-        className="wf-textarea nodrag nopan"
-        rows={3}
+        className="wf-textarea wf-textarea-lg nodrag nopan nowheel"
+        rows={6}
         value={cfg.text || ""}
         placeholder={t("wfPromptTextPlaceholder")}
         aria-label={t("wfNodePrompt")}
+        onWheel={(e) => e.stopPropagation()}
         onChange={(e) => {
           const val = e.target.value;
           runtime.onUpdateNodeConfig(id, (prev) => ({ ...prev, text: val }));
