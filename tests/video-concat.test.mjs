@@ -6,18 +6,24 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 
 import { FlowStoreError } from "../server/store.mjs";
-import { buildConcatFilterComplex, concatVideos } from "../server/video-concat.mjs";
+import {
+  buildConcatFilterComplex,
+  concatVideos,
+  parseVideoMetaFromFfmpegStderr,
+  resolveFfmpegBinary,
+} from "../server/video-concat.mjs";
 
 function makeTempDir(prefix = "flow-concat-test-") {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
-function hasSystemFfmpeg() {
+function getAvailableFfmpeg() {
+  const bin = resolveFfmpegBinary();
   try {
-    execFileSync("ffmpeg", ["-version"], { stdio: "ignore", timeout: 5000 });
-    return true;
+    execFileSync(bin, ["-version"], { stdio: "ignore", timeout: 5000 });
+    return bin;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -134,9 +140,27 @@ test("concatVideos reports FFMPEG_NOT_FOUND on ENOENT and falls back to re-encod
   assert.equal(fs.existsSync(out), true);
 });
 
-test("concatVideos integrates with real ffmpeg when available (hard cut & fade transition)", async (t) => {
-  if (!hasSystemFfmpeg()) {
-    t.skip("system ffmpeg not installed in test environment");
+test("parseVideoMetaFromFfmpegStderr extracts duration, resolution, codec, pixel format, and audio", () => {
+  const sample = [
+    "Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'clip.mp4':",
+    "  Duration: 00:00:08.24, start: 0.000000, bitrate: 1450 kb/s",
+    "  Stream #0:0[0x1](und): Video: h264 (High) (avc1 / 0x31637661), yuv420p(tv, bt709, progressive), 1280x720 [SAR 1:1 DAR 16:9], 1320 kb/s, 24 fps",
+    "  Stream #0:1[0x2](und): Audio: aac (LC) (mp4a / 0x6134706D), 44100 Hz, stereo, fltp, 128 kb/s",
+  ].join("\n");
+  const meta = parseVideoMetaFromFfmpegStderr(sample);
+  assert.equal(meta.probed, true);
+  assert.equal(meta.duration, 8.24);
+  assert.equal(meta.width, 1280);
+  assert.equal(meta.height, 720);
+  assert.equal(meta.codec, "h264");
+  assert.equal(meta.pixFmt, "yuv420p");
+  assert.equal(meta.hasAudio, true);
+});
+
+test("concatVideos integrates with bundled/system ffmpeg (hard cut, fade & fadeblack transitions)", async (t) => {
+  const ffmpegBin = getAvailableFfmpeg();
+  if (!ffmpegBin) {
+    t.skip("neither bundled ffmpeg-static nor system ffmpeg is available");
     return;
   }
 
@@ -146,12 +170,12 @@ test("concatVideos integrates with real ffmpeg when available (hard cut & fade t
   const clip1 = path.join(dir, "clip1.mp4");
   const clip2 = path.join(dir, "clip2.mp4");
   execFileSync(
-    "ffmpeg",
+    ffmpegBin,
     ["-y", "-f", "lavfi", "-i", "color=c=red:s=320x180:d=1:r=24", "-c:v", "libx264", "-pix_fmt", "yuv420p", clip1],
     { stdio: "ignore", timeout: 20000 }
   );
   execFileSync(
-    "ffmpeg",
+    ffmpegBin,
     ["-y", "-f", "lavfi", "-i", "color=c=blue:s=320x180:d=1:r=24", "-c:v", "libx264", "-pix_fmt", "yuv420p", clip2],
     { stdio: "ignore", timeout: 20000 }
   );
@@ -171,4 +195,15 @@ test("concatVideos integrates with real ffmpeg when available (hard cut & fade t
   assert.equal(fadeRes.transition, "fade");
   assert.equal(fadeRes.engine, "ffmpeg-fade");
   assert.ok(fs.statSync(outFade).size > 1000);
+
+  const outBlack = path.join(dir, "merged_black.mp4");
+  const blackRes = await concatVideos({
+    videoPaths: [clip1, clip2],
+    outputPath: outBlack,
+    transition: "fadeblack",
+    transitionDuration: 0.3,
+  });
+  assert.equal(blackRes.transition, "fadeblack");
+  assert.equal(blackRes.engine, "ffmpeg-fadeblack");
+  assert.ok(fs.statSync(outBlack).size > 1000);
 });

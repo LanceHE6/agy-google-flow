@@ -5,6 +5,7 @@ import http from "node:http";
 import { execFile as nodeExecFile, execFileSync } from "node:child_process";
 import { chromium } from "playwright-core";
 import { FlowStoreError, guessMimeType } from "./store.mjs";
+import { resolveFfmpegBinary } from "./video-concat.mjs";
 
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
@@ -651,10 +652,16 @@ export async function extractVideoFrame({
   signal,
   forceFallback = false,
   execFileFn = nodeExecFile,
-  ffmpegBin = "ffmpeg",
+  ffmpegBin,
   ffprobeBin = "ffprobe",
 } = {}) {
   checkAborted(signal);
+  const resolvedFfmpegBin =
+    typeof ffmpegBin === "string" && ffmpegBin.trim()
+      ? ffmpegBin.trim()
+      : execFileFn === nodeExecFile
+        ? resolveFfmpegBinary()
+        : "ffmpeg";
 
   if (typeof videoPath !== "string" || !videoPath.trim() || videoPath.includes("\0")) {
     throw new FlowStoreError("INVALID_ARGUMENT", "视频路径无效");
@@ -685,7 +692,7 @@ export async function extractVideoFrame({
       outputPath: resolvedOut,
       signal,
       execFileFn,
-      ffmpegBin,
+      ffmpegBin: resolvedFfmpegBin,
       ffprobeBin,
     });
     if (ffRes.available) {

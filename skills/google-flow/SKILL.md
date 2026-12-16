@@ -98,6 +98,6 @@ description: >-
    - 调用 `flow_run_workflow({ workflowId, granularity?, startNodeId?, wait: true })` 启动执行。
    - 若遇到开启「暂停等待选择」的 `picker` 节点，`flow_run_workflow` 会立即唤醒并返回 `{ ok: true, waitingForInput: true, waitingNodeId, candidates, run }`。将候选图路径/编号展示给用户确认后，调用 `flow_resume_workflow_run({ runId: run.id, selectedIndices: [...] })`（或传 `selectedPaths`）继续执行下游节点。
    - 若返回 `timedOutWhileWaiting: true`，间隔轮询 `flow_get_workflow_run({ runId: run.id })` 直至终态或 `waiting_input`；若后续节点因临时错误或风控中断，已完成的上游节点缓存会保留在 `workflow-runs.json` 中，待问题解决后可直接调用 `flow_resume_workflow_run({ runId: run.id })` 续跑。
-   - `frame_extract` 节点优先使用系统 `ffmpeg` 抽帧；若宿主未安装 `ffmpeg`，会自动回退到插件内置 Playwright/Chromium 离屏 `<video>` + `<canvas>` 截帧并落盘 PNG 至 `<dataDir>/workflow-frames/`，无需额外系统依赖。
-   - `video_concat` 节点支持动态多路有序 `video` 输入（`clip_1`, `clip_2`, ...）及转场效果（`none` 硬切 / `fade` 交叉淡化 / `fadeblack` 渐黑过渡，时长 `0.2–2.0s`），依赖系统 `ffmpeg` 拼接并落盘 MP4 至 `<dataDir>/workflow-videos/`。
+   - `frame_extract` 节点优先使用内置 `ffmpeg-static`（或系统 `ffmpeg`）抽帧；若均不可用则自动回退到插件内置 Playwright/Chromium 离屏 `<video>` + `<canvas>` 截帧并落盘 PNG 至 `<dataDir>/workflow-frames/`。
+   - `video_concat` 节点支持动态多路有序 `video` 输入（`clip_1`, `clip_2`, ...）及转场效果（`none` 硬切 / `fade` 交叉淡化 / `fadeblack` 渐黑过渡，时长 `0.2–2.0s`），内置 `ffmpeg-static` 开箱即用，拼接落盘 MP4 至 `<dataDir>/workflow-videos/`。
    - 若工作流执行期间遇到 `AUTH_REQUIRED`、`NEEDS_ATTENTION` 或 `CAPTCHA_OR_CHALLENGE`，工作流会立即失败/中止并保留上游缓存，**绝不尝试绕过**，应提示用户手动完成验证后恢复运行。

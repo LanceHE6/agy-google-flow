@@ -3,9 +3,68 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { execFile as nodeExecFile } from "node:child_process";
+import ffmpegStatic from "ffmpeg-static";
 import { FlowStoreError } from "./store.mjs";
 
 export const VIDEO_CONCAT_TRANSITIONS = /** @type {const} */ (["none", "fade", "fadeblack"]);
+
+export function resolveFfmpegBinary() {
+  const envPath = String(process.env.GOOGLE_FLOW_FFMPEG_PATH || "").trim();
+  if (envPath && fs.existsSync(envPath)) {
+    return envPath;
+  }
+  if (typeof ffmpegStatic === "string" && ffmpegStatic.trim() && fs.existsSync(ffmpegStatic)) {
+    return ffmpegStatic;
+  }
+  return "ffmpeg";
+}
+
+export function parseVideoMetaFromFfmpegStderr(stderr = "") {
+  const text = String(stderr || "");
+  let duration = null;
+  const durMatch = text.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/i);
+  if (durMatch) {
+    const h = Number(durMatch[1]);
+    const m = Number(durMatch[2]);
+    const s = Number(durMatch[3]);
+    const total = h * 3600 + m * 60 + s;
+    if (Number.isFinite(total) && total > 0) {
+      duration = total;
+    }
+  }
+
+  let width = null;
+  let height = null;
+  let codec = "";
+  let pixFmt = "";
+  const videoLineMatch = text.match(/Stream\s+#[^\n]*?Video:\s*([^\n]+)/i);
+  if (videoLineMatch) {
+    const line = videoLineMatch[1];
+    const codecMatch = line.match(/^([a-zA-Z0-9_]+)/);
+    if (codecMatch) codec = codecMatch[1].toLowerCase();
+    const dimMatch = line.match(/,\s*(\d{2,5})x(\d{2,5})(?:\s|,|\[)/);
+    if (dimMatch) {
+      width = Number(dimMatch[1]);
+      height = Number(dimMatch[2]);
+    }
+    const pixMatch = line.match(/\b(yuv[a-z0-9_]+|rgb[a-z0-9_]+|gbr[a-z0-9_]+|nv12)\b/i);
+    if (pixMatch) {
+      pixFmt = pixMatch[1].toLowerCase();
+    }
+  }
+
+  const hasAudio = /Stream\s+#[^\n]*?Audio:/i.test(text);
+  const probed = duration !== null || (width !== null && height !== null);
+  return {
+    duration,
+    width,
+    height,
+    codec,
+    pixFmt,
+    hasAudio,
+    probed,
+  };
+}
 
 function checkAborted(signal) {
   if (signal?.aborted) {
@@ -74,7 +133,7 @@ function normalizeTransitionDuration(val) {
   return Math.max(0.2, Math.min(2.0, Math.round(n * 10) / 10));
 }
 
-async function probeVideoMeta(videoPath, { signal, execFileFn = nodeExecFile } = {}) {
+async function probeVideoMeta(videoPath, { signal, execFileFn = nodeExecFile, ffmpegBin = "ffmpeg" } = {}) {
   try {
     const { stdout } = await execFileAsync(
       "ffprobe",
@@ -112,16 +171,35 @@ async function probeVideoMeta(videoPath, { signal, execFileFn = nodeExecFile } =
     if (err instanceof FlowStoreError && err.code === "CANCELLED") {
       throw err;
     }
-    return {
-      duration: null,
-      width: null,
-      height: null,
-      codec: "",
-      pixFmt: "",
-      hasAudio: false,
-      probed: false,
-    };
   }
+
+  // Fallback when system ffprobe is unavailable (e.g. bundled ffmpeg-static only ships ffmpeg):
+  // parse Duration / resolution / codec / audio stream from `ffmpeg -hide_banner -i <videoPath>` stderr.
+  try {
+    await execFileAsync(ffmpegBin, ["-hide_banner", "-i", videoPath], {
+      signal,
+      timeout: 15000,
+      execFileFn,
+    });
+  } catch (err) {
+    if (err instanceof FlowStoreError && err.code === "CANCELLED") {
+      throw err;
+    }
+    const parsed = parseVideoMetaFromFfmpegStderr(err?.stderr || err?.message || "");
+    if (parsed.probed) {
+      return parsed;
+    }
+  }
+
+  return {
+    duration: null,
+    width: null,
+    height: null,
+    codec: "",
+    pixFmt: "",
+    hasAudio: false,
+    probed: false,
+  };
 }
 
 function canUseStreamCopy(metas) {
@@ -152,7 +230,7 @@ export function buildConcatFilterComplex(metas, { transition = "none", transitio
   const filters = [];
   for (let i = 0; i < n; i += 1) {
     filters.push(
-      `[${i}:v]scale=${targetW}:${targetH}:force_original_aspect_ratio=decrease,pad=${targetW}:${targetH}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps=30,format=yuv420p,setpts=PTS-STARTPTS[v${i}]`
+      `[${i}:v]scale=${targetW}:${targetH}:force_original_aspect_ratio=decrease,pad=${targetW}:${targetH}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,setpts=PTS-STARTPTS,fps=30,format=yuv420p[v${i}]`
     );
     if (anyAudio) {
       if (metas[i].hasAudio) {
@@ -237,8 +315,15 @@ export async function concatVideos({
   transitionDuration = 0.5,
   signal,
   execFileFn = nodeExecFile,
+  ffmpegBin,
 } = {}) {
   checkAborted(signal);
+  const effectiveFfmpegBin =
+    typeof ffmpegBin === "string" && ffmpegBin.trim()
+      ? ffmpegBin.trim()
+      : execFileFn === nodeExecFile
+        ? resolveFfmpegBinary()
+        : "ffmpeg";
   if (!Array.isArray(videoPaths) || videoPaths.length < 2) {
     throw new FlowStoreError("INVALID_ARGUMENT", "视频拼接节点至少需要 2 个有效的输入视频。");
   }
@@ -262,7 +347,7 @@ export async function concatVideos({
   const metas = [];
   for (const vp of resolvedInputs) {
     checkAborted(signal);
-    metas.push(await probeVideoMeta(vp, { signal, execFileFn }));
+    metas.push(await probeVideoMeta(vp, { signal, execFileFn, ffmpegBin: effectiveFfmpegBin }));
   }
 
   // Fast path: lossless stream copy when no transition and specs appear compatible
@@ -275,7 +360,7 @@ export async function concatVideos({
       const content = resolvedInputs.map((p) => `file '${escapeConcatListPath(p)}'`).join("\n") + "\n";
       fs.writeFileSync(listFile, content, "utf8");
       await execFileAsync(
-        "ffmpeg",
+        effectiveFfmpegBin,
         [
           "-y",
           "-f",
@@ -332,7 +417,7 @@ export async function concatVideos({
     transitionDuration: effDur,
   });
 
-  const args = ["-y"];
+  const args = ["-hide_banner", "-loglevel", "error", "-y"];
   for (const vp of resolvedInputs) {
     args.push("-i", vp);
   }
@@ -359,7 +444,7 @@ export async function concatVideos({
   args.push("-movflags", "+faststart", resolvedOut);
 
   try {
-    await execFileAsync("ffmpeg", args, { signal, timeout: 300000, execFileFn });
+    await execFileAsync(effectiveFfmpegBin, args, { signal, timeout: 300000, execFileFn });
   } catch (err) {
     try {
       if (fs.existsSync(resolvedOut)) fs.unlinkSync(resolvedOut);
@@ -375,7 +460,7 @@ export async function concatVideos({
         "未检测到系统 ffmpeg，无法执行视频拼接。请先安装 ffmpeg 并将其加入系统 PATH 后重试。"
       );
     }
-    const detail = String(err?.stderr || err?.message || "ffmpeg 执行失败").slice(0, 300);
+    const detail = String(err?.stderr || err?.message || "ffmpeg 执行失败").trim().slice(-300);
     throw new FlowStoreError("VIDEO_CONCAT_FAILED", `视频拼接失败：${detail}`);
   }
 
