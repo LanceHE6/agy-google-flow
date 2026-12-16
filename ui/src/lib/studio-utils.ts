@@ -5,6 +5,7 @@ import type {
   Job,
   JobMode,
   JobOutput,
+  MediaPreviewEntry,
   ModelOption,
   Project,
   ResolvedAlert,
@@ -235,6 +236,33 @@ export function isSafeDataUrl(url: unknown): url is string {
     typeof url === "string" &&
     /^data:(?:image|video)\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+$/i.test(url)
   );
+}
+
+export function isSafeLocalStreamUrl(url: unknown): url is string {
+  return (
+    typeof url === "string" &&
+    /^http:\/\/127\.0\.0\.1:\d{1,5}\/media\?[A-Za-z0-9%._~&=-]+$/.test(url)
+  );
+}
+
+export function resolveVideoPosterSrc(entry?: MediaPreviewEntry | null): string | null {
+  if (!entry) return null;
+  if (isSafeAvatarUrl(entry.posterDataUrl)) return entry.posterDataUrl;
+  return null;
+}
+
+export function resolvePlayableVideoSrc(entry?: MediaPreviewEntry | null): string | null {
+  if (!entry) return null;
+  if (isSafeLocalStreamUrl(entry.streamUrl)) return entry.streamUrl;
+  if (entry.previewable && isSafeDataUrl(entry.dataUrl)) return entry.dataUrl;
+  return null;
+}
+
+export function resolveImagePreviewSrc(entry?: MediaPreviewEntry | null): string | null {
+  if (!entry) return null;
+  if (entry.previewable && isSafeDataUrl(entry.dataUrl)) return entry.dataUrl;
+  if (isSafeLocalStreamUrl(entry.streamUrl)) return entry.streamUrl;
+  return null;
 }
 
 export function isSafeAvatarUrl(url: unknown): url is string {

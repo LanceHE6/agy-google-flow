@@ -492,6 +492,7 @@ export class FlowStore {
     this.defaultOutputDir = path.join(this.dataDir, "outputs");
     this.defaultExportsDir = path.join(this.dataDir, "exports");
     this.defaultUploadsDir = path.join(this.dataDir, "uploads");
+    this.thumbnailsDir = path.join(this.dataDir, "thumbnails");
     this.stateFile = path.join(this.dataDir, "state.json");
     this._revision = 0;
     fs.mkdirSync(this.dataDir, { recursive: true });
@@ -1436,6 +1437,10 @@ export class FlowStore {
       realTarget: targetReal || target,
       stat,
     };
+  }
+
+  assertRecordedMediaPath(filePath, { allowPathCheck } = {}) {
+    return this._assertRecordedOutput(filePath, { allowPathCheck });
   }
 
   readRecordedMediaPreview(input) {

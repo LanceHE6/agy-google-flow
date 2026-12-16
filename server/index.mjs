@@ -5,12 +5,13 @@ import { fileURLToPath } from "node:url";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import { FlowStore, FlowStoreError, validateMediaInputPaths } from "./store.mjs";
+import { FlowStore, FlowStoreError, guessMimeType, validateMediaInputPaths } from "./store.mjs";
 import { FlowBrowserManager, sanitizeErrorMessage } from "./browser.mjs";
 import { FlowJobRunner } from "./job-runner.mjs";
 import { FlowWorkflowStore } from "./workflow-store.mjs";
 import { FlowWorkflowRunner } from "./workflow-runner.mjs";
 import { applyPluginUpdate, checkPluginUpdate, getPluginInfo } from "./updater.mjs";
+import { LocalMediaServer, getOrCreateVideoPosterDataUrl } from "./media-server.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = path.resolve(__dirname, "..");
@@ -59,12 +60,28 @@ const workflowRunner = new FlowWorkflowRunner({
   jobRunner: runner,
   browserMgr,
 });
+const mediaServer = new LocalMediaServer({
+  store,
+  allowPathCheck: (p) => workflowStore.isRecordedWorkflowMedia(p),
+});
+try {
+  await mediaServer.start();
+} catch (err) {
+  console.error("[google-flow] local media server failed to start (falling back to data URLs):", err?.message || err);
+}
+
+function buildUiCsp() {
+  return mediaServer.origin ? { resourceDomains: [mediaServer.origin] } : {};
+}
 
 let shuttingDown = false;
 async function gracefulShutdown(exitCode = 0) {
   if (shuttingDown) return;
   shuttingDown = true;
   try {
+    await mediaServer.close().catch((err) => {
+      console.error("[google-flow] mediaServer close error:", err?.message || err);
+    });
     await workflowRunner.shutdown().catch((err) => {
       console.error("[google-flow] workflowRunner shutdown error:", err?.message || err);
     });
@@ -120,7 +137,7 @@ server.registerResource(
     _meta: {
       ui: {
         prefersBorder: false,
-        csp: {},
+        csp: buildUiCsp(),
       },
     },
   },
@@ -133,7 +150,7 @@ server.registerResource(
         _meta: {
           ui: {
             prefersBorder: false,
-            csp: {},
+            csp: buildUiCsp(),
           },
         },
       },
@@ -504,13 +521,13 @@ server.registerTool(
   })
 );
 
-// 8. App-only: load local image/video preview as base64 data URL
+// 8. App-only: load local image/video preview (lightweight poster thumbnail + localhost Range stream URL, with optional base64 fallback)
 server.registerTool(
   "get_media_preview",
   {
     title: "Get local media preview",
     description:
-      "App-only tool to load a recorded output image (<=4 MiB) or opt-in video (<=8 MiB) as a data URL.",
+      "App-only tool to load a recorded output image preview or lightweight video poster thumbnail + localhost Range stream URL (optional base64 fallback).",
     inputSchema: {
       path: z.string().min(1),
       includeVideoDataUrl: z.boolean().optional(),
@@ -518,11 +535,60 @@ server.registerTool(
     _meta: { ui: { visibility: ["app"] } },
   },
   wrapTool(async ({ path: filePath, includeVideoDataUrl }) => {
-    const preview = store.readRecordedMediaPreview({
+    const allowPathCheck = (p) => workflowStore.isRecordedWorkflowMedia(p);
+    const verified = store.assertRecordedMediaPath(filePath, { allowPathCheck });
+    const mimeType = guessMimeType(verified.target);
+    const streamUrl = mediaServer.buildMediaUrl(verified.target);
+
+    if (mimeType.startsWith("video/")) {
+      const posterDataUrl = await getOrCreateVideoPosterDataUrl({
+        realTarget: verified.realTarget,
+        stat: verified.stat,
+        thumbnailsDir: store.thumbnailsDir,
+      });
+      if (includeVideoDataUrl) {
+        const base = store.readRecordedMediaPreview({
+          path: filePath,
+          includeVideoDataUrl: true,
+          allowPathCheck,
+        });
+        const preview = {
+          ...base,
+          previewable: Boolean(base.previewable || streamUrl),
+          posterDataUrl,
+          streamUrl,
+        };
+        return {
+          content: [{ type: "text", text: preview.previewable ? "ok" : "not previewable" }],
+          structuredContent: { ok: true, ...preview },
+        };
+      }
+      const preview = {
+        path: verified.target,
+        filename: path.basename(verified.target),
+        mimeType,
+        size: verified.stat.size,
+        previewable: Boolean(streamUrl),
+        dataUrl: null,
+        posterDataUrl,
+        streamUrl,
+      };
+      return {
+        content: [{ type: "text", text: preview.previewable || posterDataUrl ? "ok" : "not previewable" }],
+        structuredContent: { ok: true, ...preview },
+      };
+    }
+
+    const base = store.readRecordedMediaPreview({
       path: filePath,
       includeVideoDataUrl: Boolean(includeVideoDataUrl),
-      allowPathCheck: (p) => workflowStore.isRecordedWorkflowMedia(p),
+      allowPathCheck,
     });
+    const preview = {
+      ...base,
+      previewable: Boolean(base.previewable || streamUrl),
+      streamUrl,
+    };
     return {
       content: [{ type: "text", text: preview.previewable ? "ok" : "not previewable" }],
       structuredContent: { ok: true, ...preview },

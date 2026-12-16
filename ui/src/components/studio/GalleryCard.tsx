@@ -22,8 +22,9 @@ import { useI18n } from "../../lib/i18n";
 import {
   basenameOf,
   formatTime,
-  isSafeDataUrl,
   jobBadgeInfo,
+  resolveImagePreviewSrc,
+  resolveVideoPosterSrc,
 } from "../../lib/studio-utils";
 import type { Job, JobOutput, MediaPreviewEntry } from "../../lib/studio-types";
 
@@ -102,9 +103,9 @@ export const GalleryMediaCard: React.FC<GalleryMediaCardProps> = ({
   const isMissing = out.exists === false;
   const filename = out.filename || basenameOf(out.path);
   const displayTitle = (job.prompt && job.prompt.trim()) || filename;
-  const hasInlinePreview = Boolean(
-    cachedPreview?.previewable && isSafeDataUrl(cachedPreview.dataUrl)
-  );
+  const imageSrc = isImg ? resolveImagePreviewSrc(cachedPreview) : null;
+  const videoPosterSrc = isVideo ? resolveVideoPosterSrc(cachedPreview) : null;
+  const hasInlinePreview = Boolean(imageSrc || videoPosterSrc);
 
   return (
     <article
@@ -129,7 +130,7 @@ export const GalleryMediaCard: React.FC<GalleryMediaCardProps> = ({
             <span>{t("missingFile")}</span>
           </div>
         ) : isImg ? (
-          hasInlinePreview && cachedPreview?.dataUrl ? (
+          imageSrc ? (
             <button
               className="media-thumb-btn"
               data-lightbox-path={out.path}
@@ -143,7 +144,7 @@ export const GalleryMediaCard: React.FC<GalleryMediaCardProps> = ({
                   : onOpenLightbox(out.path, job.id)
               }
             >
-              <img src={cachedPreview.dataUrl} alt={filename} loading="lazy" />
+              <img src={imageSrc} alt={filename} loading="lazy" />
             </button>
           ) : (
             <button
@@ -166,28 +167,32 @@ export const GalleryMediaCard: React.FC<GalleryMediaCardProps> = ({
             </button>
           )
         ) : isVideo ? (
-          hasInlinePreview && cachedPreview?.dataUrl ? (
-            <video
-              className="media-video-player"
-              controls
-              playsInline
-              preload="metadata"
-              src={cachedPreview.dataUrl}
-            />
-          ) : (
-            <button
-              className="media-thumb-btn"
-              data-lightbox-path={out.path}
-              data-lightbox-job={job.id}
-              type="button"
-              title={displayTitle}
-              aria-label={`${t("details")}: ${filename}`}
-              onClick={() =>
-                multiSelectMode
-                  ? onToggleSelect(out.path, job.id)
-                  : onOpenLightbox(out.path, job.id)
-              }
-            >
+          <button
+            className="media-thumb-btn media-video-poster-btn"
+            data-lightbox-path={out.path}
+            data-lightbox-job={job.id}
+            type="button"
+            title={displayTitle}
+            aria-label={`${t("details")}: ${filename}`}
+            onClick={() =>
+              multiSelectMode
+                ? onToggleSelect(out.path, job.id)
+                : onOpenLightbox(out.path, job.id)
+            }
+          >
+            {videoPosterSrc ? (
+              <>
+                <img
+                  className="media-video-poster-img"
+                  src={videoPosterSrc}
+                  alt={filename}
+                  loading="lazy"
+                />
+                <span className="media-video-play-pill" aria-hidden="true">
+                  <Play size={18} fill="currentColor" strokeWidth={0} />
+                </span>
+              </>
+            ) : (
               <div className="media-placeholder">
                 <span className="media-placeholder-title" title={out.filename || filename}>
                   <Film size={15} strokeWidth={1.75} aria-hidden="true" />
@@ -196,13 +201,13 @@ export const GalleryMediaCard: React.FC<GalleryMediaCardProps> = ({
                   </span>
                 </span>
                 <span>
-                  {cachedPreview?.loading || !cachedPreview
+                  {cachedPreview?.loading
                     ? t("loadingVideo")
-                    : cachedPreview.reason || t("clickToViewOrPlay")}
+                    : t("clickToViewOrPlay")}
                 </span>
               </div>
-            </button>
-          )
+            )}
+          </button>
         ) : (
           <div className="media-placeholder">
             <ImageIcon size={18} strokeWidth={1.75} aria-hidden="true" />
@@ -232,13 +237,10 @@ export const GalleryMediaCard: React.FC<GalleryMediaCardProps> = ({
           </span>
         ) : null}
 
-        {/* Hover caption overlay: bottom on images (Flow-style), top-left on videos so native <video controls> stay 100% clickable */}
+        {/* Hover caption overlay */}
         {!isMissing ? (
           <button
-            className={cn(
-              "gallery-hover-caption",
-              isVideo && hasInlinePreview && "video-top-caption"
-            )}
+            className="gallery-hover-caption"
             type="button"
             data-lightbox-path={out.path}
             data-lightbox-job={job.id}

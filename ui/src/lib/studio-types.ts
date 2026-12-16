@@ -256,6 +256,8 @@ export interface MediaPreviewEntry {
   loading?: boolean;
   previewable: boolean;
   dataUrl: string | null;
+  posterDataUrl?: string | null;
+  streamUrl?: string | null;
   mimeType?: string;
   size?: number;
   reason?: string;

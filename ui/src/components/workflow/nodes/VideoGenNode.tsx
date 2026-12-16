@@ -1,6 +1,6 @@
 import * as React from "react";
 import type { NodeProps } from "@xyflow/react";
-import { Clapperboard, Film } from "lucide-react";
+import { Clapperboard, Film, Play } from "lucide-react";
 import { cn } from "../../../lib/cn";
 import { useI18n } from "../../../lib/i18n";
 import { ThemedSelect } from "../../ui/themed-select";
@@ -8,8 +8,8 @@ import {
   basenameOf,
   getModelsForMode,
   getVideoDurationControlKind,
-  isSafeDataUrl,
   normalizeDurationForModel,
+  resolveVideoPosterSrc,
   supportsVideoResolution,
   VIDEO_RATIOS,
 } from "../../../lib/studio-utils";
@@ -44,11 +44,12 @@ export const VideoGenNode: React.FC<NodeProps<RfWorkflowNode>> = ({ id, data, se
 
   React.useEffect(() => {
     if (outVideo) {
-      runtime.onEnsurePreview(outVideo, true);
+      runtime.onEnsurePreview(outVideo, false);
     }
   }, [outVideo, runtime]);
 
   const videoPreview = outVideo ? runtime.previewCache[outVideo] : undefined;
+  const videoPosterSrc = resolveVideoPosterSrc(videoPreview);
 
   return (
     <WorkflowNodeShell
@@ -254,14 +255,19 @@ export const VideoGenNode: React.FC<NodeProps<RfWorkflowNode>> = ({ id, data, se
 
       {outVideo ? (
         <div className="wf-video-preview-box nodrag nopan">
-          {videoPreview?.previewable && isSafeDataUrl(videoPreview.dataUrl) ? (
-            <video
-              className="wf-video-player"
-              controls
-              playsInline
-              preload="metadata"
-              src={videoPreview.dataUrl}
-            />
+          {videoPosterSrc ? (
+            <button
+              type="button"
+              className="wf-video-poster-btn"
+              title={outVideo}
+              aria-label={basenameOf(outVideo)}
+              onClick={() => runtime.onOpenLightbox(outVideo, jobId)}
+            >
+              <img className="wf-video-poster-img" src={videoPosterSrc} alt={basenameOf(outVideo)} />
+              <span className="wf-video-play-pill" aria-hidden="true">
+                <Play size={14} fill="currentColor" strokeWidth={0} />
+              </span>
+            </button>
           ) : (
             <button
               type="button"

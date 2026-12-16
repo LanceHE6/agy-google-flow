@@ -5,7 +5,9 @@ import {
   formatTime,
   getThinkingLevelLabel,
   getVideoDurationControlKind,
-  isSafeDataUrl,
+  resolveImagePreviewSrc,
+  resolvePlayableVideoSrc,
+  resolveVideoPosterSrc,
   supportsImageResolution,
   supportsVideoResolution,
 } from "../../lib/studio-utils";
@@ -110,6 +112,9 @@ export const LightboxModal: React.FC<LightboxModalProps> = ({
 
   const isImage = Boolean(media.mimeType?.startsWith("image/"));
   const isVideo = Boolean(media.mimeType?.startsWith("video/"));
+  const imageSrc = isImage ? resolveImagePreviewSrc(cachedPreview) : null;
+  const videoSrc = isVideo ? resolvePlayableVideoSrc(cachedPreview) : null;
+  const videoPosterSrc = isVideo ? resolveVideoPosterSrc(cachedPreview) : null;
   const currentNavIndex = navSequence.findIndex((item) => item.path === media.path);
   const hasPrev = currentNavIndex > 0;
   const hasNext = currentNavIndex >= 0 && currentNavIndex < navSequence.length - 1;
@@ -209,16 +214,22 @@ export const LightboxModal: React.FC<LightboxModalProps> = ({
             {media.exists === false ? (
               <div className="muted-text">{t("missingFile")}</div>
             ) : isImage ? (
-              cachedPreview?.previewable && isSafeDataUrl(cachedPreview.dataUrl) ? (
-                <img src={cachedPreview.dataUrl} alt={media.filename} />
+              imageSrc ? (
+                <img src={imageSrc} alt={media.filename} />
               ) : (
                 <div className="muted-text">
                   {cachedPreview?.loading ? t("loadingHdPreview") : t("preparingImagePreview")}
                 </div>
               )
             ) : isVideo ? (
-              cachedPreview?.previewable && isSafeDataUrl(cachedPreview.dataUrl) ? (
-                <video controls playsInline preload="metadata" src={cachedPreview.dataUrl} />
+              videoSrc ? (
+                <video
+                  controls
+                  playsInline
+                  preload="metadata"
+                  poster={videoPosterSrc || undefined}
+                  src={videoSrc}
+                />
               ) : (
                 <div className="muted-text">
                   {cachedPreview?.loading

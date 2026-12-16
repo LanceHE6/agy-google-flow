@@ -106,12 +106,14 @@ test("MCP stdio server exposes resource + all 24 tools with unified error envelo
   const studioRes = resourcesRes.resources.find((r) => r.uri === "ui://google-flow/studio.html");
   assert.ok(studioRes, "studio.html resource should be listed");
   assert.equal(studioRes.mimeType, "text/html;profile=mcp-app");
-  assert.deepEqual(studioRes._meta?.ui?.csp, {});
+  const listDomains = studioRes._meta?.ui?.csp?.resourceDomains || [];
+  assert.equal(listDomains.length, 1, "CSP resourceDomains must expose only the loopback media server origin");
+  assert.match(listDomains[0], /^http:\/\/127\.0\.0\.1:\d+$/);
   assert.equal(studioRes._meta?.ui?.prefersBorder, false);
 
   const readRes = await client.readResource({ uri: "ui://google-flow/studio.html" });
   assert.ok(readRes.contents[0].text.includes("<!doctype html>") || readRes.contents[0].text.includes("<html"));
-  assert.deepEqual(readRes.contents[0]._meta?.ui?.csp, {});
+  assert.deepEqual(readRes.contents[0]._meta?.ui?.csp, studioRes._meta?.ui?.csp);
   assert.equal(readRes.contents[0]._meta?.ui?.prefersBorder, false);
 
   // 2. Verify all 24 tools & app-only visibility on new tools
@@ -251,8 +253,20 @@ test("MCP stdio server exposes resource + all 24 tools with unified error envelo
     name: "get_media_preview",
     arguments: { path: vidFile },
   });
-  assert.equal(vidPreviewDefault.structuredContent.previewable, false);
-  assert.equal(vidPreviewDefault.structuredContent.dataUrl, null);
+  assert.equal(vidPreviewDefault.structuredContent.dataUrl, null, "Default video preview must not inline video base64");
+  assert.equal(vidPreviewDefault.structuredContent.previewable, true, "Default video preview exposes localhost streamUrl");
+  assert.match(vidPreviewDefault.structuredContent.streamUrl, /^http:\/\/127\.0\.0\.1:\d+\/media\?token=/);
+
+  // Verify the localhost streamUrl serves byte ranges and rejects invalid tokens
+  const rangeRes = await fetch(vidPreviewDefault.structuredContent.streamUrl, {
+    headers: { Range: "bytes=0-3" },
+  });
+  assert.equal(rangeRes.status, 206);
+  assert.equal(await rangeRes.text(), "mp4-");
+
+  const badTokenUrl = vidPreviewDefault.structuredContent.streamUrl.replace(/token=[^&]+/, "token=invalid");
+  const forbiddenRes = await fetch(badTokenUrl);
+  assert.equal(forbiddenRes.status, 403);
 
   const vidPreviewInline = await client.callTool({
     name: "get_media_preview",

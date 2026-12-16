@@ -404,15 +404,17 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
       if (name === "flow_list_models") return defaultModelsResponse();
       if (name === "get_media_preview") {
         previewRequestedPaths.add(args.path);
+        const isMp4 = args.path.endsWith(".mp4");
         return {
           content: [{ type: "text", text: "ok" }],
           structuredContent: {
             path: args.path,
-            mimeType: args.path.endsWith(".mp4") ? "video/mp4" : "image/png",
-            previewable: args.path.endsWith(".mp4") ? Boolean(args.includeVideoDataUrl) : true,
-            dataUrl: args.path.endsWith(".mp4")
+            mimeType: isMp4 ? "video/mp4" : "image/png",
+            previewable: isMp4 ? Boolean(args.includeVideoDataUrl) : true,
+            dataUrl: isMp4
               ? (args.includeVideoDataUrl ? TINY_VIDEO_DATA_URL : null)
               : TINY_PNG_DATA_URL,
+            posterDataUrl: isMp4 ? TINY_PNG_DATA_URL : null,
           },
         };
       }
@@ -437,13 +439,18 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
     await frame.locator(".composer-dock").waitFor({ state: "visible" });
     await frame.locator("#credits-pill").getByText("1,050 积分").waitFor({ state: "visible" });
 
-    // Wait for thumbnail #14 (beyond 12 items!) AND auto-loaded video preview
+    // Wait for thumbnail #14 (beyond 12 items!) AND lightweight video poster thumbnail (no eager <video> element in gallery cards)
     await frame.locator("img[alt='img_14.png']").waitFor({ state: "visible", timeout: 8000 });
-    await frame.locator("video.media-video-player").waitFor({ state: "visible", timeout: 8000 });
+    await frame.locator("img.media-video-poster-img").waitFor({ state: "visible", timeout: 8000 });
+    assert.equal(
+      await frame.locator("video.media-video-player").count(),
+      0,
+      "Gallery cards must render lightweight poster images instead of eager <video> players to prevent OOM"
+    );
     assert.equal(
       previewRequestedPaths.size,
       15,
-      "All 14 image thumbnails plus 1 auto-loaded video preview must load"
+      "All 14 image thumbnails plus 1 lightweight video poster must load"
     );
 
     // Verify wide sidebar is visible and not collapsed
@@ -1455,34 +1462,26 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
     await frame.locator("#lightbox-modal").waitFor({ state: "detached" });
     await frame.locator("[data-media-path='/tmp/flow-outputs/g_1.png']").waitFor({ state: "detached" });
 
-    // Card inline video preview auto-loads video.media-video-player via get_media_preview({ includeVideoDataUrl: true }) without manual click
-    await frame.locator("video.media-video-player").waitFor({ state: "visible" });
+    // Video card must NOT eagerly fetch includeVideoDataUrl: true before Lightbox is opened
     assert.equal(
-      await frame.locator("video.media-video-player").getAttribute("preload"),
-      "metadata"
+      await frame.locator("video.media-video-player").count(),
+      0,
+      "Gallery video cards must not mount eager <video> players"
+    );
+    assert.ok(
+      !previewCalls.some((p) => p.path === "/tmp/flow-outputs/g_v1.mp4" && p.includeVideoDataUrl === true),
+      "Video card must NOT eagerly request includeVideoDataUrl: true before opening Lightbox"
     );
 
-    // Open video lightbox via top-left hover caption (must NOT cover bottom <video controls> bar) -> displays <video controls>, NO 设为参考图/设为尾帧 buttons!
-    await frame.locator("[data-media-path='/tmp/flow-outputs/g_v1.mp4']").hover();
-    {
-      const frameHandle = await page.$("#studio-frame");
-      const cf = await frameHandle.contentFrame();
-      const geom = await cf.evaluate(() => {
-        const card = document.querySelector("[data-media-path='/tmp/flow-outputs/g_v1.mp4'] .gallery-media-wrap");
-        const cap = document.querySelector("[data-media-path='/tmp/flow-outputs/g_v1.mp4'] .gallery-hover-caption");
-        const cr = card.getBoundingClientRect();
-        const tr = cap.getBoundingClientRect();
-        return { cardTop: cr.top, cardBottom: cr.bottom, capTop: tr.top, capBottom: tr.bottom };
-      });
-      assert.ok(
-        geom.capBottom <= geom.cardBottom - 64,
-        `Video hover caption must sit at top and leave >=64px clear at bottom for native <video controls> (${JSON.stringify(geom)})`
-      );
-    }
+    // Clicking the video card opens Lightbox and loads playable video on demand -> displays <video controls>, NO 设为参考图/设为尾帧 buttons!
     await frame.locator("[data-media-path='/tmp/flow-outputs/g_v1.mp4'] [data-lightbox-path='/tmp/flow-outputs/g_v1.mp4']").first().click();
     await frame.locator("#lightbox-modal video").waitFor({ state: "visible" });
     assert.equal(await frame.locator("#btn-lightbox-set-ref").count(), 0, "设为参考图 must NOT appear on video outputs");
     assert.equal(await frame.locator("#btn-lightbox-set-end-frame").count(), 0, "设为尾帧 must NOT appear on video outputs");
+    assert.ok(
+      previewCalls.some((p) => p.path === "/tmp/flow-outputs/g_v1.mp4" && p.includeVideoDataUrl === true),
+      "Opening Lightbox without streamUrl must load video preview on demand"
+    );
     await frame.locator("#btn-close-lightbox").click();
     await frame.locator("#lightbox-modal").waitFor({ state: "detached" });
 

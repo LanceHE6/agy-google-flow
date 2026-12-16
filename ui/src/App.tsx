@@ -19,18 +19,19 @@ import {
   getVideoDurationControlKind,
   hasActiveJobs,
   INITIAL_DRAFT,
-  isSafeDataUrl,
   MAX_UPLOAD_BYTES,
   normalizeDurationForModel,
   PREVIEW_CONCURRENCY,
   pruneSelectedMediaMap,
   resolveActiveAlert,
   resolveActiveFilterForFocusJob,
+  resolvePlayableVideoSrc,
   sanitizeModelChoice,
   supportsImageResolution,
   supportsThinkingLevel,
   supportsVideoResolution,
 } from "./lib/studio-utils";
+import { releaseVideoDataUrls, setPreviewCacheEntry } from "./lib/preview-cache";
 import {
   I18nProvider,
   loadInitialLanguage,
@@ -71,7 +72,6 @@ import type {
 import {
   createEmptyDraftWorkflow,
   createWorkflowNode,
-  isVideoPath,
   sanitizeWorkflowFilename,
 } from "./lib/workflow-utils";
 import {
@@ -274,9 +274,16 @@ export const App: React.FC = () => {
 
   const previewCacheRef = React.useRef(previewCache);
   previewCacheRef.current = previewCache;
+  const lightboxMediaRef = React.useRef(lightboxMedia);
+  lightboxMediaRef.current = lightboxMedia;
   const pendingPreviewPathsRef = React.useRef<Set<string>>(new Set());
   const previewQueueRef = React.useRef<Array<{ path: string; isVideo: boolean }>>([]);
   const activePreviewWorkersRef = React.useRef(0);
+
+  const closeLightbox = React.useCallback(() => {
+    setLightboxMedia(null);
+    setPreviewCache((prev) => releaseVideoDataUrls(prev));
+  }, []);
 
   const setBanner = React.useCallback((text: string | null, level: AlertLevel = "info") => {
     if (toastTimerRef.current) {
@@ -335,10 +342,14 @@ export const App: React.FC = () => {
       const nextItem = previewQueueRef.current.shift();
       if (!nextItem?.path) continue;
       const { path: filePath, isVideo } = nextItem;
-      setPreviewCache((prev) => ({
-        ...prev,
-        [filePath]: { loading: true, previewable: false, dataUrl: null },
-      }));
+      setPreviewCache((prev) =>
+        setPreviewCacheEntry(
+          prev,
+          filePath,
+          { loading: true, previewable: false, dataUrl: null },
+          { pinnedPaths: lightboxMediaRef.current?.path ? [lightboxMediaRef.current.path] : [] }
+        )
+      );
       try {
         const args: Record<string, unknown> = { path: filePath };
         if (isVideo) args.includeVideoDataUrl = true;
@@ -350,12 +361,20 @@ export const App: React.FC = () => {
               error: extractToolError(res.raw, ""),
             }
           : res.data || { previewable: false, dataUrl: null };
-        setPreviewCache((prev) => ({ ...prev, [filePath]: entry }));
+        setPreviewCache((prev) =>
+          setPreviewCacheEntry(prev, filePath, entry, {
+            pinnedPaths: lightboxMediaRef.current?.path ? [lightboxMediaRef.current.path] : [],
+          })
+        );
       } catch {
-        setPreviewCache((prev) => ({
-          ...prev,
-          [filePath]: { previewable: false, dataUrl: null },
-        }));
+        setPreviewCache((prev) =>
+          setPreviewCacheEntry(
+            prev,
+            filePath,
+            { previewable: false, dataUrl: null },
+            { pinnedPaths: lightboxMediaRef.current?.path ? [lightboxMediaRef.current.path] : [] }
+          )
+        );
       } finally {
         pendingPreviewPathsRef.current.delete(filePath);
       }
@@ -413,9 +432,9 @@ export const App: React.FC = () => {
           }
         }
       }
-      // Enqueue videos after images so lightweight image thumbnails render immediately first
+      // Enqueue videos for lightweight poster thumbnail + localhost streamUrl only (NEVER eager video base64)
       for (const vp of videoPaths) {
-        enqueuePreviewPath(vp, true);
+        enqueuePreviewPath(vp, false);
       }
       pumpPreviewWorkers();
     },
@@ -859,10 +878,24 @@ export const App: React.FC = () => {
     async (filePath: string) => {
       const app = appRef.current;
       if (!app) return;
-      setPreviewCache((prev) => ({
-        ...prev,
-        [filePath]: { loading: true, previewable: false, dataUrl: null },
-      }));
+      const existing = previewCacheRef.current[filePath];
+      if (resolvePlayableVideoSrc(existing)) {
+        return;
+      }
+      const pinnedPaths = lightboxMediaRef.current?.path ? [lightboxMediaRef.current.path] : [];
+      setPreviewCache((prev) =>
+        setPreviewCacheEntry(
+          prev,
+          filePath,
+          {
+            ...(prev[filePath] || {}),
+            loading: true,
+            previewable: Boolean(prev[filePath]?.previewable),
+            dataUrl: prev[filePath]?.dataUrl ?? null,
+          },
+          { pinnedPaths }
+        )
+      );
       try {
         const res = await callServerTool<MediaPreviewEntry>(app, "get_media_preview", {
           path: filePath,
@@ -870,10 +903,20 @@ export const App: React.FC = () => {
         });
         if (!res.ok) {
           const msg = extractToolError(res.raw, "无法内联播放，请使用侧边栏打开");
-          setPreviewCache((prev) => ({
-            ...prev,
-            [filePath]: { previewable: false, dataUrl: null, error: msg },
-          }));
+          setPreviewCache((prev) =>
+            setPreviewCacheEntry(
+              prev,
+              filePath,
+              {
+                ...(prev[filePath] || {}),
+                loading: false,
+                previewable: false,
+                dataUrl: null,
+                error: msg,
+              },
+              { pinnedPaths }
+            )
+          );
           setBanner(
             extractToolError(res.raw, "无法加载视频内联预览，请点击在侧边栏播放"),
             "warn"
@@ -884,18 +927,27 @@ export const App: React.FC = () => {
           previewable: false,
           dataUrl: null,
         };
-        setPreviewCache((prev) => ({ ...prev, [filePath]: payload }));
-        if (!payload.previewable || !isSafeDataUrl(payload.dataUrl)) {
+        setPreviewCache((prev) => setPreviewCacheEntry(prev, filePath, payload, { pinnedPaths }));
+        if (!resolvePlayableVideoSrc(payload)) {
           setBanner(
             payload.reason || "视频体积超出内联上限，请点击「在侧边栏播放」。",
             "warn"
           );
         }
       } catch (err) {
-        setPreviewCache((prev) => ({
-          ...prev,
-          [filePath]: { previewable: false, dataUrl: null },
-        }));
+        setPreviewCache((prev) =>
+          setPreviewCacheEntry(
+            prev,
+            filePath,
+            {
+              ...(prev[filePath] || {}),
+              loading: false,
+              previewable: false,
+              dataUrl: null,
+            },
+            { pinnedPaths }
+          )
+        );
         setBanner(
           `视频内联预览失败：${err instanceof Error ? err.message : String(err)}`,
           "err"
@@ -932,6 +984,7 @@ export const App: React.FC = () => {
         out?.mimeType ||
         (/\.(mp4|webm|mov)$/i.test(filePath) ? "video/mp4" : "image/png");
       setLightboxSaveCopyDraft("");
+      setPreviewCache((prev) => releaseVideoDataUrls(prev, filePath));
       setLightboxMedia({
         path: filePath,
         filename: out?.filename || basenameOf(filePath),
@@ -943,7 +996,7 @@ export const App: React.FC = () => {
       if (out?.exists !== false) {
         const cached = previewCacheRef.current[filePath];
         if (mimeType.startsWith("video/")) {
-          if (!cached?.previewable || !isSafeDataUrl(cached.dataUrl)) {
+          if (!resolvePlayableVideoSrc(cached)) {
             handleLoadVideoPreview(filePath);
           }
         } else if (mimeType.startsWith("image/")) {
@@ -2110,7 +2163,7 @@ export const App: React.FC = () => {
           applyIncomingState(res.data);
         }
         setSelectedMediaMap(new Map());
-        setLightboxMedia(null);
+        closeLightbox();
         const label = res.data?.activeProjectTitle || projectId.slice(0, 8);
         setBanner(`已切换至项目：${label}`, "ok");
       } catch (err) {
@@ -3168,9 +3221,10 @@ export const App: React.FC = () => {
   );
 
   const handleEnsureWorkflowPreview = React.useCallback(
-    (filePath: string, isVideo?: boolean) => {
+    (filePath: string, _isVideo?: boolean) => {
       if (!filePath) return;
-      enqueuePreviewPath(filePath, isVideo ?? isVideoPath(filePath));
+      // Always request lightweight poster/image preview + localhost streamUrl (never eager video base64)
+      enqueuePreviewPath(filePath, false);
       pumpPreviewWorkers();
     },
     [enqueuePreviewPath, pumpPreviewWorkers]
@@ -3257,7 +3311,7 @@ export const App: React.FC = () => {
         return;
       }
       if (lightboxMedia) {
-        setLightboxMedia(null);
+        closeLightbox();
         return;
       }
       if (createProjectModalOpen) {
@@ -3843,7 +3897,7 @@ export const App: React.FC = () => {
           saveCopyDraft={lightboxSaveCopyDraft}
           onChangeSaveCopyDraft={setLightboxSaveCopyDraft}
           onSelectMedia={handleOpenLightbox}
-          onClose={() => setLightboxMedia(null)}
+          onClose={closeLightbox}
           onSaveCopy={handleSaveMediaCopy}
           onOpenDownloadBrowser={(p) =>
             openDirBrowser(state.outputDir || state.settings?.outputDir || "", {
@@ -3853,7 +3907,7 @@ export const App: React.FC = () => {
           }
           onOpenInSidePane={handleOpenInSidePane}
           onReuseJob={(jobId) => {
-            setLightboxMedia(null);
+            closeLightbox();
             handleReuseJob(jobId);
           }}
           onSetRef={(p) => {
@@ -3866,7 +3920,7 @@ export const App: React.FC = () => {
                     : [...prev.referenceImagePaths, p];
               return { ...prev, referenceImagePaths: nextRefs };
             });
-            setLightboxMedia(null);
+            closeLightbox();
             setBanner("已设为创作参考图。", "info");
           }}
           onSetEndFrame={(p) => {
@@ -3895,7 +3949,7 @@ export const App: React.FC = () => {
                 referenceImagePaths: nextRefs,
               };
             });
-            setLightboxMedia(null);
+            closeLightbox();
             setBanner("已切换为视频首尾帧模式并将该图设为尾帧。", "info");
           }}
           onRequestDelete={(p, jid) =>

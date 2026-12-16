@@ -2100,6 +2100,42 @@
     object-fit: cover;
   }
 
+  .media-video-poster-btn {
+    position: relative;
+  }
+
+  .media-video-poster-img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+
+  .media-video-play-pill {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    transform: translate(-50%, -50%);
+    width: 40px;
+    height: 40px;
+    border-radius: 999px;
+    background: rgba(15, 23, 42, 0.72);
+    color: #ffffff;
+    border: 1px solid rgba(255, 255, 255, 0.28);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding-left: 2px;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28);
+    transition: transform 0.16s ease, background-color 0.16s ease;
+    pointer-events: none;
+  }
+
+  .media-video-poster-btn:hover .media-video-play-pill {
+    transform: translate(-50%, -50%) scale(1.08);
+    background: rgba(15, 23, 42, 0.88);
+  }
+
   .media-placeholder {
     width: 100%;
     height: 100%;
@@ -4749,6 +4785,49 @@
     max-height: 160px;
     border-radius: var(--radius-xs);
     background: #000;
+  }
+
+  .wf-video-poster-btn {
+    position: relative;
+    width: 100%;
+    max-height: 150px;
+    padding: 0;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-xs);
+    overflow: hidden;
+    background: #000;
+    cursor: pointer;
+    display: block;
+  }
+
+  .wf-video-poster-img {
+    width: 100%;
+    max-height: 150px;
+    object-fit: cover;
+    display: block;
+  }
+
+  .wf-video-play-pill {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    transform: translate(-50%, -50%);
+    width: 30px;
+    height: 30px;
+    border-radius: 999px;
+    background: rgba(15, 23, 42, 0.74);
+    color: #ffffff;
+    border: 1px solid rgba(255, 255, 255, 0.28);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding-left: 2px;
+    pointer-events: none;
+  }
+
+  .wf-video-poster-btn:hover .wf-video-play-pill {
+    transform: translate(-50%, -50%) scale(1.08);
+    background: rgba(15, 23, 42, 0.9);
   }
 
   .wf-frame-preview-box img {

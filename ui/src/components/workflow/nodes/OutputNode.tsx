@@ -1,8 +1,8 @@
 import * as React from "react";
 import type { NodeProps } from "@xyflow/react";
-import { Download, Eye, Film, MonitorPlay } from "lucide-react";
+import { Download, Eye, Film, MonitorPlay, Play } from "lucide-react";
 import { useI18n } from "../../../lib/i18n";
-import { basenameOf, isSafeDataUrl } from "../../../lib/studio-utils";
+import { basenameOf, resolveImagePreviewSrc, resolveVideoPosterSrc } from "../../../lib/studio-utils";
 import type { OutputNodeConfig } from "../../../lib/workflow-types";
 import {
   isVideoPath,
@@ -28,9 +28,9 @@ export const OutputNode: React.FC<NodeProps<RfWorkflowNode>> = ({ id, data, sele
 
   React.useEffect(() => {
     for (const p of items) {
-      runtime.onEnsurePreview(p, mediaType === "video" || isVideoPath(p));
+      runtime.onEnsurePreview(p, false);
     }
-  }, [items, mediaType, runtime]);
+  }, [items, runtime]);
 
   const primaryItem = items[0] || "";
 
@@ -61,14 +61,24 @@ export const OutputNode: React.FC<NodeProps<RfWorkflowNode>> = ({ id, data, sele
           {mediaType === "video" || isVideoPath(primaryItem) ? (
             (() => {
               const entry = runtime.previewCache[primaryItem];
-              return entry?.previewable && isSafeDataUrl(entry.dataUrl) ? (
-                <video
-                  className="wf-video-player"
-                  controls
-                  playsInline
-                  preload="metadata"
-                  src={entry.dataUrl}
-                />
+              const posterSrc = resolveVideoPosterSrc(entry);
+              return posterSrc ? (
+                <button
+                  type="button"
+                  className="wf-video-poster-btn"
+                  title={primaryItem}
+                  aria-label={basenameOf(primaryItem)}
+                  onClick={() => runtime.onOpenLightbox(primaryItem)}
+                >
+                  <img
+                    className="wf-video-poster-img"
+                    src={posterSrc}
+                    alt={basenameOf(primaryItem)}
+                  />
+                  <span className="wf-video-play-pill" aria-hidden="true">
+                    <Play size={14} fill="currentColor" strokeWidth={0} />
+                  </span>
+                </button>
               ) : (
                 <button
                   type="button"
@@ -85,12 +95,13 @@ export const OutputNode: React.FC<NodeProps<RfWorkflowNode>> = ({ id, data, sele
             <div className="wf-thumb-grid">
               {items.map((p, idx) => {
                 const entry = runtime.previewCache[p];
+                const imgSrc = resolveImagePreviewSrc(entry);
                 const name = basenameOf(p);
                 return (
                   <div key={`${p}-${idx}`} className="wf-thumb-tile" title={p}>
-                    {entry?.previewable && isSafeDataUrl(entry.dataUrl) ? (
+                    {imgSrc ? (
                       <img
-                        src={entry.dataUrl}
+                        src={imgSrc}
                         alt={name}
                         onClick={() => runtime.onOpenLightbox(p)}
                       />
