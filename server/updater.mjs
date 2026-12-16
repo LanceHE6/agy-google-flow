@@ -55,12 +55,14 @@ export function compareSemver(a, b) {
   return 0;
 }
 
-async function runExec(cmd, args, cwd, timeout = 30000) {
+async function runExec(cmd, args, cwd, timeout = 30000, extraEnv = null) {
+  const env = extraEnv ? { ...process.env, ...extraEnv } : process.env;
   const { stdout, stderr } = await execFileAsync(cmd, args, {
     cwd,
     timeout,
     maxBuffer: 2 * 1024 * 1024,
     windowsHide: true,
+    env,
   });
   return {
     stdout: String(stdout || "").trim(),
@@ -299,6 +301,7 @@ export async function checkPluginUpdate({
 
 export async function applyPluginUpdate({
   pluginDir,
+  proxyServer = "",
   execCmd = runExec,
   platform = process.platform,
 } = {}) {
@@ -347,13 +350,22 @@ export async function applyPluginUpdate({
   let dependenciesUpdated = false;
 
   if (beforeDepsHash !== afterDepsHash || nodeModulesMissing) {
+    const effectiveProxy = resolveProxyServer(proxyServer);
+    const npmEnv = effectiveProxy
+      ? {
+          HTTP_PROXY: effectiveProxy,
+          HTTPS_PROXY: effectiveProxy,
+          http_proxy: effectiveProxy,
+          https_proxy: effectiveProxy,
+        }
+      : null;
     try {
       if (platform === "win32") {
         // Node.js >=18.20/20.12/22+ throws EINVAL when execFile spawns .cmd directly (CVE-2024-27980)
         const comspec = process.env.ComSpec || "cmd.exe";
-        await execCmd(comspec, ["/d", "/s", "/c", "npm", "install", "--omit=dev"], pluginDir, 120000);
+        await execCmd(comspec, ["/d", "/s", "/c", "npm", "install", "--omit=dev"], pluginDir, 300000, npmEnv);
       } else {
-        await execCmd("npm", ["install", "--omit=dev"], pluginDir, 120000);
+        await execCmd("npm", ["install", "--omit=dev"], pluginDir, 300000, npmEnv);
       }
       dependenciesUpdated = true;
     } catch (err) {

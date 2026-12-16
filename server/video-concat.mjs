@@ -3,18 +3,33 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { execFile as nodeExecFile } from "node:child_process";
-import ffmpegStatic from "ffmpeg-static";
+import { createRequire } from "node:module";
 import { FlowStoreError } from "./store.mjs";
 
+const require = createRequire(import.meta.url);
+
 export const VIDEO_CONCAT_TRANSITIONS = /** @type {const} */ (["none", "fade", "fadeblack"]);
+
+function loadBundledFfmpegStaticPath() {
+  try {
+    const resolved = require("ffmpeg-static");
+    if (typeof resolved === "string" && resolved.trim() && fs.existsSync(resolved)) {
+      return resolved;
+    }
+  } catch {
+    // Optional bundled dependency not installed yet — fall back to system ffmpeg gracefully
+  }
+  return "";
+}
 
 export function resolveFfmpegBinary() {
   const envPath = String(process.env.GOOGLE_FLOW_FFMPEG_PATH || "").trim();
   if (envPath && fs.existsSync(envPath)) {
     return envPath;
   }
-  if (typeof ffmpegStatic === "string" && ffmpegStatic.trim() && fs.existsSync(ffmpegStatic)) {
-    return ffmpegStatic;
+  const bundled = loadBundledFfmpegStaticPath();
+  if (bundled) {
+    return bundled;
   }
   return "ffmpeg";
 }
@@ -393,7 +408,7 @@ export async function concatVideos({
       if (isFfmpegMissingError(err)) {
         throw new FlowStoreError(
           "FFMPEG_NOT_FOUND",
-          "未检测到系统 ffmpeg，无法执行视频拼接。请先安装 ffmpeg 并将其加入系统 PATH 后重试。"
+          "未检测到内置或系统 ffmpeg，无法执行视频拼接。请在插件目录运行 `npm install --omit=dev` 安装内置 ffmpeg，或手动安装系统 ffmpeg 后重试。"
         );
       }
       // Fall through to normalized re-encode if stream copy fails due to mismatched codecs/resolutions
@@ -457,7 +472,7 @@ export async function concatVideos({
     if (isFfmpegMissingError(err)) {
       throw new FlowStoreError(
         "FFMPEG_NOT_FOUND",
-        "未检测到系统 ffmpeg，无法执行视频拼接。请先安装 ffmpeg 并将其加入系统 PATH 后重试。"
+        "未检测到内置或系统 ffmpeg，无法执行视频拼接。请在插件目录运行 `npm install --omit=dev` 安装内置 ffmpeg，或手动安装系统 ffmpeg 后重试。"
       );
     }
     const detail = String(err?.stderr || err?.message || "ffmpeg 执行失败").trim().slice(-300);

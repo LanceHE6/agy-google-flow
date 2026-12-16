@@ -1368,7 +1368,8 @@ server.registerTool(
     _meta: { ui: { visibility: ["app"] } },
   },
   wrapTool(async () => {
-    const res = await applyPluginUpdate({ pluginDir: PLUGIN_ROOT });
+    const proxyServer = store.getState()?.settings?.proxyServer || "";
+    const res = await applyPluginUpdate({ pluginDir: PLUGIN_ROOT, proxyServer });
     const pluginInfo = await getPluginInfo(PLUGIN_ROOT);
     return {
       content: [{ type: "text", text: res.message }],
