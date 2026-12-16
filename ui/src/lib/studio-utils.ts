@@ -131,6 +131,8 @@ export const DEFAULT_STUDIO_STATE: StudioState = {
     maxCreditsPerJob: null,
     autoTranslatePrompt: true,
     language: "zh-CN",
+    browserMode: "headless",
+    jobCooldownSec: 10,
     outputDir: "",
   },
   jobs: [],

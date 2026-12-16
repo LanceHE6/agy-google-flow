@@ -4,20 +4,53 @@ import { sanitizeErrorMessage } from "./browser.mjs";
 
 const TERMINAL_STATUSES = new Set(["completed", "failed", "cancelled"]);
 
+function sleepAbortable(ms, signal) {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      const err = new Error("任务已取消");
+      err.code = "CANCELLED";
+      reject(err);
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    if (typeof timer.unref === "function") {
+      timer.unref();
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      const err = new Error("任务已取消");
+      err.code = "CANCELLED";
+      reject(err);
+    };
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
+}
+
 export class FlowJobRunner {
-  constructor({ store, browserMgr, executor = executeFlowGeneration } = {}) {
+  constructor({ store, browserMgr, executor = executeFlowGeneration, enforceCooldown } = {}) {
     if (!store) {
       throw new Error("FlowJobRunner requires store");
     }
     this.store = store;
     this.browserMgr = browserMgr;
     this.executor = executor;
+    this.enforceCooldown =
+      typeof enforceCooldown === "boolean"
+        ? enforceCooldown
+        : executor === executeFlowGeneration;
     this.queue = [];
     this.activeJobId = null;
     this.abortControllers = new Map();
     this.waiters = new Map();
     this._processing = false;
     this._shuttingDown = false;
+    this._lastGenerationFinishedAt = 0;
   }
 
   hasActive(jobId) {
@@ -168,6 +201,30 @@ export class FlowJobRunner {
 
         let lastErrorCode = null;
         try {
+          if (this.enforceCooldown && this._lastGenerationFinishedAt > 0) {
+            const rawCooldown = Number(this.store.getState().settings?.jobCooldownSec ?? 10);
+            const cooldownMs = Number.isFinite(rawCooldown)
+              ? Math.max(0, Math.min(60, rawCooldown)) * 1000
+              : 10000;
+            const elapsed = Date.now() - this._lastGenerationFinishedAt;
+            const remainingMs = cooldownMs - elapsed;
+            if (remainingMs > 200) {
+              const waitSec = Math.ceil(remainingMs / 1000);
+              if (this.store.getJob(jobId)) {
+                this.store.updateJob({
+                  jobId,
+                  status: "running",
+                  progress: {
+                    stage: "cooldown",
+                    percent: 2,
+                    message: `风控冷却等待 ${waitSec}s 后开始生成…`,
+                  },
+                });
+              }
+              await sleepAbortable(remainingMs, controller.signal);
+            }
+          }
+
           if (this.store.getJob(jobId)) {
             this.store.updateJob({
               jobId,
@@ -212,6 +269,7 @@ export class FlowJobRunner {
             }
           }
         } finally {
+          this._lastGenerationFinishedAt = Date.now();
           this.abortControllers.delete(jobId);
           if (this.activeJobId === jobId) {
             this.activeJobId = null;

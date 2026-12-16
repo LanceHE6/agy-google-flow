@@ -537,6 +537,8 @@ export class FlowStore {
         maxCreditsPerJob: null,
         autoTranslatePrompt: true,
         language: "zh-CN",
+        browserMode: "headless",
+        jobCooldownSec: 10,
         outputDir: this.defaultOutputDir,
       },
       jobs: [],
@@ -771,6 +773,15 @@ export class FlowStore {
     }
     if (patch.language === "zh-CN" || patch.language === "en") {
       next.language = patch.language;
+    }
+    if (patch.browserMode === "headless" || patch.browserMode === "headed") {
+      next.browserMode = patch.browserMode;
+    }
+    if (patch.jobCooldownSec !== undefined) {
+      const cd = Number(patch.jobCooldownSec);
+      if (Number.isFinite(cd) && cd >= 0 && cd <= 60) {
+        next.jobCooldownSec = Math.round(cd);
+      }
     }
     if (patch.outputDir !== undefined && String(patch.outputDir).trim()) {
       const resolved = path.resolve(String(patch.outputDir).trim());

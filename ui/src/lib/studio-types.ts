@@ -48,6 +48,8 @@ export interface SyncProgress {
   message: string;
 }
 
+export type BrowserRunMode = "headless" | "headed";
+
 export interface StudioSettings {
   flowUrl: string;
   proxyServer: string;
@@ -61,6 +63,8 @@ export interface StudioSettings {
   maxCreditsPerJob: number | null;
   autoTranslatePrompt: boolean;
   language?: UiLanguage;
+  browserMode?: BrowserRunMode;
+  jobCooldownSec?: number;
   outputDir: string;
 }
 
@@ -223,6 +227,8 @@ export interface DraftSettingsState {
   defaultImageModel: string;
   defaultVideoModel: string;
   language: UiLanguage;
+  browserMode: BrowserRunMode;
+  jobCooldownSec: string;
 }
 
 export interface DirShortcut {

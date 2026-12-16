@@ -448,6 +448,8 @@ server.registerTool(
       maxCreditsPerJob: z.number().min(0).nullable().optional(),
       autoTranslatePrompt: z.boolean().optional(),
       language: z.enum(["zh-CN", "en"]).optional(),
+      browserMode: z.enum(["headless", "headed"]).optional(),
+      jobCooldownSec: z.number().int().min(0).max(60).optional(),
       outputDir: z.string().optional(),
     },
     _meta: { ui: { visibility: ["app"] } },

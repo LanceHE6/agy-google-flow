@@ -138,9 +138,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onOpenRepo,
 }) => {
   const { t } = useI18n();
-  const [openMenu, setOpenMenu] = React.useState<"language" | "imageModel" | "videoModel" | null>(
-    null
-  );
+  const [openMenu, setOpenMenu] = React.useState<
+    "language" | "browserMode" | "imageModel" | "videoModel" | null
+  >(null);
 
   React.useEffect(() => {
     if (!open) setOpenMenu(null);
@@ -276,6 +276,42 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               placeholder="https://flow.google.com"
               value={draftSettings.flowUrl}
               onChange={(e) => onChangeField("flowUrl", e.target.value)}
+            />
+          </div>
+
+          <div className="field">
+            <label htmlFor="cfg-browser-mode">{t("browserModeLabel")}</label>
+            <SettingsDropdown
+              id="cfg-browser-mode"
+              value={draftSettings.browserMode || "headless"}
+              options={[
+                { value: "headless", label: t("browserModeHeadless") },
+                { value: "headed", label: t("browserModeHeaded") },
+              ]}
+              open={openMenu === "browserMode"}
+              direction="up"
+              ariaLabel={t("browserModeLabel")}
+              onToggle={() =>
+                setOpenMenu((prev) => (prev === "browserMode" ? null : "browserMode"))
+              }
+              onSelect={(val) => {
+                onChangeField("browserMode", val);
+                setOpenMenu(null);
+              }}
+            />
+          </div>
+
+          <div className="field">
+            <label htmlFor="cfg-job-cooldown">{t("jobCooldownSecLabel")}</label>
+            <input
+              id="cfg-job-cooldown"
+              type="number"
+              min={0}
+              max={60}
+              step={1}
+              title={t("jobCooldownSecHint")}
+              value={draftSettings.jobCooldownSec}
+              onChange={(e) => onChangeField("jobCooldownSec", e.target.value)}
             />
           </div>
 

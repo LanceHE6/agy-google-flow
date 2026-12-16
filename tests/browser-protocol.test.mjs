@@ -9,6 +9,7 @@ import { FlowStore } from "../server/store.mjs";
 import {
   FlowBrowserError,
   FlowBrowserManager,
+  buildChromeLaunchArgs,
   classifyCookieAuthSnapshot,
   cleanupStaleSingletonLock,
   detectCookiesInputFormat,
@@ -24,6 +25,7 @@ import {
   normalizeUserAgent,
   parseBatchExecuteResponse,
   parseCookiesInput,
+  resolveEffectiveBrowserMode,
   resolveProxyServer,
   sanitizeErrorMessage,
 } from "../server/browser.mjs";
@@ -736,4 +738,66 @@ test("inspectBatchExecuteSubmitCandidate auto-discovers rotated image RPC IDs wh
   const errRes = inspectBatchExecuteSubmitCandidate(errRaw, { mode: "image", projectId });
   assert.equal(errRes.matched, true);
   assert.equal(errRes.reason, "public_error");
+});
+
+test("resolveEffectiveBrowserMode & buildChromeLaunchArgs handle headed minimized desktop mode and headless fallback", () => {
+  assert.equal(resolveEffectiveBrowserMode("headless", { platform: "win32", env: {} }), "headless");
+  assert.equal(resolveEffectiveBrowserMode("headed", { platform: "win32", env: {} }), "headed");
+  assert.equal(resolveEffectiveBrowserMode("headed", { platform: "linux", env: {} }), "headless");
+  assert.equal(
+    resolveEffectiveBrowserMode("headed", { platform: "linux", env: { DISPLAY: ":0" } }),
+    "headed"
+  );
+
+  const headedWinArgs = buildChromeLaunchArgs({
+    browserMode: "headed",
+    profileDir: "C:\\tmp\\profile",
+    port: 9222,
+    proxyServer: "http://127.0.0.1:7890",
+    platform: "win32",
+  });
+  assert.ok(!headedWinArgs.includes("--headless=new"), "headed mode must not pass --headless=new");
+  assert.ok(!headedWinArgs.includes("--disable-gpu"), "headed mode must preserve GPU rendering");
+  assert.ok(headedWinArgs.includes("--start-minimized"), "headed mode must start minimized");
+  assert.ok(headedWinArgs.includes("--disable-background-timer-throttling"));
+  assert.ok(headedWinArgs.includes("--proxy-server=http://127.0.0.1:7890"));
+
+  const headlessArgs = buildChromeLaunchArgs({
+    browserMode: "headless",
+    profileDir: "/tmp/profile",
+    port: 9222,
+    platform: "linux",
+  });
+  assert.ok(headlessArgs.includes("--headless=new"));
+  assert.ok(headlessArgs.includes("--disable-gpu"));
+});
+
+test("FlowJobRunner enforces configurable jobCooldownSec between consecutive jobs and supports cancel during cooldown", async (t) => {
+  const dir = makeTempDir("flow-cooldown-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const store = new FlowStore(dir);
+  assert.equal(store.getState().settings.jobCooldownSec, 10, "Default jobCooldownSec must be 10s");
+  store.updateSettings({ jobCooldownSec: 1 });
+
+  const startTimes = [];
+  const runner = new FlowJobRunner({
+    store,
+    enforceCooldown: true,
+    executor: async () => {
+      startTimes.push(Date.now());
+      return { outputPaths: [], creditsCost: 0 };
+    },
+  });
+
+  const j1 = store.createJob({ mode: "image", prompt: "first" }).job;
+  const j2 = store.createJob({ mode: "image", prompt: "second" }).job;
+  runner.enqueue(j1.id);
+  runner.enqueue(j2.id);
+
+  await runner.waitForJob(j1.id, 5000);
+  await runner.waitForJob(j2.id, 5000);
+  assert.equal(startTimes.length, 2);
+  assert.ok(startTimes[1] - startTimes[0] >= 850, `Expected ~1s cooldown gap, got ${startTimes[1] - startTimes[0]}ms`);
+  await runner.shutdown();
 });

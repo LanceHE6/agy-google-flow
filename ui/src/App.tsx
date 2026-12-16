@@ -224,6 +224,8 @@ export const App: React.FC = () => {
     defaultImageModel: "Nano Banana 3",
     defaultVideoModel: "Omni 1.2 Flash",
     language: loadInitialLanguage(),
+    browserMode: "headless",
+    jobCooldownSec: "10",
   }));
 
   const [previewCache, setPreviewCache] = React.useState<
@@ -605,6 +607,12 @@ export const App: React.FC = () => {
           defaultVideoModel:
             nextState.settings.defaultVideoModel || "Omni 1.2 Flash",
           language: normalizeLanguage(nextState.settings.language),
+          browserMode: nextState.settings.browserMode === "headed" ? "headed" : "headless",
+          jobCooldownSec: String(
+            Number.isFinite(Number(nextState.settings.jobCooldownSec))
+              ? Math.max(0, Math.min(60, Math.round(Number(nextState.settings.jobCooldownSec))))
+              : 10
+          ),
         });
       }
 
@@ -2078,6 +2086,11 @@ export const App: React.FC = () => {
         defaultImageModel: draftSettings.defaultImageModel.trim() || undefined,
         defaultVideoModel: draftSettings.defaultVideoModel.trim() || undefined,
         language: draftSettings.language || "zh-CN",
+        browserMode: draftSettings.browserMode === "headed" ? "headed" : "headless",
+        jobCooldownSec: Math.max(
+          0,
+          Math.min(60, Math.round(Number(draftSettings.jobCooldownSec || 0)))
+        ),
       };
       const res = await callServerTool<Record<string, unknown>>(
         app,
@@ -3455,6 +3468,12 @@ export const App: React.FC = () => {
                 defaultVideoModel:
                   state.settings.defaultVideoModel || "Omni 1.2 Flash",
                 language: normalizeLanguage(state.settings.language || language),
+                browserMode: state.settings.browserMode === "headed" ? "headed" : "headless",
+                jobCooldownSec: String(
+                  Number.isFinite(Number(state.settings.jobCooldownSec))
+                    ? Math.max(0, Math.min(60, Math.round(Number(state.settings.jobCooldownSec))))
+                    : 10
+                ),
               });
               if (isNarrow) setSidebarOpenNarrow(false);
             }}

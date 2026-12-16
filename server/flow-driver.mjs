@@ -6,6 +6,7 @@ import {
   extractProjectsFromUpteDb,
   extractUuidFromText,
   extractVideoStatusFromJwpduf,
+  normalizeMediaUrlForSyncKey,
   parseBatchExecuteResponse,
 } from "./browser.mjs";
 import { validateMediaInputPaths } from "./store.mjs";
@@ -703,7 +704,7 @@ async function resolveVideoUrlsWithHover(page, previousUrlsSet, previousThumbsSe
   return [...new Set(collected)];
 }
 
-async function resolveMediaUrlsFromDom(page, mode, previousUrlsSet) {
+async function resolveMediaUrlsFromDom(page, mode, previousUrlsSet, previousNormalizedKeys = null) {
   const found = await page
     .evaluate((m) => {
       const urls = [];
@@ -721,10 +722,26 @@ async function resolveMediaUrlsFromDom(page, mode, previousUrlsSet) {
           }
         }
       } else {
+        const EXCLUDED_ANCESTOR_SELECTOR = [
+          "flow-prompt-box",
+          "[role='dialog']",
+          "[aria-modal='true']",
+          "[class*='prompt' i]",
+          "[class*='composer' i]",
+          "[class*='reference' i]",
+          "[class*='ingredient' i]",
+          "[class*='upload' i]",
+          "[class*='attachment' i]",
+          "[class*='chip' i]",
+        ].join(", ");
         const els = document.querySelectorAll(
           "flow-image-tile img, img[src*='/asb/'], img[src*='flow-content'], img[src*='googleusercontent.com']"
         );
         for (const el of els) {
+          // Exclude uploaded reference thumbnails / composer chips / picker dialogs
+          if (!el.closest("flow-image-tile") && el.closest(EXCLUDED_ANCESTOR_SELECTOR)) {
+            continue;
+          }
           const raw = el.currentSrc || el.src || el.getAttribute("src") || "";
           if (!raw) continue;
           if (
@@ -749,7 +766,14 @@ async function resolveMediaUrlsFromDom(page, mode, previousUrlsSet) {
     }, mode)
     .catch(() => []);
 
-  return found.filter((u) => !previousUrlsSet.has(u));
+  const prev = previousUrlsSet instanceof Set ? previousUrlsSet : new Set();
+  const prevNorm = previousNormalizedKeys instanceof Set ? previousNormalizedKeys : new Set();
+  return found.filter((u) => {
+    if (prev.has(u)) return false;
+    const norm = normalizeMediaUrlForSyncKey(u);
+    if (norm && prevNorm.has(norm)) return false;
+    return true;
+  });
 }
 
 export async function executeFlowGeneration({ browserMgr, store, job, signal }) {
@@ -1029,18 +1053,49 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
       await page.waitForTimeout(200);
     }
 
+    const uploadedRefUrlKeys = new Set();
+    const uploadedRefMediaIds = new Set();
     if (validated.referenceImagePaths.length > 0 || validated.endFramePath) {
       const totalFiles =
         validated.referenceImagePaths.length + (validated.endFramePath ? 1 : 0);
       updateProgress("uploading", 35, `正在上传 ${totalFiles} 张参考图…`);
-      await uploadReferenceFiles(page, {
-        mode: job.mode,
-        videoMode: job.videoMode,
-        referenceImagePaths: validated.referenceImagePaths,
-        endFramePath: validated.endFramePath,
-        signal,
-      });
-      await dismissOverlays(page);
+      const UPLOAD_UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
+      const onUploadResponse = async (res) => {
+        try {
+          if (!res.url().includes("batchexecute") && !res.url().includes("upload")) return;
+          const text = await res.text().catch(() => "");
+          if (!text) return;
+          const extracted = extractGenerationMedia(text);
+          for (const u of extracted.mediaUrls || []) {
+            const norm = normalizeMediaUrlForSyncKey(u);
+            if (norm) uploadedRefUrlKeys.add(norm);
+          }
+          for (const id of extracted.mediaIds || []) {
+            if (id && id !== projectId) uploadedRefMediaIds.add(id);
+          }
+          const ids = text.match(UPLOAD_UUID_RE) || [];
+          for (const id of ids) {
+            if (id && id !== projectId) uploadedRefMediaIds.add(id);
+          }
+        } catch {
+          // non-fatal
+        }
+      };
+      page.on("response", onUploadResponse);
+      try {
+        await uploadReferenceFiles(page, {
+          mode: job.mode,
+          videoMode: job.videoMode,
+          referenceImagePaths: validated.referenceImagePaths,
+          endFramePath: validated.endFramePath,
+          signal,
+        });
+        await dismissOverlays(page);
+        // Allow uploaded reference thumbnails to settle in DOM before taking pre-submit snapshot
+        await page.waitForTimeout(800);
+      } finally {
+        page.off("response", onUploadResponse);
+      }
     }
 
     assertNotAborted(signal);
@@ -1066,6 +1121,11 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
     const existingDomUrls = new Set(
       await resolveMediaUrlsFromDom(page, job.mode, new Set())
     );
+    const existingNormalizedUrlKeys = new Set(uploadedRefUrlKeys);
+    for (const u of existingDomUrls) {
+      const norm = normalizeMediaUrlForSyncKey(u);
+      if (norm) existingNormalizedUrlKeys.add(norm);
+    }
     const existingVideoThumbs = new Set(
       job.mode === "video" ? await resolveVideoTileThumbs(page) : []
     );
@@ -1095,7 +1155,7 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
         }
         const matches = decoded.match(UUID_GLOBAL_RE) || [];
         for (const id of matches) {
-          if (id && id !== projectId) {
+          if (id && id !== projectId && !uploadedRefMediaIds.has(id)) {
             observedPollMediaIds.add(id);
           }
         }
@@ -1117,6 +1177,15 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
         { timeout: 15000 }
       )
       .catch(() => {});
+
+    // Refresh DOM snapshot right before clicking Start so any late-settling uploaded
+    // reference thumbnails or previous-round cards are strictly excluded from new outputs
+    const preClickDomUrls = await resolveMediaUrlsFromDom(page, job.mode, new Set());
+    for (const u of preClickDomUrls) {
+      existingDomUrls.add(u);
+      const norm = normalizeMediaUrlForSyncKey(u);
+      if (norm) existingNormalizedUrlKeys.add(norm);
+    }
 
     // Three-layer resilient submit capture right before click:
     //   1. Known submit RPC IDs (ogiZ0b / video RPCs) OR any non-auxiliary batchexecute frame returning new media/errors
@@ -1174,12 +1243,30 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
           existingUrls: existingDomUrls,
         });
         if (candidate.matched) {
-          finishSubmitSignal({
-            source: "rpc",
-            status: res.status(),
-            text,
-            candidate,
+          const filteredMediaUrls = (candidate.mediaUrls || []).filter((u) => {
+            const norm = normalizeMediaUrlForSyncKey(u);
+            return !existingDomUrls.has(u) && (!norm || !existingNormalizedUrlKeys.has(norm));
           });
+          const filteredMediaIds = (candidate.mediaIds || []).filter(
+            (id) => !uploadedRefMediaIds.has(id)
+          );
+          if (
+            candidate.isKnownTarget ||
+            candidate.hasError ||
+            filteredMediaUrls.length > 0 ||
+            filteredMediaIds.length > 0
+          ) {
+            finishSubmitSignal({
+              source: "rpc",
+              status: res.status(),
+              text,
+              candidate: {
+                ...candidate,
+                mediaUrls: filteredMediaUrls,
+                mediaIds: filteredMediaIds,
+              },
+            });
+          }
         }
       } catch {
         // non-fatal response inspection error
@@ -1198,6 +1285,8 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
     let domPollStopped = false;
     const domPollLoop = (async () => {
       if (job.mode !== "image") return;
+      // Give the real submit RPC priority before falling back to DOM scraping
+      await new Promise((r) => setTimeout(r, 8000));
       let stableCount = 0;
       let lastFoundLen = 0;
       while (!submitCaptureDone && !domPollStopped && !signal?.aborted) {
@@ -1212,7 +1301,12 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
           break;
         }
 
-        const freshDom = await resolveMediaUrlsFromDom(page, "image", existingDomUrls);
+        const freshDom = await resolveMediaUrlsFromDom(
+          page,
+          "image",
+          existingDomUrls,
+          existingNormalizedUrlKeys
+        );
         if (freshDom.length > 0) {
           domFallbackUrls = filterModeMediaUrls([...domFallbackUrls, ...freshDom], "image");
           if (domFallbackUrls.length >= targetCount) {
@@ -1273,7 +1367,12 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
 
     // Last-chance DOM check before declaring timeout (in case image appeared right as timer fired)
     if (!submitSignal && job.mode === "image") {
-      const lastDom = await resolveMediaUrlsFromDom(page, "image", existingDomUrls);
+      const lastDom = await resolveMediaUrlsFromDom(
+        page,
+        "image",
+        existingDomUrls,
+        existingNormalizedUrlKeys
+      );
       if (lastDom.length > 0) {
         submitSignal = {
           source: "dom_fallback",
@@ -1572,7 +1671,12 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
           }
         }
 
-        const domUrls = await resolveMediaUrlsFromDom(page, "image", existingDomUrls);
+        const domUrls = await resolveMediaUrlsFromDom(
+          page,
+          "image",
+          existingDomUrls,
+          existingNormalizedUrlKeys
+        );
         if (domUrls.length > 0) {
           mediaUrls.push(...domUrls);
         }
@@ -1584,7 +1688,12 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
         if (mediaUrls.length > 0 && imgPoll >= 2) {
           // Give a brief moment for any remaining batch images, then proceed
           await sleepAbortable(2000, signal);
-          const extraDom = await resolveMediaUrlsFromDom(page, "image", existingDomUrls);
+          const extraDom = await resolveMediaUrlsFromDom(
+            page,
+            "image",
+            existingDomUrls,
+            existingNormalizedUrlKeys
+          );
           mediaUrls = [...new Set([...mediaUrls, ...extraDom])];
           break;
         }

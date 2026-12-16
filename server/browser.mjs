@@ -1137,10 +1137,15 @@ export class FlowBrowserManager {
         "独立 Chrome 登录窗口正在运行，请在窗口内完成 Google Flow 登录后关闭该窗口，再点击「检测会话」。"
       );
     }
-    const settingsProxy = this.store.getState().settings.proxyServer || "";
+    const settings = this.store.getState().settings || {};
+    const settingsProxy = settings.proxyServer || "";
     const effectiveProxy = resolveProxyServer(settingsProxy);
+    const effectiveBrowserMode = resolveEffectiveBrowserMode(settings.browserMode);
 
-    if (this.isRunning() && this._activeProxy !== effectiveProxy) {
+    if (
+      this.isRunning() &&
+      (this._activeProxy !== effectiveProxy || this._activeBrowserMode !== effectiveBrowserMode)
+    ) {
       await this.close();
     }
 
@@ -1150,13 +1155,13 @@ export class FlowBrowserManager {
     if (this._starting) {
       return this._starting;
     }
-    this._starting = this._launch(effectiveProxy).finally(() => {
+    this._starting = this._launch(effectiveProxy, effectiveBrowserMode).finally(() => {
       this._starting = null;
     });
     return this._starting;
   }
 
-  async _launch(effectiveProxy = "") {
+  async _launch(effectiveProxy = "", effectiveBrowserMode = "headless") {
     fs.mkdirSync(this.profileDir, { recursive: true });
     const lockCheck = cleanupStaleSingletonLock(this.profileDir);
     if (!lockCheck.cleaned && lockCheck.reason === "alive") {
@@ -1169,28 +1174,14 @@ export class FlowBrowserManager {
     const chromePath = findChromeExecutable();
     const port = await findFreePort();
 
-    const args = [
-      "--headless=new",
-      `--user-data-dir=${this.profileDir}`,
-      `--remote-debugging-port=${port}`,
-      `--window-size=${VIEWPORT.width},${VIEWPORT.height}`,
-      "--no-first-run",
-      "--no-default-browser-check",
-      "--no-sandbox",
-      "--disable-dev-shm-usage",
-      "--disable-gpu",
-      "--mute-audio",
-      "--renderer-process-limit=2",
-      "--num-raster-threads=1",
-      "--disable-extensions",
-      "--disable-component-update",
-      "--disable-sync",
-      "--disable-session-crashed-bubble",
-      "--disable-blink-features=AutomationControlled",
-      "--lang=en-US",
-      ...(effectiveProxy ? [`--proxy-server=${effectiveProxy}`] : []),
-      "about:blank",
-    ];
+    const args = buildChromeLaunchArgs({
+      browserMode: effectiveBrowserMode,
+      profileDir: this.profileDir,
+      port,
+      viewport: VIEWPORT,
+      proxyServer: effectiveProxy,
+      platform: process.platform,
+    });
 
     const proc = spawn(chromePath, args, {
       stdio: "ignore",
@@ -1199,6 +1190,7 @@ export class FlowBrowserManager {
     this.chromeProc = proc;
     this.cdpPort = port;
     this._activeProxy = effectiveProxy;
+    this._activeBrowserMode = effectiveBrowserMode;
 
     proc.on("exit", () => {
       if (this.chromeProc === proc) {
@@ -1239,8 +1231,19 @@ export class FlowBrowserManager {
           acceptLanguage: "en-US,en;q=0.9",
           platform: navPlatform,
         });
+        if (effectiveBrowserMode === "headed") {
+          const win = await cdp.send("Browser.getWindowForTarget").catch(() => null);
+          if (win && typeof win.windowId === "number") {
+            await cdp
+              .send("Browser.setWindowBounds", {
+                windowId: win.windowId,
+                bounds: { windowState: "minimized" },
+              })
+              .catch(() => {});
+          }
+        }
       } catch {
-        // non-fatal if CDP UA override fails
+        // non-fatal if CDP UA override or minimize fails
       }
 
       this.context = context;
@@ -3533,6 +3536,69 @@ export class FlowBrowserManager {
       };
     });
   }
+}
+
+export function resolveEffectiveBrowserMode(
+  requestedMode,
+  { platform = process.platform, env = process.env } = {}
+) {
+  if (requestedMode !== "headed") {
+    return "headless";
+  }
+  if (platform === "linux" && !env?.DISPLAY && !env?.WAYLAND_DISPLAY) {
+    return "headless";
+  }
+  return "headed";
+}
+
+export function buildChromeLaunchArgs({
+  browserMode = "headless",
+  profileDir,
+  port,
+  viewport = VIEWPORT,
+  proxyServer = "",
+  platform = process.platform,
+} = {}) {
+  const isHeaded = browserMode === "headed";
+  const baseArgs = [
+    `--user-data-dir=${profileDir}`,
+    `--remote-debugging-port=${port}`,
+    `--window-size=${viewport.width},${viewport.height}`,
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--mute-audio",
+    "--disable-component-update",
+    "--disable-sync",
+    "--disable-session-crashed-bubble",
+    "--disable-blink-features=AutomationControlled",
+    "--lang=en-US",
+  ];
+
+  if (isHeaded) {
+    return [
+      ...baseArgs,
+      "--start-minimized",
+      "--disable-background-timer-throttling",
+      "--disable-renderer-backgrounding",
+      "--disable-backgrounding-occluded-windows",
+      ...(platform === "linux" ? ["--no-sandbox", "--disable-dev-shm-usage"] : []),
+      ...(proxyServer ? [`--proxy-server=${proxyServer}`] : []),
+      "about:blank",
+    ];
+  }
+
+  return [
+    "--headless=new",
+    ...baseArgs,
+    "--no-sandbox",
+    "--disable-dev-shm-usage",
+    "--disable-gpu",
+    "--renderer-process-limit=2",
+    "--num-raster-threads=1",
+    "--disable-extensions",
+    ...(proxyServer ? [`--proxy-server=${proxyServer}`] : []),
+    "about:blank",
+  ];
 }
 
 export function normalizeMediaUrlForSyncKey(rawUrl) {
