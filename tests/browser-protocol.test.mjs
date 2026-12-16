@@ -738,6 +738,40 @@ test("inspectBatchExecuteSubmitCandidate auto-discovers rotated image RPC IDs wh
   const errRes = inspectBatchExecuteSubmitCandidate(errRaw, { mode: "image", projectId });
   assert.equal(errRes.matched, true);
   assert.equal(errRes.reason, "public_error");
+
+  // 4. Historical existingMediaIds & uploaded ref UUIDs must be strictly excluded even if URL query tokens change
+  const histMediaId = "bb9a1228-ec4a-49f2-93bb-33f7c0339576";
+  const histImgUrl = `https://labs.google/fx/api/trpc/media.getMediaUrlRedirect?name=${histMediaId}&sig=newtoken`;
+  const histOnlyRaw = [
+    ")]}'",
+    JSON.stringify([
+      ["wrb.fr", "XyZ99a", JSON.stringify([[histMediaId, histImgUrl]]), null, null, null, "generic"],
+    ]),
+  ].join("\n");
+  const histRes = inspectBatchExecuteSubmitCandidate(histOnlyRaw, {
+    mode: "image",
+    projectId,
+    existingUrls: new Set([oldImgUrl]),
+    existingMediaIds: new Set([histMediaId.toUpperCase()]),
+  });
+  assert.equal(histRes.matched, false, "Historical mediaId/URL must NOT match as fresh generation output");
+
+  // Mixed payload containing both historical ID and fresh ID must return only the fresh ID/URL
+  const mixedRaw = [
+    ")]}'",
+    JSON.stringify([
+      ["wrb.fr", "ogiZ0b", JSON.stringify([[histMediaId, histImgUrl], [newMediaId, newImgUrl]]), null, null, null, "generic"],
+    ]),
+  ].join("\n");
+  const mixedRes = inspectBatchExecuteSubmitCandidate(mixedRaw, {
+    mode: "image",
+    projectId,
+    existingMediaIds: new Set([histMediaId]),
+  });
+  assert.equal(mixedRes.matched, true);
+  assert.equal(mixedRes.isKnownTarget, true);
+  assert.deepEqual(mixedRes.mediaIds, [newMediaId]);
+  assert.deepEqual(mixedRes.mediaUrls, [newImgUrl]);
 });
 
 test("resolveEffectiveBrowserMode & buildChromeLaunchArgs handle headed minimized desktop mode and headless fallback", () => {

@@ -71,6 +71,36 @@ export const Topbar: React.FC<TopbarProps> = ({
             </div>
             <h1 className="brand-title">Google Flow Studio</h1>
           </div>
+
+          <div
+            className="topbar-view-switch"
+            id="view-switcher"
+            role="tablist"
+            aria-label={t("viewSwitchLabel")}
+          >
+            <button
+              className={cn("topbar-view-btn", activeView === "gallery" && "active")}
+              id="btn-view-gallery"
+              type="button"
+              role="tab"
+              aria-selected={activeView === "gallery"}
+              onClick={() => onSwitchView("gallery")}
+            >
+              <Images size={13} strokeWidth={1.75} aria-hidden="true" />
+              <span>{t("viewGallery")}</span>
+            </button>
+            <button
+              className={cn("topbar-view-btn", activeView === "workflow" && "active")}
+              id="btn-view-workflow"
+              type="button"
+              role="tab"
+              aria-selected={activeView === "workflow"}
+              onClick={() => onSwitchView("workflow")}
+            >
+              <Workflow size={13} strokeWidth={1.75} aria-hidden="true" />
+              <span>{t("viewWorkflow")}</span>
+            </button>
+          </div>
         </div>
 
         <div className="topbar-right">
@@ -93,36 +123,6 @@ export const Topbar: React.FC<TopbarProps> = ({
           </div>
 
           <div className="topbar-actions">
-            <div
-              className="topbar-view-switch"
-              id="view-switcher"
-              role="tablist"
-              aria-label={t("viewSwitchLabel")}
-            >
-              <button
-                className={cn("topbar-view-btn", activeView === "gallery" && "active")}
-                id="btn-view-gallery"
-                type="button"
-                role="tab"
-                aria-selected={activeView === "gallery"}
-                onClick={() => onSwitchView("gallery")}
-              >
-                <Images size={13} strokeWidth={1.75} aria-hidden="true" />
-                <span>{t("viewGallery")}</span>
-              </button>
-              <button
-                className={cn("topbar-view-btn", activeView === "workflow" && "active")}
-                id="btn-view-workflow"
-                type="button"
-                role="tab"
-                aria-selected={activeView === "workflow"}
-                onClick={() => onSwitchView("workflow")}
-              >
-                <Workflow size={13} strokeWidth={1.75} aria-hidden="true" />
-                <span>{t("viewWorkflow")}</span>
-              </button>
-            </div>
-
             <button
               className="icon-btn"
               id="btn-toggle-theme"

@@ -19,15 +19,56 @@ const VIDEO_POLL_INTERVAL_MS = 5000;
 const VIDEO_POLL_TIMEOUT_MS = 10 * 60 * 1000;
 const IMAGE_SUBMIT_DOM_POLL_INTERVAL_MS = 3000;
 
+const UUID_ANY_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
+
+function extractNormalizedUuids(text, excludedProjectId = "") {
+  const excluded = String(excludedProjectId || "").trim().toLowerCase();
+  const matches = String(text || "").match(UUID_ANY_RE) || [];
+  const out = [];
+  for (const raw of matches) {
+    const lower = raw.toLowerCase();
+    if (lower && lower !== excluded) {
+      out.push(lower);
+    }
+  }
+  return out;
+}
+
+function normalizeIdSet(ids) {
+  const set = new Set();
+  if (!ids) return set;
+  for (const id of ids) {
+    const clean = String(id || "").trim().toLowerCase();
+    if (clean) set.add(clean);
+  }
+  return set;
+}
+
+function urlMatchesExcludedMediaId(url, excludedIds, projectId = "") {
+  if (!excludedIds || excludedIds.size === 0 || !url) return false;
+  const uuids = extractNormalizedUuids(url, projectId);
+  return uuids.some((u) => excludedIds.has(u));
+}
+
 export function inspectBatchExecuteSubmitCandidate(
   rawText,
-  { mode = "image", targetRpcSet = null, projectId = "", existingUrls = null } = {}
+  {
+    mode = "image",
+    targetRpcSet = null,
+    projectId = "",
+    existingUrls = null,
+    existingMediaIds = null,
+  } = {}
 ) {
   const effectiveTargets = targetRpcSet || (mode === "video" ? VIDEO_SUBMIT_RPCS : IMAGE_SUBMIT_RPCS);
+  const excludedProject = String(projectId || "").trim().toLowerCase();
+  const excludedIds = normalizeIdSet(existingMediaIds);
   const parsed = parseBatchExecuteResponse(rawText);
   if (parsed.errors.length > 0) {
     return {
       matched: true,
+      hasError: true,
+      isKnownTarget: false,
       reason: "public_error",
       discoveredRpcId: "",
       parsed,
@@ -42,11 +83,18 @@ export function inspectBatchExecuteSubmitCandidate(
       const extracted = frame.data ? extractGenerationMedia(frame.data) : { mediaIds: [], urls: [] };
       return {
         matched: true,
+        hasError: false,
+        isKnownTarget: true,
         reason: "known_rpc",
         discoveredRpcId: frame.rpcId,
         parsed,
-        mediaIds: extracted.mediaIds.filter((id) => id && id !== projectId),
-        mediaUrls: filterModeMediaUrls(extracted.urls, mode),
+        mediaIds: extracted.mediaIds.filter((id) => {
+          const lower = String(id || "").trim().toLowerCase();
+          return Boolean(lower) && lower !== excludedProject && !excludedIds.has(lower);
+        }),
+        mediaUrls: filterModeMediaUrls(extracted.urls, mode).filter(
+          (u) => !urlMatchesExcludedMediaId(u, excludedIds, excludedProject)
+        ),
       };
     }
   }
@@ -58,11 +106,18 @@ export function inspectBatchExecuteSubmitCandidate(
     if (!frame.data) continue;
     if (frame.rpcId && AUXILIARY_RPCS.has(frame.rpcId)) continue;
     const extracted = extractGenerationMedia(frame.data);
-    const freshUrls = filterModeMediaUrls(extracted.urls, mode).filter((u) => !prevUrls.has(u));
-    const freshIds = extracted.mediaIds.filter((id) => id && id !== projectId);
+    const freshUrls = filterModeMediaUrls(extracted.urls, mode).filter(
+      (u) => !prevUrls.has(u) && !urlMatchesExcludedMediaId(u, excludedIds, excludedProject)
+    );
+    const freshIds = extracted.mediaIds.filter((id) => {
+      const lower = String(id || "").trim().toLowerCase();
+      return Boolean(lower) && lower !== excludedProject && !excludedIds.has(lower);
+    });
     if (freshUrls.length > 0 || freshIds.length > 0) {
       return {
         matched: true,
+        hasError: false,
+        isKnownTarget: false,
         reason: "discovered_rpc",
         discoveredRpcId: frame.rpcId || "",
         parsed,
@@ -74,6 +129,8 @@ export function inspectBatchExecuteSubmitCandidate(
 
   return {
     matched: false,
+    hasError: false,
+    isKnownTarget: false,
     reason: "",
     discoveredRpcId: "",
     parsed,
@@ -704,7 +761,14 @@ async function resolveVideoUrlsWithHover(page, previousUrlsSet, previousThumbsSe
   return [...new Set(collected)];
 }
 
-async function resolveMediaUrlsFromDom(page, mode, previousUrlsSet, previousNormalizedKeys = null) {
+async function resolveMediaUrlsFromDom(
+  page,
+  mode,
+  previousUrlsSet,
+  previousNormalizedKeys = null,
+  excludedMediaIds = null,
+  projectId = ""
+) {
   const found = await page
     .evaluate((m) => {
       const urls = [];
@@ -768,10 +832,12 @@ async function resolveMediaUrlsFromDom(page, mode, previousUrlsSet, previousNorm
 
   const prev = previousUrlsSet instanceof Set ? previousUrlsSet : new Set();
   const prevNorm = previousNormalizedKeys instanceof Set ? previousNormalizedKeys : new Set();
+  const prevIds = normalizeIdSet(excludedMediaIds);
   return found.filter((u) => {
     if (prev.has(u)) return false;
     const norm = normalizeMediaUrlForSyncKey(u);
     if (norm && prevNorm.has(norm)) return false;
+    if (urlMatchesExcludedMediaId(u, prevIds, projectId)) return false;
     return true;
   });
 }
@@ -1122,9 +1188,26 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
       await resolveMediaUrlsFromDom(page, job.mode, new Set())
     );
     const existingNormalizedUrlKeys = new Set(uploadedRefUrlKeys);
+    const existingMediaIds = new Set();
+    const projectIdLower = String(projectId || "").trim().toLowerCase();
+    for (const id of uploadedRefMediaIds) {
+      const lower = String(id || "").trim().toLowerCase();
+      if (lower && lower !== projectIdLower) existingMediaIds.add(lower);
+    }
+    for (const histJob of store.getState().jobs || []) {
+      const hpid = String(histJob?.projectId || "").trim().toLowerCase();
+      if (hpid && projectIdLower && hpid !== projectIdLower) continue;
+      for (const mid of histJob?.mediaIds || []) {
+        const lower = String(mid || "").trim().toLowerCase();
+        if (lower && lower !== projectIdLower) existingMediaIds.add(lower);
+      }
+    }
     for (const u of existingDomUrls) {
       const norm = normalizeMediaUrlForSyncKey(u);
       if (norm) existingNormalizedUrlKeys.add(norm);
+      for (const uid of extractNormalizedUuids(u, projectIdLower)) {
+        existingMediaIds.add(uid);
+      }
     }
     const existingVideoThumbs = new Set(
       job.mode === "video" ? await resolveVideoTileThumbs(page) : []
@@ -1132,6 +1215,7 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
 
     const targetRpcSet = job.mode === "video" ? VIDEO_SUBMIT_RPCS : IMAGE_SUBMIT_RPCS;
     let capturedSubmitResponse = null;
+    let submitClicked = false;
     const observedPollMediaIds = new Set();
     const UUID_GLOBAL_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
     const onFlowRequest = (req) => {
@@ -1139,12 +1223,9 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
         if (req.method() !== "POST" || !req.url().includes("batchexecute")) return;
         const url = req.url();
         const postData = req.postData() || "";
-        if (
-          !url.includes("jwpduf") &&
-          !postData.includes("jwpduf") &&
-          !url.includes("as29s") &&
-          !postData.includes("as29s")
-        ) {
+        const isJwpduf = url.includes("jwpduf") || postData.includes("jwpduf");
+        const isAs29s = url.includes("as29s") || postData.includes("as29s");
+        if (!isJwpduf && !isAs29s) {
           return;
         }
         let decoded = postData;
@@ -1154,8 +1235,23 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
           // keep raw
         }
         const matches = decoded.match(UUID_GLOBAL_RE) || [];
+        if (!submitClicked) {
+          // Any lazy-loaded gallery detail/poll UUID before clicking Start belongs to history
+          for (const id of matches) {
+            const lower = id.toLowerCase();
+            if (lower && lower !== projectIdLower) {
+              existingMediaIds.add(lower);
+            }
+          }
+          return;
+        }
+        // In image mode, NEVER hijack submit wait on as29s gallery lazy-load detail queries
+        if (job.mode === "image" && !isJwpduf) {
+          return;
+        }
         for (const id of matches) {
-          if (id && id !== projectId && !uploadedRefMediaIds.has(id)) {
+          const lower = id.toLowerCase();
+          if (lower && lower !== projectIdLower && !existingMediaIds.has(lower)) {
             observedPollMediaIds.add(id);
           }
         }
@@ -1185,6 +1281,9 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
       existingDomUrls.add(u);
       const norm = normalizeMediaUrlForSyncKey(u);
       if (norm) existingNormalizedUrlKeys.add(norm);
+      for (const uid of extractNormalizedUuids(u, projectIdLower)) {
+        existingMediaIds.add(uid);
+      }
     }
 
     // Three-layer resilient submit capture right before click:
@@ -1241,15 +1340,21 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
           targetRpcSet,
           projectId,
           existingUrls: existingDomUrls,
+          existingMediaIds,
         });
         if (candidate.matched) {
           const filteredMediaUrls = (candidate.mediaUrls || []).filter((u) => {
             const norm = normalizeMediaUrlForSyncKey(u);
-            return !existingDomUrls.has(u) && (!norm || !existingNormalizedUrlKeys.has(norm));
+            return (
+              !existingDomUrls.has(u) &&
+              (!norm || !existingNormalizedUrlKeys.has(norm)) &&
+              !urlMatchesExcludedMediaId(u, existingMediaIds, projectIdLower)
+            );
           });
-          const filteredMediaIds = (candidate.mediaIds || []).filter(
-            (id) => !uploadedRefMediaIds.has(id)
-          );
+          const filteredMediaIds = (candidate.mediaIds || []).filter((id) => {
+            const lower = String(id || "").trim().toLowerCase();
+            return Boolean(lower) && lower !== projectIdLower && !existingMediaIds.has(lower);
+          });
           if (
             candidate.isKnownTarget ||
             candidate.hasError ||
@@ -1294,18 +1399,25 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
         if (submitCaptureDone || domPollStopped || signal?.aborted) break;
 
         if (observedPollMediaIds.size > 0) {
-          finishSubmitSignal({
-            source: "observed_poll_ids",
-            mediaIds: [...observedPollMediaIds],
-          });
-          break;
+          const freshObserved = [...observedPollMediaIds].filter(
+            (id) => !existingMediaIds.has(String(id || "").trim().toLowerCase())
+          );
+          if (freshObserved.length > 0) {
+            finishSubmitSignal({
+              source: "observed_poll_ids",
+              mediaIds: freshObserved,
+            });
+            break;
+          }
         }
 
         const freshDom = await resolveMediaUrlsFromDom(
           page,
           "image",
           existingDomUrls,
-          existingNormalizedUrlKeys
+          existingNormalizedUrlKeys,
+          existingMediaIds,
+          projectIdLower
         );
         if (freshDom.length > 0) {
           domFallbackUrls = filterModeMediaUrls([...domFallbackUrls, ...freshDom], "image");
@@ -1336,6 +1448,7 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
 
     let submitSignal = null;
     try {
+      submitClicked = true;
       await startBtn.click({ timeout: 8000 });
       if (signal) {
         let onAbort = null;
@@ -1371,7 +1484,9 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
         page,
         "image",
         existingDomUrls,
-        existingNormalizedUrlKeys
+        existingNormalizedUrlKeys,
+        existingMediaIds,
+        projectIdLower
       );
       if (lastDom.length > 0) {
         submitSignal = {
@@ -1444,8 +1559,18 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
       updateProgress("generating", 60, "已捕获到异步生成任务 ID，正在轮询渲染结果…");
     }
 
-    mediaIds = [...new Set([...mediaIds, ...observedPollMediaIds])].filter((id) => id && id !== projectId);
-    mediaUrls = filterModeMediaUrls(mediaUrls, job.mode);
+    mediaIds = [...new Set([...mediaIds, ...observedPollMediaIds])].filter((id) => {
+      const lower = String(id || "").trim().toLowerCase();
+      return Boolean(lower) && lower !== projectIdLower && !existingMediaIds.has(lower);
+    });
+    mediaUrls = filterModeMediaUrls(mediaUrls, job.mode).filter((u) => {
+      const norm = normalizeMediaUrlForSyncKey(u);
+      return (
+        !existingDomUrls.has(u) &&
+        (!norm || !existingNormalizedUrlKeys.has(norm)) &&
+        !urlMatchesExcludedMediaId(u, existingMediaIds, projectIdLower)
+      );
+    });
 
     if (store.getJob(job.id) && mediaIds.length > 0) {
       store.updateJob({ jobId: job.id, mediaIds });
@@ -1675,7 +1800,9 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
           page,
           "image",
           existingDomUrls,
-          existingNormalizedUrlKeys
+          existingNormalizedUrlKeys,
+          existingMediaIds,
+          projectIdLower
         );
         if (domUrls.length > 0) {
           mediaUrls.push(...domUrls);
@@ -1692,7 +1819,9 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
             page,
             "image",
             existingDomUrls,
-            existingNormalizedUrlKeys
+            existingNormalizedUrlKeys,
+            existingMediaIds,
+            projectIdLower
           );
           mediaUrls = [...new Set([...mediaUrls, ...extraDom])];
           break;
