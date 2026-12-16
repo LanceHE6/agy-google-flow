@@ -250,11 +250,12 @@ export const VideoGenNode: React.FC<NodeProps<RfWorkflowNode>> = ({ id, data, se
           ) : (
             <button
               type="button"
-              className="btn btn-xs btn-tinted"
+              className="btn btn-xs btn-tinted wf-media-filename-btn"
+              title={outVideo}
               onClick={() => runtime.onOpenLightbox(outVideo, jobId)}
             >
               <Film size={12} strokeWidth={1.85} aria-hidden="true" />
-              <span>{basenameOf(outVideo)}</span>
+              <span className="wf-media-filename-text">{basenameOf(outVideo)}</span>
             </button>
           )}
         </div>

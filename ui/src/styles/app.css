@@ -5338,4 +5338,25 @@
     align-items: center;
     gap: 6px;
   }
+
+  .wf-media-filename-btn {
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+    justify-content: flex-start;
+    overflow: hidden;
+  }
+
+  .wf-media-filename-btn svg {
+    flex-shrink: 0;
+  }
+
+  .wf-media-filename-text {
+    min-width: 0;
+    flex: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    text-align: left;
+  }
 }

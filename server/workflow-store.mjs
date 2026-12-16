@@ -27,12 +27,17 @@ function formatZodError(err) {
   return err?.message || String(err);
 }
 
+function normalizePathForCompare(p) {
+  const s = String(p || "");
+  return process.platform === "win32" ? s.toLowerCase() : s;
+}
+
 function isInsideRealDir(realTarget, dirPath) {
   try {
     if (!fs.existsSync(dirPath)) return false;
     const realDir = fs.realpathSync(dirPath);
     const prefix = realDir.endsWith(path.sep) ? realDir : realDir + path.sep;
-    return realTarget.startsWith(prefix);
+    return normalizePathForCompare(realTarget).startsWith(normalizePathForCompare(prefix));
   } catch {
     return false;
   }
@@ -522,10 +527,10 @@ export class FlowWorkflowStore {
         const paths = collectOutputPathsFromNodeOutputs(ns?.outputs);
         for (const p of paths) {
           const recResolved = path.resolve(p);
-          if (recResolved === target) {
+          if (normalizePathForCompare(recResolved) === normalizePathForCompare(target)) {
             try {
               const recReal = fs.realpathSync(recResolved);
-              if (recReal === realTarget) {
+              if (normalizePathForCompare(recReal) === normalizePathForCompare(realTarget)) {
                 return true;
               }
             } catch {

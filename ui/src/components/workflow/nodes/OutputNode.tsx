@@ -72,11 +72,12 @@ export const OutputNode: React.FC<NodeProps<RfWorkflowNode>> = ({ id, data, sele
               ) : (
                 <button
                   type="button"
-                  className="btn btn-xs btn-tinted"
+                  className="btn btn-xs btn-tinted wf-media-filename-btn"
+                  title={primaryItem}
                   onClick={() => runtime.onOpenLightbox(primaryItem)}
                 >
                   <Film size={12} strokeWidth={1.85} aria-hidden="true" />
-                  <span>{basenameOf(primaryItem)}</span>
+                  <span className="wf-media-filename-text">{basenameOf(primaryItem)}</span>
                 </button>
               );
             })()

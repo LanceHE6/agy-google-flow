@@ -2376,6 +2376,7 @@ export const App: React.FC = () => {
       setBusyBatchAction("download");
       let okCount = 0;
       let failCount = 0;
+      let lastError = "";
       const sep =
         chosen.endsWith("/") || chosen.endsWith("\\")
           ? ""
@@ -2391,18 +2392,25 @@ export const App: React.FC = () => {
               targetPath,
             });
             if (res.ok) okCount += 1;
-            else failCount += 1;
-          } catch {
+            else {
+              failCount += 1;
+              lastError = extractToolError(res.raw, lastError || "保存失败");
+            }
+          } catch (err) {
             failCount += 1;
+            lastError = err instanceof Error ? err.message : String(err);
           }
         }
         if (okCount > 0) {
           setBanner(
-            `已下载 ${okCount} 个文件至：${chosen}${failCount ? `（${failCount} 个失败）` : ""}`,
+            `已下载 ${okCount} 个文件至：${chosen}${failCount ? `（${failCount} 个失败${lastError ? `：${lastError}` : ""}）` : ""}`,
             failCount ? "warn" : "ok"
           );
         } else {
-          setBanner(`下载失败（${failCount} 个文件未保存成功）。`, "err");
+          setBanner(
+            `下载失败（${failCount} 个文件未保存成功${lastError ? `：${lastError}` : ""}）。`,
+            "err"
+          );
         }
       } finally {
         setBusyBatchAction(null);

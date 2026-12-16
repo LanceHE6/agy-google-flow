@@ -1347,17 +1347,21 @@ export class FlowStore {
       targetReal = null;
     }
 
+    const normCmp = (p) => (process.platform === "win32" ? String(p || "").toLowerCase() : String(p || ""));
+    const targetCmp = normCmp(target);
+    const targetRealCmp = targetReal ? normCmp(targetReal) : null;
+
     const recorded = state.jobs.some(
       (j) =>
         Array.isArray(j.outputs) &&
         j.outputs.some((o) => {
           if (!o || !o.path) return false;
           const recResolved = path.resolve(o.path);
-          if (recResolved === target) {
-            if (!targetReal) return true;
+          if (normCmp(recResolved) === targetCmp) {
+            if (!targetRealCmp) return true;
             try {
               const recReal = fs.existsSync(recResolved) ? fs.realpathSync(recResolved) : null;
-              return recReal === targetReal;
+              return recReal ? normCmp(recReal) === targetRealCmp : false;
             } catch {
               return false;
             }
