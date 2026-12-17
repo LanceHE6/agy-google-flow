@@ -40,46 +40,44 @@ export const VideoUpscaleNode: React.FC<NodeProps<RfWorkflowNode>> = ({ id, data
       outputs={[{ id: "video", label: t("wfPortVideo"), portType: "video" }]}
     >
       <div className="wf-form-grid nodrag nopan">
-        <div className="wf-field-row-2">
-          <div className="wf-field">
-            <label>{t("wfUpscaleScaleLabel")}</label>
-            <div className="wf-seg-row" role="group" aria-label={t("wfUpscaleScaleLabel")}>
-              {([2, 4] as const).map((s) => (
-                <button
-                  key={s}
-                  type="button"
-                  disabled={runtime.isPreset}
-                  className={cn("wf-seg-btn", scale === s && "active")}
-                  onClick={() => runtime.onUpdateNodeConfig(id, (prev) => ({ ...prev, scale: s }))}
-                >
-                  {s}x
-                </button>
-              ))}
-            </div>
+        <div className="wf-field">
+          <label>{t("wfUpscaleScaleLabel")}</label>
+          <div className="wf-seg-row" role="group" aria-label={t("wfUpscaleScaleLabel")}>
+            {([2, 4] as const).map((s) => (
+              <button
+                key={s}
+                type="button"
+                disabled={runtime.isPreset}
+                className={cn("wf-seg-btn", scale === s && "active")}
+                onClick={() => runtime.onUpdateNodeConfig(id, (prev) => ({ ...prev, scale: s }))}
+              >
+                {s}x
+              </button>
+            ))}
           </div>
+        </div>
 
-          <div className="wf-field">
-            <label>{t("wfUpscaleFpsLabel")}</label>
-            <div className="wf-seg-row" role="group" aria-label={t("wfUpscaleFpsLabel")}>
-              {(
-                [
-                  { id: "keep", label: t("wfUpscaleFpsKeep") },
-                  { id: "60", label: t("wfUpscaleFps60") },
-                ] as const
-              ).map((opt) => (
-                <button
-                  key={opt.id}
-                  type="button"
-                  disabled={runtime.isPreset}
-                  className={cn("wf-seg-btn", targetFps === opt.id && "active")}
-                  onClick={() =>
-                    runtime.onUpdateNodeConfig(id, (prev) => ({ ...prev, targetFps: opt.id }))
-                  }
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
+        <div className="wf-field">
+          <label>{t("wfUpscaleFpsLabel")}</label>
+          <div className="wf-seg-row" role="group" aria-label={t("wfUpscaleFpsLabel")}>
+            {(
+              [
+                { id: "keep", label: t("wfUpscaleFpsKeep") },
+                { id: "60", label: t("wfUpscaleFps60") },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                disabled={runtime.isPreset}
+                className={cn("wf-seg-btn", targetFps === opt.id && "active")}
+                onClick={() =>
+                  runtime.onUpdateNodeConfig(id, (prev) => ({ ...prev, targetFps: opt.id }))
+                }
+              >
+                {opt.label}
+              </button>
+            ))}
           </div>
         </div>
 

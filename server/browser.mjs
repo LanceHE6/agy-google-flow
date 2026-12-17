@@ -2204,6 +2204,8 @@ export class FlowBrowserManager {
         "flow-change-log-modal button:has-text('Get started')",
         "flow-change-log-modal button.close-button",
         "flow-change-log-modal button[aria-label='Close']",
+        "button:has-text('Got it')",
+        "button:has-text('知道了')",
       ]) {
         const overlayBtn = page.locator(sel).first();
         if (await overlayBtn.isVisible().catch(() => false)) {
@@ -2212,11 +2214,61 @@ export class FlowBrowserManager {
         }
       }
 
-      const newBtn = page
-        .locator('button:has-text("New project"), button[aria-label*="New project" i], a:has-text("New project")')
+      // If Flow redirected to a landing page CTA, enter the workspace first
+      const landingCta = page
+        .locator('button:has-text("Create with Flow"), a:has-text("Create with Flow"), button:has-text("Start creating")')
         .first();
-      await newBtn.waitFor({ state: "visible", timeout: 10000 }).catch(() => {
-        throw new FlowBrowserError("UI_DRIFT", "未在 Flow 首页找到「New project」按钮。");
+      if (await landingCta.isVisible().catch(() => false)) {
+        await landingCta.click({ timeout: 4000 }).catch(() => {});
+        await page.waitForTimeout(1500);
+      }
+
+      const NEW_PROJECT_SELECTOR = [
+        'button:has-text("New project")',
+        'button:has-text("Create project")',
+        'button:has-text("Create new project")',
+        'button:has-text("新建项目")',
+        'button:has-text("创建项目")',
+        'a:has-text("New project")',
+        'a:has-text("Create project")',
+        'a:has-text("新建项目")',
+        '[role="button"]:has-text("New project")',
+        '[role="button"]:has-text("Create project")',
+        '[role="button"]:has-text("新建项目")',
+        'button[aria-label*="New project" i]',
+        'button[aria-label*="Create project" i]',
+        'button[aria-label*="新建项目"]',
+      ].join(", ");
+
+      // If Flow auto-opened an existing project page, click the Flow home/projects link to return to dashboard
+      if (/\/project\/[0-9a-f-]{16,}/i.test(page.url())) {
+        const hasDirectBtn = await page.locator(NEW_PROJECT_SELECTOR).first().isVisible().catch(() => false);
+        if (!hasDirectBtn) {
+          const homeLink = page
+            .locator('a[href="/"], a[href*="/fx/tools/flow"], button[aria-label*="Projects" i], button[aria-label*="Home" i], a[aria-label*="Flow" i]')
+            .first();
+          if (await homeLink.isVisible().catch(() => false)) {
+            await homeLink.click({ timeout: 4000 }).catch(() => {});
+            await page.waitForTimeout(1500);
+          }
+        }
+      }
+
+      const newBtn = page.locator(NEW_PROJECT_SELECTOR).first();
+      await newBtn.waitFor({ state: "visible", timeout: 15000 }).catch(async () => {
+        const currentUrl = page.url();
+        const visibleBtns = await page
+          .evaluate(() =>
+            Array.from(document.querySelectorAll("button, a, [role='button']"))
+              .map((el) => (el.textContent || el.getAttribute("aria-label") || "").trim())
+              .filter(Boolean)
+              .slice(0, 12)
+          )
+          .catch(() => []);
+        throw new FlowBrowserError(
+          "UI_DRIFT",
+          `未在 Flow 首页找到「New project / 新建项目」按钮（当前页: ${currentUrl}${visibleBtns.length ? `；可见按钮: ${visibleBtns.join(" | ")}` : ""}）。`
+        );
       });
       await newBtn.click({ timeout: 5000 });
 

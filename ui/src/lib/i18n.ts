@@ -175,6 +175,13 @@ export const I18N_MESSAGES = {
 
     // Settings Modal
     settingsTitle: "设置",
+    settingsTabGeneral: "通用",
+    settingsTabModels: "模型偏好",
+    settingsTabBudget: "积分限额",
+    settingsTabRemote: "远程 GPU",
+    settingsTabAbout: "关于与更新",
+    wfRenameBtn: "修改工作流名称",
+    wfRenameDone: "确认名称",
     proxyLabel: "代理服务器（可选，用于连接 Flow 与 reCAPTCHA）",
     flowUrlLabel: "Flow 服务地址",
     outputDirLabel: "默认保存目录",
@@ -684,6 +691,13 @@ export const I18N_MESSAGES = {
 
     // Settings Modal
     settingsTitle: "Settings",
+    settingsTabGeneral: "General",
+    settingsTabModels: "Models",
+    settingsTabBudget: "Credits",
+    settingsTabRemote: "Remote GPU",
+    settingsTabAbout: "About",
+    wfRenameBtn: "Rename workflow",
+    wfRenameDone: "Confirm name",
     proxyLabel: "Proxy Server (optional, for Flow & reCAPTCHA)",
     flowUrlLabel: "Flow URL",
     outputDirLabel: "Default Save Directory",

@@ -3,6 +3,7 @@ import {
   Activity,
   AudioLines,
   Braces,
+  Check,
   CheckCircle2,
   CheckSquare,
   ChevronDown,
@@ -24,6 +25,7 @@ import {
   Mic,
   MonitorPlay,
   Music,
+  Pencil,
   Play,
   Plus,
   Power,
@@ -42,7 +44,7 @@ import {
 } from "lucide-react";
 import { cn } from "../../lib/cn";
 import { useI18n, type I18nKey } from "../../lib/i18n";
-import { ThemedSelect, type ThemedSelectOption } from "../ui/themed-select";
+import { type ThemedSelectOption } from "../ui/themed-select";
 import type { RemoteHealthSnapshot, RemoteLedgerState } from "../../lib/studio-types";
 import type {
   WorkflowDefinition,
@@ -221,7 +223,43 @@ export const WorkflowToolbar: React.FC<WorkflowToolbarProps> = ({
   const { t } = useI18n();
   const [paletteOpen, setPaletteOpen] = React.useState(false);
   const [progressExpanded, setProgressExpanded] = React.useState(false);
+  const [editingName, setEditingName] = React.useState(false);
+  const [switcherOpen, setSwitcherOpen] = React.useState(false);
   const paletteWrapRef = React.useRef<HTMLDivElement | null>(null);
+  const nameInputRef = React.useRef<HTMLInputElement | null>(null);
+  const switcherRef = React.useRef<HTMLDivElement | null>(null);
+
+  React.useEffect(() => {
+    setEditingName(false);
+    setSwitcherOpen(false);
+  }, [activeWorkflow.id]);
+
+  React.useEffect(() => {
+    if (editingName) {
+      nameInputRef.current?.focus();
+      nameInputRef.current?.select();
+    }
+  }, [editingName]);
+
+  React.useEffect(() => {
+    if (!switcherOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (!switcherRef.current?.contains(e.target as Node)) {
+        setSwitcherOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setSwitcherOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [switcherOpen]);
 
   React.useEffect(() => {
     if (!paletteOpen) return;
@@ -321,38 +359,120 @@ export const WorkflowToolbar: React.FC<WorkflowToolbarProps> = ({
 
   return (
     <div className="wf-toolbar" id="wf-toolbar" role="toolbar" aria-label={t("wfListTitle")}>
-      {/* Row 1: Workflow selection, name, CRUD & Run controls */}
+      {/* Row 1: Workflow title/switcher, inline rename, CRUD & Run controls */}
       <div className="wf-toolbar-row">
         <div className="wf-toolbar-group">
-          <ThemedSelect
-            id="wf-selector"
-            className="wf-toolbar-select-wrap"
-            value={activeWorkflow.id || "__draft__"}
-            ariaLabel={t("wfSelectPlaceholder")}
-            placeholder={t("wfSelectPlaceholder")}
-            options={selectorOptions}
-            onChange={(val) => {
-              if (val === "__draft__") {
-                onNewWorkflow();
-              } else {
-                onSelectWorkflow(val);
-              }
-            }}
-          />
+          <div className="wf-title-bar" ref={switcherRef}>
+            {editingName && !isPreset ? (
+              <div className="wf-title-edit-wrap">
+                <input
+                  ref={nameInputRef}
+                  id="wf-name-input"
+                  className="wf-toolbar-name-input"
+                  type="text"
+                  value={activeWorkflow.name}
+                  placeholder={t("wfNamePlaceholder")}
+                  aria-label={t("wfNamePlaceholder")}
+                  onChange={(e) => onChangeName(e.target.value)}
+                  onBlur={() => setEditingName(false)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === "Escape") {
+                      e.preventDefault();
+                      setEditingName(false);
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  className="btn btn-xs btn-icon"
+                  id="btn-wf-rename-confirm"
+                  title={t("wfRenameDone")}
+                  aria-label={t("wfRenameDone")}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => setEditingName(false)}
+                >
+                  <Check size={12} strokeWidth={2.2} aria-hidden="true" />
+                </button>
+              </div>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  id="wf-selector"
+                  className="wf-title-display-btn"
+                  data-value={activeWorkflow.id || "__draft__"}
+                  aria-haspopup="listbox"
+                  aria-expanded={switcherOpen}
+                  aria-label={t("wfSelectPlaceholder")}
+                  title={activeWorkflow.name || t("wfNamePlaceholder")}
+                  onClick={() => setSwitcherOpen((v) => !v)}
+                >
+                  <span className="wf-title-display-text" id="wf-title-display">
+                    {activeWorkflow.name || t("wfNamePlaceholder")}
+                  </span>
+                  <ChevronDown
+                    size={13}
+                    strokeWidth={1.85}
+                    className={cn("wf-title-chevron", switcherOpen && "is-open")}
+                    aria-hidden="true"
+                  />
+                </button>
+                {!isPreset ? (
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-icon wf-title-rename-btn"
+                    id="btn-wf-rename"
+                    title={t("wfRenameBtn")}
+                    aria-label={t("wfRenameBtn")}
+                    onClick={() => {
+                      setSwitcherOpen(false);
+                      setEditingName(true);
+                    }}
+                  >
+                    <Pencil size={12} strokeWidth={1.85} aria-hidden="true" />
+                  </button>
+                ) : (
+                  <span className="badge badge-muted">{t("wfPresetBadge")}</span>
+                )}
+              </>
+            )}
 
-          {!isPreset ? (
-            <input
-              id="wf-name-input"
-              className="wf-toolbar-name-input"
-              type="text"
-              value={activeWorkflow.name}
-              placeholder={t("wfNamePlaceholder")}
-              aria-label={t("wfNamePlaceholder")}
-              onChange={(e) => onChangeName(e.target.value)}
-            />
-          ) : (
-            <span className="badge badge-muted">{t("wfPresetBadge")}</span>
-          )}
+            {switcherOpen ? (
+              <div
+                id="wf-selector-menu"
+                className="wf-title-switcher-menu"
+                role="listbox"
+                aria-label={t("wfSelectPlaceholder")}
+              >
+                {selectorOptions.map((opt) => {
+                  const isSelected = opt.value === (activeWorkflow.id || "__draft__");
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      role="option"
+                      aria-selected={isSelected}
+                      data-select-option={opt.value}
+                      className={cn("wf-title-switcher-option", isSelected && "active")}
+                      onClick={() => {
+                        setSwitcherOpen(false);
+                        if (opt.value === "__draft__") {
+                          onNewWorkflow();
+                        } else {
+                          onSelectWorkflow(opt.value);
+                        }
+                      }}
+                    >
+                      <span className="wf-title-switcher-label">{opt.label}</span>
+                      {isSelected ? (
+                        <Check size={12} strokeWidth={2.2} aria-hidden="true" />
+                      ) : null}
+                    </button>
+                  );
+                })}
+              </div>
+            ) : null}
+          </div>
 
           <button
             type="button"

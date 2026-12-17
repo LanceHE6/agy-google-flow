@@ -1213,8 +1213,13 @@ test("Google Flow Studio Workflow Canvas UI acceptance suite", async (t) => {
     await frame.locator("#wf-presets-modal").waitFor({ state: "detached" });
     await frame.locator("#wf-readonly-banner").waitFor({ state: "visible" });
     await frame.locator("#btn-wf-clone-preset").click();
-    await frame.locator("#wf-name-input").waitFor({ state: "visible" });
+    await frame.locator("#btn-wf-rename").waitFor({ state: "visible" });
     assert.equal(await frame.locator("#wf-readonly-banner").count(), 0);
+    // Verify pencil rename button switches title into inline edit input and back
+    await frame.locator("#btn-wf-rename").click();
+    await frame.locator("#wf-name-input").waitFor({ state: "visible" });
+    await frame.locator("#btn-wf-rename-confirm").click();
+    await frame.locator("#wf-title-display").waitFor({ state: "visible" });
 
     // 4c. Run workflow -> picker waiting_input -> select candidate 1 -> Continue triggers flow_resume_workflow_run
     await frame.locator("#btn-wf-run-full").click();
@@ -1317,7 +1322,7 @@ test("Google Flow Studio Workflow Canvas UI acceptance suite", async (t) => {
       buffer: Buffer.from(JSON.stringify(importedPayload), "utf8"),
     });
     await frame.locator('[data-wf-node-id="imp_p1"]').waitFor({ state: "visible" });
-    assert.equal(await frame.locator("#wf-name-input").inputValue(), "Imported Test Flow");
+    assert.equal((await frame.locator("#wf-title-display").textContent()).trim(), "Imported Test Flow");
 
     const calls = await page.evaluate(() => window.__mcpCalls);
     const toolCalls = calls.filter((c) => c.method === "tools/call").map((c) => c.params);
@@ -1713,6 +1718,24 @@ test("Google Flow Studio Workflow Canvas UI acceptance suite", async (t) => {
     assert.ok(
       (await concatNode.locator('input[type="range"]').count()) >= 2,
       "Wired bgm edge must reveal bgmVolume and bgmFadeOut sliders"
+    );
+
+    // 4b. VideoUpscaleNode segmented buttons must stay strictly inside the node card (no horizontal overflow)
+    const upscaleOverflow = await contentFrame.evaluate(() => {
+      const card = document.querySelector('[data-wf-node-id="up_1"]');
+      if (!card) return { found: false, overflowPx: 0 };
+      const cardRect = card.getBoundingClientRect();
+      let maxOverflow = 0;
+      for (const btn of card.querySelectorAll(".wf-seg-btn")) {
+        const r = btn.getBoundingClientRect();
+        maxOverflow = Math.max(maxOverflow, r.right - cardRect.right, cardRect.left - r.left);
+      }
+      return { found: true, overflowPx: Math.round(maxOverflow * 10) / 10 };
+    });
+    assert.equal(upscaleOverflow.found, true, "VideoUpscaleNode card must exist");
+    assert.ok(
+      upscaleOverflow.overflowPx <= 0.5,
+      `VideoUpscaleNode buttons overflowed card by ${upscaleOverflow.overflowPx}px`
     );
 
     // 5. Running remote node shows percentage pill + .wf-node-progress-wrap bar + progressMessage

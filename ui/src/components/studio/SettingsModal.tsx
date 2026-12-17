@@ -5,9 +5,12 @@ import {
   ChevronDown,
   Cpu,
   ExternalLink,
+  Info,
   Power,
   RefreshCw,
   ShieldCheck,
+  SlidersHorizontal,
+  Sparkles,
   Trash2,
   X,
 } from "lucide-react";
@@ -172,13 +175,51 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onOpenRepo,
 }) => {
   const { t } = useI18n();
+  const [activeTab, setActiveTab] = React.useState<
+    "general" | "models" | "budget" | "remote" | "about"
+  >("general");
   const [openMenu, setOpenMenu] = React.useState<
     "language" | "browserMode" | "imageModel" | "videoModel" | "updateChannel" | null
   >(null);
 
   React.useEffect(() => {
-    if (!open) setOpenMenu(null);
+    if (!open) {
+      setOpenMenu(null);
+      setActiveTab("general");
+    }
   }, [open]);
+
+  const settingsTabs = React.useMemo(
+    () =>
+      [
+        {
+          id: "general",
+          label: t("settingsTabGeneral"),
+          icon: <SlidersHorizontal size={13} strokeWidth={1.85} aria-hidden="true" />,
+        },
+        {
+          id: "models",
+          label: t("settingsTabModels"),
+          icon: <Sparkles size={13} strokeWidth={1.85} aria-hidden="true" />,
+        },
+        {
+          id: "budget",
+          label: t("settingsTabBudget"),
+          icon: <ShieldCheck size={13} strokeWidth={1.85} aria-hidden="true" />,
+        },
+        {
+          id: "remote",
+          label: t("settingsTabRemote"),
+          icon: <Cpu size={13} strokeWidth={1.85} aria-hidden="true" />,
+        },
+        {
+          id: "about",
+          label: t("settingsTabAbout"),
+          icon: <Info size={13} strokeWidth={1.85} aria-hidden="true" />,
+        },
+      ] as const,
+    [t]
+  );
 
   React.useEffect(() => {
     if (!openMenu) return;
@@ -253,192 +294,253 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         </button>
       </div>
 
-      <div className="modal-body">
+      <div className="modal-body settings-modal-body-tabbed">
         <InlineModalAlert
           slotId="settings-inline-alert-slot"
           alert={activeAlert}
           onDismiss={onDismissAlert}
         />
 
-        <div className="param-grid">
-          <div className="field param-span-2">
-            <label htmlFor="cfg-language">{t("languageLabel")}</label>
-            <SettingsDropdown
-              id="cfg-language"
-              value={draftSettings.language || "zh-CN"}
-              options={[
-                { value: "zh-CN", label: "简体中文" },
-                { value: "en", label: "English" },
-              ]}
-              open={openMenu === "language"}
-              direction="down"
-              ariaLabel={t("languageLabel")}
-              onToggle={() =>
-                setOpenMenu((prev) => (prev === "language" ? null : "language"))
-              }
-              onSelect={(val) => {
-                onChangeField("language", val as UiLanguage);
-                setOpenMenu(null);
-              }}
-            />
-          </div>
+        <div className="settings-tab-shell">
+          <nav
+            className="settings-tab-nav"
+            role="tablist"
+            aria-label={t("settingsTitle")}
+          >
+            {settingsTabs.map((tab) => {
+              const isActive = activeTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  id={`settings-tab-${tab.id}`}
+                  type="button"
+                  role="tab"
+                  aria-selected={isActive}
+                  aria-controls={`settings-panel-${tab.id}`}
+                  className={cn("settings-tab-btn", isActive && "active")}
+                  onClick={() => {
+                    setOpenMenu(null);
+                    setActiveTab(tab.id);
+                  }}
+                >
+                  {tab.icon}
+                  <span>{tab.label}</span>
+                </button>
+              );
+            })}
+          </nav>
 
-          <div className="field param-span-2">
-            <label htmlFor="cfg-outdir">{t("outputDirLabel")}</label>
-            <div className="ref-input-row">
-              <input
-                id="cfg-outdir"
-                type="text"
-                value={draftSettings.outputDir}
-                onChange={(e) => onChangeField("outputDir", e.target.value)}
-              />
-              <button
-                className="btn btn-sm btn-tinted"
-                id="btn-browse-outdir"
-                type="button"
-                onClick={onBrowseOutdir}
-              >
-                {t("browse")}
-              </button>
-            </div>
-          </div>
+          <div className="settings-tab-content">
+            {/* Tab 1: General */}
+            <div
+              id="settings-panel-general"
+              role="tabpanel"
+              aria-labelledby="settings-tab-general"
+              className={cn("settings-tab-pane", activeTab !== "general" && "is-hidden")}
+            >
+              <div className="param-grid">
+                <div className="field param-span-2">
+                  <label htmlFor="cfg-language">{t("languageLabel")}</label>
+                  <SettingsDropdown
+                    id="cfg-language"
+                    value={draftSettings.language || "zh-CN"}
+                    options={[
+                      { value: "zh-CN", label: "简体中文" },
+                      { value: "en", label: "English" },
+                    ]}
+                    open={openMenu === "language"}
+                    direction="down"
+                    ariaLabel={t("languageLabel")}
+                    onToggle={() =>
+                      setOpenMenu((prev) => (prev === "language" ? null : "language"))
+                    }
+                    onSelect={(val) => {
+                      onChangeField("language", val as UiLanguage);
+                      setOpenMenu(null);
+                    }}
+                  />
+                </div>
 
-          <div className="field param-span-2">
-            <label htmlFor="cfg-proxy">{t("proxyLabel")}</label>
-            <input
-              id="cfg-proxy"
-              type="text"
-              placeholder="http://127.0.0.1:7890"
-              value={draftSettings.proxyServer}
-              onChange={(e) => onChangeField("proxyServer", e.target.value)}
-            />
-          </div>
+                <div className="field param-span-2">
+                  <label htmlFor="cfg-outdir">{t("outputDirLabel")}</label>
+                  <div className="ref-input-row">
+                    <input
+                      id="cfg-outdir"
+                      type="text"
+                      value={draftSettings.outputDir}
+                      onChange={(e) => onChangeField("outputDir", e.target.value)}
+                    />
+                    <button
+                      className="btn btn-sm btn-tinted"
+                      id="btn-browse-outdir"
+                      type="button"
+                      onClick={onBrowseOutdir}
+                    >
+                      {t("browse")}
+                    </button>
+                  </div>
+                </div>
 
-          <div className="field param-span-2">
-            <label htmlFor="cfg-url">{t("flowUrlLabel")}</label>
-            <input
-              id="cfg-url"
-              type="text"
-              placeholder="https://flow.google.com"
-              value={draftSettings.flowUrl}
-              onChange={(e) => onChangeField("flowUrl", e.target.value)}
-            />
-          </div>
+                <div className="field param-span-2">
+                  <label htmlFor="cfg-proxy">{t("proxyLabel")}</label>
+                  <input
+                    id="cfg-proxy"
+                    type="text"
+                    placeholder="http://127.0.0.1:7890"
+                    value={draftSettings.proxyServer}
+                    onChange={(e) => onChangeField("proxyServer", e.target.value)}
+                  />
+                </div>
 
-          <div className="field">
-            <label htmlFor="cfg-browser-mode">{t("browserModeLabel")}</label>
-            <SettingsDropdown
-              id="cfg-browser-mode"
-              value={draftSettings.browserMode || "headless"}
-              options={[
-                { value: "headless", label: t("browserModeHeadless") },
-                { value: "headed", label: t("browserModeHeaded") },
-              ]}
-              open={openMenu === "browserMode"}
-              direction="up"
-              ariaLabel={t("browserModeLabel")}
-              onToggle={() =>
-                setOpenMenu((prev) => (prev === "browserMode" ? null : "browserMode"))
-              }
-              onSelect={(val) => {
-                onChangeField("browserMode", val as BrowserRunMode);
-                setOpenMenu(null);
-              }}
-            />
-          </div>
+                <div className="field param-span-2">
+                  <label htmlFor="cfg-url">{t("flowUrlLabel")}</label>
+                  <input
+                    id="cfg-url"
+                    type="text"
+                    placeholder="https://flow.google.com"
+                    value={draftSettings.flowUrl}
+                    onChange={(e) => onChangeField("flowUrl", e.target.value)}
+                  />
+                </div>
 
-          <div className="field">
-            <label htmlFor="cfg-job-cooldown">{t("jobCooldownSecLabel")}</label>
-            <input
-              id="cfg-job-cooldown"
-              type="number"
-              min={0}
-              max={60}
-              step={1}
-              title={t("jobCooldownSecHint")}
-              value={draftSettings.jobCooldownSec}
-              onChange={(e) => onChangeField("jobCooldownSec", e.target.value)}
-            />
-          </div>
+                <div className="field">
+                  <label htmlFor="cfg-browser-mode">{t("browserModeLabel")}</label>
+                  <SettingsDropdown
+                    id="cfg-browser-mode"
+                    value={draftSettings.browserMode || "headless"}
+                    options={[
+                      { value: "headless", label: t("browserModeHeadless") },
+                      { value: "headed", label: t("browserModeHeaded") },
+                    ]}
+                    open={openMenu === "browserMode"}
+                    direction="up"
+                    ariaLabel={t("browserModeLabel")}
+                    onToggle={() =>
+                      setOpenMenu((prev) => (prev === "browserMode" ? null : "browserMode"))
+                    }
+                    onSelect={(val) => {
+                      onChangeField("browserMode", val as BrowserRunMode);
+                      setOpenMenu(null);
+                    }}
+                  />
+                </div>
 
-          <div className="field">
-            <label htmlFor="cfg-default-image-model">{t("defaultImageModelLabel")}</label>
-            <SettingsDropdown
-              id="cfg-default-image-model"
-              value={draftSettings.defaultImageModel}
-              options={imageModels.map((m) => ({ value: m.id, label: m.label }))}
-              open={openMenu === "imageModel"}
-              direction="up"
-              ariaLabel={t("defaultImageModelLabel")}
-              onToggle={() =>
-                setOpenMenu((prev) => (prev === "imageModel" ? null : "imageModel"))
-              }
-              onSelect={(val) => {
-                onChangeField("defaultImageModel", val);
-                setOpenMenu(null);
-              }}
-            />
-          </div>
-
-          <div className="field">
-            <label htmlFor="cfg-default-video-model">{t("defaultVideoModelLabel")}</label>
-            <SettingsDropdown
-              id="cfg-default-video-model"
-              value={draftSettings.defaultVideoModel}
-              options={videoModels.map((m) => ({ value: m.id, label: m.label }))}
-              open={openMenu === "videoModel"}
-              direction="up"
-              ariaLabel={t("defaultVideoModelLabel")}
-              onToggle={() =>
-                setOpenMenu((prev) => (prev === "videoModel" ? null : "videoModel"))
-              }
-              onSelect={(val) => {
-                onChangeField("defaultVideoModel", val);
-                setOpenMenu(null);
-              }}
-            />
-          </div>
-        </div>
-
-        {/* Flow Budget Guards */}
-        <div className="settings-section-divider" id="settings-flow-budget-section">
-          <div className="row" style={{ gap: 6 }}>
-            <ShieldCheck size={14} strokeWidth={1.85} aria-hidden="true" />
-            <span className="settings-section-subtitle">{t("flowBudgetSectionTitle")}</span>
-          </div>
-          <div className="param-grid">
-            <div className="field">
-              <label htmlFor="cfg-max-credits-per-run">{t("maxCreditsPerRunLabel")}</label>
-              <input
-                id="cfg-max-credits-per-run"
-                type="number"
-                min={0}
-                step={10}
-                title={t("maxCreditsPerRunHint")}
-                placeholder="150"
-                value={draftSettings.maxCreditsPerRun}
-                onChange={(e) => onChangeField("maxCreditsPerRun", e.target.value)}
-              />
+                <div className="field">
+                  <label htmlFor="cfg-job-cooldown">{t("jobCooldownSecLabel")}</label>
+                  <input
+                    id="cfg-job-cooldown"
+                    type="number"
+                    min={0}
+                    max={60}
+                    step={1}
+                    title={t("jobCooldownSecHint")}
+                    value={draftSettings.jobCooldownSec}
+                    onChange={(e) => onChangeField("jobCooldownSec", e.target.value)}
+                  />
+                </div>
+              </div>
             </div>
 
-            <div className="field">
-              <label htmlFor="cfg-min-credits-reserve">{t("minCreditsReserveLabel")}</label>
-              <input
-                id="cfg-min-credits-reserve"
-                type="number"
-                min={0}
-                step={10}
-                title={t("minCreditsReserveHint")}
-                placeholder="50"
-                value={draftSettings.minCreditsReserve}
-                onChange={(e) => onChangeField("minCreditsReserve", e.target.value)}
-              />
-            </div>
-          </div>
-        </div>
+            {/* Tab 2: Models */}
+            <div
+              id="settings-panel-models"
+              role="tabpanel"
+              aria-labelledby="settings-tab-models"
+              className={cn("settings-tab-pane", activeTab !== "models" && "is-hidden")}
+            >
+              <div className="param-grid">
+                <div className="field param-span-2">
+                  <label htmlFor="cfg-default-image-model">{t("defaultImageModelLabel")}</label>
+                  <SettingsDropdown
+                    id="cfg-default-image-model"
+                    value={draftSettings.defaultImageModel}
+                    options={imageModels.map((m) => ({ value: m.id, label: m.label }))}
+                    open={openMenu === "imageModel"}
+                    direction="down"
+                    ariaLabel={t("defaultImageModelLabel")}
+                    onToggle={() =>
+                      setOpenMenu((prev) => (prev === "imageModel" ? null : "imageModel"))
+                    }
+                    onSelect={(val) => {
+                      onChangeField("defaultImageModel", val);
+                      setOpenMenu(null);
+                    }}
+                  />
+                </div>
 
-        {/* Remote GPU Worker Section */}
-        <div className="settings-update-card" id="settings-remote-worker-section">
+                <div className="field param-span-2">
+                  <label htmlFor="cfg-default-video-model">{t("defaultVideoModelLabel")}</label>
+                  <SettingsDropdown
+                    id="cfg-default-video-model"
+                    value={draftSettings.defaultVideoModel}
+                    options={videoModels.map((m) => ({ value: m.id, label: m.label }))}
+                    open={openMenu === "videoModel"}
+                    direction="down"
+                    ariaLabel={t("defaultVideoModelLabel")}
+                    onToggle={() =>
+                      setOpenMenu((prev) => (prev === "videoModel" ? null : "videoModel"))
+                    }
+                    onSelect={(val) => {
+                      onChangeField("defaultVideoModel", val);
+                      setOpenMenu(null);
+                    }}
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* Tab 3: Flow Budget Guards */}
+            <div
+              id="settings-panel-budget"
+              role="tabpanel"
+              aria-labelledby="settings-tab-budget"
+              className={cn("settings-tab-pane", activeTab !== "budget" && "is-hidden")}
+            >
+              <div className="settings-section-card" id="settings-flow-budget-section">
+                <div className="row" style={{ gap: 6, marginBottom: 8 }}>
+                  <ShieldCheck size={14} strokeWidth={1.85} aria-hidden="true" />
+                  <span className="settings-section-subtitle">{t("flowBudgetSectionTitle")}</span>
+                </div>
+                <div className="param-grid">
+                  <div className="field">
+                    <label htmlFor="cfg-max-credits-per-run">{t("maxCreditsPerRunLabel")}</label>
+                    <input
+                      id="cfg-max-credits-per-run"
+                      type="number"
+                      min={0}
+                      step={10}
+                      title={t("maxCreditsPerRunHint")}
+                      placeholder="150"
+                      value={draftSettings.maxCreditsPerRun}
+                      onChange={(e) => onChangeField("maxCreditsPerRun", e.target.value)}
+                    />
+                  </div>
+
+                  <div className="field">
+                    <label htmlFor="cfg-min-credits-reserve">{t("minCreditsReserveLabel")}</label>
+                    <input
+                      id="cfg-min-credits-reserve"
+                      type="number"
+                      min={0}
+                      step={10}
+                      title={t("minCreditsReserveHint")}
+                      placeholder="50"
+                      value={draftSettings.minCreditsReserve}
+                      onChange={(e) => onChangeField("minCreditsReserve", e.target.value)}
+                    />
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* Tab 4: Remote GPU Worker */}
+            <div
+              id="settings-panel-remote"
+              role="tabpanel"
+              aria-labelledby="settings-tab-remote"
+              className={cn("settings-tab-pane", activeTab !== "remote" && "is-hidden")}
+            >
+              <div className="settings-update-card" id="settings-remote-worker-section">
           <div className="settings-update-head">
             <div className="settings-update-meta">
               <Cpu size={14} strokeWidth={1.85} aria-hidden="true" />
@@ -638,9 +740,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <div className="wf-node-warn-banner">{remoteTestMeta.warnings.join(" ")}</div>
             ) : null}
           </div>
-        </div>
+          </div>
+            </div>
 
-        <div className="settings-update-card" id="settings-update-section">
+            {/* Tab 5: About & Updates */}
+            <div
+              id="settings-panel-about"
+              role="tabpanel"
+              aria-labelledby="settings-tab-about"
+              className={cn("settings-tab-pane", activeTab !== "about" && "is-hidden")}
+            >
+              <div className="settings-update-card" id="settings-update-section">
           <div className="settings-update-head">
             <div className="settings-update-meta">
               <span className="settings-update-title">{t("versionAndUpdates")}</span>
@@ -772,6 +882,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               {t("repoCheckHint", { slug: repoSlug })}
             </div>
           )}
+              </div>
+            </div>
+          </div>
         </div>
       </div>
 

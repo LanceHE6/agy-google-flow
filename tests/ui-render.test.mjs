@@ -3298,10 +3298,32 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
     await frame.locator("#btn-sidebar-settings").click();
     await frame.locator("#settings-drawer").waitFor({ state: "visible" });
 
+    // Verify Toast z-index floats above settings modal & left-tab navigation works cleanly
+    const toastStacking = await contentFrame.evaluate(() => {
+      const alertSlot = document.getElementById("alert-slot");
+      const modalBackdrop = document.getElementById("settings-modal-backdrop");
+      const alertStyle = alertSlot ? getComputedStyle(alertSlot) : null;
+      const modalStyle = modalBackdrop ? getComputedStyle(modalBackdrop) : null;
+      return {
+        alertPos: alertStyle?.position || "",
+        alertZ: Number(alertStyle?.zIndex || 0),
+        modalZ: Number(modalStyle?.zIndex || 0),
+      };
+    });
+    assert.equal(toastStacking.alertPos, "fixed", "Toast #alert-slot must be fixed-positioned");
+    assert.ok(
+      toastStacking.alertZ > toastStacking.modalZ,
+      `Toast z-index (${toastStacking.alertZ}) must sit above modal z-index (${toastStacking.modalZ})`
+    );
+
+    // Switch to Budget tab to inspect & edit Flow credit guards
+    await frame.locator("#settings-tab-budget").click();
     assert.equal(await frame.locator("#cfg-max-credits").count(), 0, "Legacy #cfg-max-credits must stay absent");
     assert.equal(await frame.locator("#cfg-max-credits-per-run").inputValue(), "150");
     assert.equal(await frame.locator("#cfg-min-credits-reserve").inputValue(), "50");
 
+    // Switch to Remote GPU tab to inspect masked token placeholder
+    await frame.locator("#settings-tab-remote").click();
     await frame.locator("#settings-remote-worker-section").waitFor({ state: "visible" });
     assert.equal(await frame.locator("#cfg-remote-worker-token").getAttribute("type"), "password");
     assert.equal(await frame.locator("#cfg-remote-worker-token").inputValue(), "");
@@ -3311,13 +3333,15 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
     );
 
     // Save unrelated setting without touching token -> update_settings MUST NOT send remoteWorkerToken
+    await frame.locator("#settings-tab-budget").click();
     await frame.locator("#cfg-max-credits-per-run").fill("220");
     await frame.locator("#btn-save-settings").click();
     await frame.locator("#settings-drawer").waitFor({ state: "detached" });
 
-    // Reopen, test pre-save connection with unsaved draft URL + token, check T4 VRAM warning, shutdown & clear token
+    // Reopen, switch to Remote GPU tab, test pre-save connection with unsaved draft URL + token, check T4 VRAM warning, shutdown & clear token
     await frame.locator("#btn-sidebar-settings").click();
     await frame.locator("#settings-drawer").waitFor({ state: "visible" });
+    await frame.locator("#settings-tab-remote").click();
     await frame.locator("#cfg-remote-worker-url").fill("https://unsaved-draft.trycloudflare.com");
     await frame.locator("#cfg-remote-worker-token").fill("tok_unsaved_4321");
     await frame.locator("#btn-test-remote-worker").click();

@@ -154,16 +154,15 @@
     flex-direction: column;
     background: transparent;
     position: relative;
-    z-index: 1;
   }
 
   #alert-slot {
-    position: absolute;
-    bottom: calc(100% + 8px);
+    position: fixed;
+    top: 14px;
     left: 50%;
     transform: translateX(-50%);
-    width: min(480px, calc(100% - 24px));
-    z-index: 65;
+    width: min(480px, calc(100vw - 24px));
+    z-index: 2000;
     pointer-events: none;
   }
 
@@ -890,11 +889,13 @@
     }
 
     #alert-slot {
-      bottom: calc(100% + 6px);
+      top: 10px;
+      bottom: auto;
       left: 10px;
       right: 10px;
       transform: none;
       width: auto;
+      z-index: 2000;
     }
 
     .studio-sidebar {
@@ -4053,17 +4054,20 @@
 
   /* Workflow View & React Flow Canvas */
   .studio-main-col.is-workflow-view #alert-slot {
-    bottom: 16px;
-    top: auto;
+    top: 14px;
+    bottom: auto;
+    z-index: 2000;
   }
 
   @media (max-width: 767px) {
     .studio-main-col.is-workflow-view #alert-slot {
-      bottom: 12px;
+      top: 10px;
+      bottom: auto;
       left: 10px;
       right: 10px;
       transform: none;
       width: auto;
+      z-index: 2000;
     }
   }
 
@@ -4867,20 +4871,256 @@
     border-radius: var(--radius-xs);
     background: var(--bg-subtle);
     border: 1px solid var(--border);
+    min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
   }
 
   .wf-seg-btn {
     appearance: none;
     flex: 1 1 0;
+    min-width: 0;
     border: 1px solid transparent;
     background: transparent;
     color: var(--fg-2);
     border-radius: 4px;
-    padding: 3px 5px;
+    padding: 3px 6px;
     font-family: var(--font);
     font-size: 11px;
     font-weight: 600;
     cursor: pointer;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* Settings Modal Left-Tab Layout */
+  #settings-drawer {
+    width: min(640px, calc(100vw - 24px));
+    max-width: 640px;
+  }
+
+  .settings-modal-body-tabbed {
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .settings-modal-body-tabbed #settings-inline-alert-slot:not(:empty) {
+    padding: 10px 14px 0;
+  }
+
+  .settings-tab-shell {
+    display: flex;
+    flex: 1 1 auto;
+    min-height: 320px;
+    max-height: min(64vh, 520px);
+    overflow: hidden;
+  }
+
+  .settings-tab-nav {
+    flex: 0 0 132px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 10px 8px;
+    border-right: 1px solid var(--border);
+    background: var(--bg-subtle);
+    overflow-y: auto;
+  }
+
+  .settings-tab-btn {
+    appearance: none;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    width: 100%;
+    padding: 7px 9px;
+    border: 1px solid transparent;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--fg-2);
+    font-family: var(--font);
+    font-size: 12px;
+    font-weight: 500;
+    text-align: left;
+    cursor: pointer;
+    transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+  }
+
+  .settings-tab-btn:hover {
+    background: var(--bg-hover);
+    color: var(--fg);
+  }
+
+  .settings-tab-btn.active {
+    background: var(--bg-elevated);
+    color: var(--fg);
+    border-color: var(--border-strong);
+    font-weight: 600;
+    box-shadow: var(--shadow-xs);
+  }
+
+  .settings-tab-content {
+    flex: 1 1 auto;
+    min-width: 0;
+    padding: 14px 16px;
+    overflow-y: auto;
+  }
+
+  .settings-tab-pane.is-hidden {
+    display: none;
+  }
+
+  .settings-section-card {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  @media (max-width: 520px) {
+    .settings-tab-shell {
+      flex-direction: column;
+      min-height: 0;
+    }
+
+    .settings-tab-nav {
+      flex: 0 0 auto;
+      flex-direction: row;
+      flex-wrap: nowrap;
+      overflow-x: auto;
+      border-right: none;
+      border-bottom: 1px solid var(--border);
+      padding: 6px 8px;
+    }
+
+    .settings-tab-btn {
+      width: auto;
+      flex: 0 0 auto;
+      white-space: nowrap;
+      padding: 5px 8px;
+      font-size: 11.5px;
+    }
+  }
+
+  /* Workflow Toolbar Title & Inline Rename */
+  .wf-title-bar {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+    max-width: 280px;
+  }
+
+  .wf-title-display-btn {
+    appearance: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+    max-width: 230px;
+    padding: 3px 6px;
+    border: 1px solid transparent;
+    border-radius: var(--radius-xs);
+    background: transparent;
+    color: var(--fg);
+    font-family: var(--font);
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 0.14s ease, border-color 0.14s ease;
+  }
+
+  .wf-title-display-btn:hover {
+    background: var(--bg-hover);
+    border-color: var(--border);
+  }
+
+  .wf-title-display-text {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .wf-title-chevron {
+    flex-shrink: 0;
+    color: var(--fg-3);
+    transition: transform 0.14s ease;
+  }
+
+  .wf-title-chevron.is-open {
+    transform: rotate(180deg);
+  }
+
+  .wf-title-rename-btn {
+    flex-shrink: 0;
+    color: var(--fg-3);
+  }
+
+  .wf-title-rename-btn:hover {
+    color: var(--fg);
+  }
+
+  .wf-title-edit-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .wf-title-switcher-menu {
+    position: absolute;
+    top: calc(100% + 4px);
+    left: 0;
+    min-width: 220px;
+    max-width: min(320px, calc(100vw - 32px));
+    max-height: 260px;
+    overflow-y: auto;
+    padding: 4px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-strong);
+    background: var(--bg-elevated);
+    box-shadow: var(--shadow-md);
+    z-index: 1200;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .wf-title-switcher-option {
+    appearance: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    width: 100%;
+    padding: 6px 8px;
+    border: none;
+    border-radius: var(--radius-xs);
+    background: transparent;
+    color: var(--fg-2);
+    font-family: var(--font);
+    font-size: 12px;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .wf-title-switcher-option:hover,
+  .wf-title-switcher-option.active {
+    background: var(--bg-hover);
+    color: var(--fg);
+  }
+
+  .wf-title-switcher-option.active {
+    font-weight: 600;
+  }
+
+  .wf-title-switcher-label {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
     white-space: nowrap;
   }
 
