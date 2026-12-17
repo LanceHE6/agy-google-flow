@@ -179,7 +179,11 @@ const WorkflowWorkspaceInner: React.FC<WorkflowWorkspaceProps> = ({
     const set = new Set<string>();
     if (activeRun?.nodeStates) {
       for (const [nid, ns] of Object.entries(activeRun.nodeStates)) {
-        if (ns?.status === "running" || ns?.status === "waiting_input") {
+        if (
+          ns?.status === "running" ||
+          ns?.status === "waiting_input" ||
+          ns?.status === "waiting_worker"
+        ) {
           set.add(nid);
         }
       }

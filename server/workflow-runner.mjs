@@ -32,7 +32,22 @@ const REMOTE_NODE_TYPES = new Set([
   "tts_lipsync",
   "video_matting",
 ]);
-const WAIT_STOP_STATUSES = new Set(["completed", "failed", "cancelled", "waiting_input"]);
+const WAIT_STOP_STATUSES = new Set([
+  "completed",
+  "failed",
+  "cancelled",
+  "waiting_input",
+  "waiting_worker",
+]);
+const WORKER_PAUSE_ERROR_CODES = new Set([
+  "REMOTE_WORKER_NOT_CONFIGURED",
+  "REMOTE_WORKER_DISCONNECTED",
+  "REMOTE_WORKER_NETWORK_ERROR",
+  "REMOTE_WORKER_TIMEOUT",
+]);
+export const DEFAULT_COLAB_NOTEBOOK_URL =
+  process.env.GOOGLE_FLOW_COLAB_NOTEBOOK_URL ||
+  "https://colab.research.google.com/github/LanceHE6/agy-google-flow/blob/feat/v1.2.0-remote-gpu-worker/colab/google_flow_worker.ipynb";
 const SUPPORTED_VIDEO_INPUT_EXTS = new Set([".mp4", ".webm", ".mov", ".m4v", ".mkv", ".avi"]);
 const REMOTE_EXT_BY_MIME = Object.freeze({
   "audio/wav": ".wav",
@@ -896,6 +911,8 @@ export class FlowWorkflowRunner {
         fingerprint: extra.fingerprint || "",
         isForcedBypass: Boolean(extra.isForcedBypass),
         nodeStates: extra.nodeStates || null,
+        graph,
+        executionOrder: extra.executionOrder || [],
       });
     }
 
@@ -1109,6 +1126,8 @@ export class FlowWorkflowRunner {
     fingerprint,
     isForcedBypass,
     nodeStates,
+    graph = null,
+    executionOrder = [],
   }) {
     if (signal.aborted) {
       throw new FlowStoreError("CANCELLED", "工作流已取消");
@@ -1273,11 +1292,34 @@ export class FlowWorkflowRunner {
       throw new FlowStoreError("INVALID_ARGUMENT", `未知的远程节点类型: ${taskType}`);
     }
 
+    const buildWaitingWorkerResult = (reasonCode, reasonMessage) => {
+      const requiredSet = new Set([taskType]);
+      if (graph?.nodeMap && Array.isArray(executionOrder) && executionOrder.length > 0) {
+        const startIdx = Math.max(0, executionOrder.indexOf(node.id));
+        for (let i = startIdx; i < executionOrder.length; i += 1) {
+          const n = graph.nodeMap.get(executionOrder[i]);
+          if (n && REMOTE_NODE_TYPES.has(n.type)) {
+            requiredSet.add(n.type);
+          }
+        }
+      }
+      return {
+        kind: "waiting_worker",
+        outputs: {
+          taskType,
+          requiredCapabilities: [...requiredSet],
+          reasonCode,
+          reason: reasonMessage,
+          colabNotebookUrl: DEFAULT_COLAB_NOTEBOOK_URL,
+        },
+      };
+    };
+
     const { client, conn } = this._createRemoteWorkerClient();
     if (!conn.url && typeof this.remoteWorkerClientFactory !== "function") {
-      throw new FlowStoreError(
+      return buildWaitingWorkerResult(
         "REMOTE_WORKER_NOT_CONFIGURED",
-        "尚未配置 Remote GPU Worker URL，请先在设置中填写 Worker 地址。"
+        "尚未连接 Remote GPU Worker，等待按需启动 Colab / 远程 GPU Worker 后继续执行。"
       );
     }
 
@@ -1306,7 +1348,20 @@ export class FlowWorkflowRunner {
       }
     }
 
-    const health = await client.healthCheck({ signal });
+    let health;
+    try {
+      health = await client.healthCheck({ signal });
+    } catch (err) {
+      if (!signal.aborted && WORKER_PAUSE_ERROR_CODES.has(err?.code)) {
+        return buildWaitingWorkerResult(
+          err.code,
+          this._sanitizeRunError(
+            err.message || "Remote GPU Worker 离线或已超时回收，等待重新启动后继续执行。"
+          )
+        );
+      }
+      throw err;
+    }
     if (!health || health.ok === false) {
       throw new FlowStoreError("REMOTE_WORKER_ERROR", "Remote GPU Worker 健康检查失败");
     }
@@ -1662,10 +1717,10 @@ export class FlowWorkflowRunner {
     if (!run) {
       throw new FlowStoreError("NOT_FOUND", `Workflow run not found: ${cleanRunId}`);
     }
-    if (!["waiting_input", "failed", "cancelled"].includes(run.status)) {
+    if (!["waiting_input", "waiting_worker", "failed", "cancelled"].includes(run.status)) {
       throw new FlowStoreError(
         "INVALID_ARGUMENT",
-        `运行状态为 ${run.status}，仅支持恢复 waiting_input / failed / cancelled 的运行`
+        `运行状态为 ${run.status}，仅支持恢复 waiting_input / waiting_worker / failed / cancelled 的运行`
       );
     }
 
@@ -1787,6 +1842,17 @@ export class FlowWorkflowRunner {
         errorCode: undefined,
         finishedAt: now,
       };
+    } else if (run.status === "waiting_worker") {
+      const targetNodeId = String(run.waitingNodeId || "").trim();
+      if (targetNodeId && nextNodeStates[targetNodeId]) {
+        nextNodeStates[targetNodeId] = {
+          ...nextNodeStates[targetNodeId],
+          status: "pending",
+          progressMessage: undefined,
+          error: undefined,
+          errorCode: undefined,
+        };
+      }
     }
 
     const updatedRun = this.workflowStore.updateRun(cleanRunId, {
@@ -2057,6 +2123,7 @@ export class FlowWorkflowRunner {
               fingerprint,
               isForcedBypass,
               nodeStates,
+              executionOrder,
             }
           );
         } catch (err) {
@@ -2103,6 +2170,26 @@ export class FlowWorkflowRunner {
           return;
         }
 
+        if (execResult.kind === "waiting_worker") {
+          nodeStates[nodeId] = {
+            ...nodeStates[nodeId],
+            status: "waiting_worker",
+            cached: false,
+            fingerprint,
+            progressMessage: execResult.outputs?.reason || "等待连接 Remote GPU Worker",
+            outputs: execResult.outputs,
+            finishedAt,
+          };
+          run = this.workflowStore.updateRun(runId, {
+            status: "waiting_worker",
+            waitingNodeId: nodeId,
+            error: "",
+            errorCode: null,
+            nodeStates,
+          });
+          return;
+        }
+
         const nextConfirmed = execResult.confirmedSelection || existingConfirmed || undefined;
         nodeStates[nodeId] = {
           ...nodeStates[nodeId],
@@ -2134,7 +2221,7 @@ export class FlowWorkflowRunner {
       const code = isCancelled ? "CANCELLED" : err?.code || "WORKFLOW_FAILED";
       const msg = this._sanitizeRunError(err?.message || "工作流执行失败");
       const latest = this.workflowStore.getRun(runId);
-      if (latest && latest.status !== "waiting_input") {
+      if (latest && latest.status !== "waiting_input" && latest.status !== "waiting_worker") {
         this.workflowStore.updateRun(runId, {
           status: isCancelled ? "cancelled" : "failed",
           waitingNodeId: null,
@@ -2145,8 +2232,11 @@ export class FlowWorkflowRunner {
       }
     } finally {
       if (activeEntry.usedRemoteWorker) {
+        const latestAtEnd = this.workflowStore.getRun(runId);
+        const isPaused =
+          latestAtEnd?.status === "waiting_input" || latestAtEnd?.status === "waiting_worker";
         const releaseAfter = Boolean(this.store.getState()?.settings?.remoteWorkerReleaseAfterRun);
-        if (releaseAfter) {
+        if (releaseAfter && !isPaused) {
           const releaseClient =
             activeEntry.lastRemoteClient || this._createRemoteWorkerClient().client;
           await Promise.resolve(releaseClient.shutdown()).catch(() => {});
@@ -2203,7 +2293,10 @@ export class FlowWorkflowRunner {
     const now = new Date().toISOString();
     const nextNodeStates = structuredClone(run.nodeStates || {});
     for (const ns of Object.values(nextNodeStates)) {
-      if (ns && (ns.status === "running" || ns.status === "waiting_input")) {
+      if (
+        ns &&
+        (ns.status === "running" || ns.status === "waiting_input" || ns.status === "waiting_worker")
+      ) {
         ns.status = "cancelled";
         ns.error = String(reason || "工作流已取消");
         ns.errorCode = "CANCELLED";

@@ -6,6 +6,12 @@
         "${PLUGIN_ROOT}/server/index.mjs",
         "--data-dir=${PLUGIN_DATA}"
       ]
+    },
+    "colab": {
+      "command": "uvx",
+      "args": [
+        "git+https://github.com/googlecolab/colab-mcp"
+      ]
     }
   }
 }

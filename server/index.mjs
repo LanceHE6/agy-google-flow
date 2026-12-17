@@ -1601,6 +1601,39 @@ async function awaitWorkflowRunResponse(initialRun, { wait, waitTimeoutMs } = {}
     };
   }
 
+  if (run.status === "waiting_worker") {
+    const waitingNodeId = run.waitingNodeId;
+    const out = run.nodeStates?.[waitingNodeId]?.outputs || {};
+    const requiredCapabilities = Array.isArray(out.requiredCapabilities)
+      ? out.requiredCapabilities
+      : [];
+    const colabNotebookUrl =
+      typeof out.colabNotebookUrl === "string" && out.colabNotebookUrl
+        ? out.colabNotebookUrl
+        : "https://colab.research.google.com/github/LanceHE6/agy-google-flow/blob/feat/v1.2.0-remote-gpu-worker/colab/google_flow_worker.ipynb";
+    const reasonCode = out.reasonCode || "REMOTE_WORKER_NOT_CONFIGURED";
+    const reason = out.reason || "尚未连接 Remote GPU Worker";
+    return {
+      content: [
+        {
+          type: "text",
+          text: `工作流运行 ${run.id} 已暂停等待远程 GPU Worker（节点：${waitingNodeId}，原因：${reason}，本次所需能力：${requiredCapabilities.join(", ") || "无"}）。若已启用 colab-mcp，请按需调用 open_colab_browser_connection 打开 ${colabNotebookUrl}，仅勾选所需能力运行 Cell 1–4，拿到 Worker URL 与 Token 后调用 flow_configure_remote_worker({ url, token }) 并调用 flow_resume_workflow_run({ runId: "${run.id}" }) 继续执行。`,
+        },
+      ],
+      structuredContent: {
+        ok: true,
+        timedOutWhileWaiting: false,
+        waitingForWorker: true,
+        waitingNodeId,
+        requiredCapabilities,
+        colabNotebookUrl,
+        reasonCode,
+        reason,
+        run,
+      },
+    };
+  }
+
   if (run.status === "failed") {
     return errorEnvelope(run.errorCode || "WORKFLOW_FAILED", run.error || "Workflow failed", {
       run,
@@ -1785,7 +1818,7 @@ server.registerTool(
   {
     title: "Resume Google Flow workflow run",
     description:
-      "Resume a workflow run paused at a picker node (supplying selectedIndices or selectedPaths) or retry from failed/cancelled nodes while reusing completed caches.",
+      "Resume a workflow run paused at a picker node (waiting_input, supplying selectedIndices or selectedPaths) or paused for on-demand Remote GPU Worker startup (waiting_worker, after flow_configure_remote_worker), or retry from failed/cancelled nodes while reusing completed caches.",
     inputSchema: {
       runId: z.string().min(1),
       nodeId: z.string().optional(),
@@ -1846,7 +1879,8 @@ server.registerTool(
   "flow_cancel_workflow_run",
   {
     title: "Cancel Google Flow workflow run",
-    description: "Cancel a running, queued, or waiting_input workflow run and any active generation job.",
+    description:
+      "Cancel a running, queued, waiting_input, or waiting_worker workflow run and any active generation or remote GPU job.",
     inputSchema: {
       runId: z.string().min(1),
     },
@@ -2147,6 +2181,103 @@ server.registerTool(
         shuttingDown: true,
         remoteLedger,
         state,
+      },
+    };
+  })
+);
+
+// 42. Configure Remote GPU Worker URL/Token (e.g. after on-demand Colab launch via colab-mcp)
+server.registerTool(
+  "flow_configure_remote_worker",
+  {
+    title: "Configure Remote GPU Worker",
+    description:
+      "Save Remote GPU Worker URL and Bearer Token into local settings (never echoing plaintext token), optionally verify /v1/health, GPU model lock, and monthly CU budget. Used after launching Colab on demand via colab-mcp or user input.",
+    inputSchema: {
+      url: z.string().min(1).describe("Remote Worker base URL (https://... or loopback http://127.0.0.1:...)"),
+      token: z.string().min(1).describe("Bearer Token printed by the Remote GPU Worker"),
+      releaseAfterRun: z
+        .boolean()
+        .optional()
+        .describe("Optional: automatically call POST /v1/shutdown after workflow completion"),
+      verify: z
+        .boolean()
+        .optional()
+        .describe("Verify /v1/health immediately after saving (default true)"),
+    },
+  },
+  wrapTool(async ({ url, token, releaseAfterRun, verify = true } = {}) => {
+    const cleanUrl = validateRemoteWorkerUrl(url);
+    const cleanToken = String(token || "").trim();
+    if (!cleanToken || cleanToken.startsWith("••••")) {
+      throw new FlowStoreError("INVALID_ARGUMENT", "请提供有效的 Remote GPU Worker Bearer Token");
+    }
+
+    const patch = {
+      remoteWorkerUrl: cleanUrl,
+      remoteWorkerToken: cleanToken,
+      ...(releaseAfterRun !== undefined ? { remoteWorkerReleaseAfterRun: Boolean(releaseAfterRun) } : {}),
+    };
+    const state = store.updateSettings(patch);
+
+    let health = null;
+    let gpuAllowed = null;
+    let cuGuardOk = null;
+    let remoteLedger = store.getRemoteLedger();
+    const warnings = [];
+
+    if (verify !== false) {
+      const client = new RemoteWorkerClient({
+        url: cleanUrl,
+        token: cleanToken,
+        proxyServer: state.settings?.proxyServer || "",
+      });
+      health = await client.healthCheck();
+      const allowedGpus = Array.isArray(state.settings?.remoteWorkerAllowedGpus)
+        ? state.settings.remoteWorkerAllowedGpus
+        : ["T4", "L4"];
+      gpuAllowed = isGpuAllowed(health.gpuName, allowedGpus);
+      const monthlyCap = Number(state.settings?.remoteWorkerMonthlyCuCap ?? 160);
+      cuGuardOk = !Number.isFinite(monthlyCap) || Number(remoteLedger.estimatedCuUsed || 0) < monthlyCap;
+      remoteLedger = store.updateRemoteHealthSnapshot(health);
+
+      if (!gpuAllowed) {
+        warnings.push(
+          `GPU 型号「${health.gpuName || "未知"}」不在允许列表 (${allowedGpus.join(", ")}) 中，执行将被阻止。`
+        );
+      }
+      if (!cuGuardOk) {
+        warnings.push(
+          `本月预估 CU 已达上限（${Number(remoteLedger.estimatedCuUsed || 0).toFixed(2)} / ${monthlyCap} CU）。`
+        );
+      }
+    }
+
+    const capSummary =
+      Array.isArray(health?.capabilities) && health.capabilities.length > 0
+        ? health.capabilities.join(", ")
+        : "未检测";
+    return {
+      content: [
+        {
+          type: "text",
+          text: health
+            ? `已保存并连接 Remote GPU Worker（${health.gpuName || "GPU"}，${health.vramFreeGb}/${health.vramTotalGb} GB VRAM），支持能力：${capSummary}，GPU 锁定：${gpuAllowed ? "通过" : "拦截"}。${warnings.length > 0 ? `\n提示：${warnings.join("；")}` : ""}`
+            : `已保存 Remote GPU Worker 配置（${cleanUrl}，Token 已脱敏存储）。`,
+        },
+      ],
+      structuredContent: {
+        ok: true,
+        configured: true,
+        connected: Boolean(health),
+        gpuAllowed,
+        cuGuardOk,
+        health,
+        remoteLedger,
+        warnings,
+        remoteWorkerUrl: state.settings?.remoteWorkerUrl || cleanUrl,
+        remoteWorkerTokenSet: Boolean(state.settings?.remoteWorkerTokenSet),
+        remoteWorkerTokenMasked: state.settings?.remoteWorkerTokenMasked || "",
       },
     };
   })

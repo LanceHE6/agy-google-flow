@@ -125,6 +125,8 @@ function getRunStatusBadge(
       return { label: t("wfStatusRunning"), cls: "badge-accent", spinning: true };
     case "waiting_input":
       return { label: t("wfStatusWaitingInput"), cls: "badge-warn" };
+    case "waiting_worker":
+      return { label: t("wfStatusWaitingWorker"), cls: "badge-warn" };
     case "completed":
       return { label: t("wfStatusCompleted"), cls: "badge-ok" };
     case "failed":
@@ -166,6 +168,8 @@ function getNodeStatusMeta(
       return { label: t("wfNodeRunning"), cls: "badge-accent", spinning: true };
     case "waiting_input":
       return { label: t("wfStatusWaitingInput"), cls: "badge-warn" };
+    case "waiting_worker":
+      return { label: t("wfStatusWaitingWorker"), cls: "badge-warn" };
     case "completed":
       return { label: cached ? t("wfNodeCached") : t("wfNodeCompleted"), cls: "badge-ok" };
     case "failed":
@@ -291,7 +295,12 @@ export const WorkflowToolbar: React.FC<WorkflowToolbarProps> = ({
     ).length;
     const runningRow = rows.find((r) => r.status === "running") || null;
     const waitingRow =
-      rows.find((r) => r.id === activeRun.waitingNodeId || r.status === "waiting_input") || null;
+      rows.find(
+        (r) =>
+          r.id === activeRun.waitingNodeId ||
+          r.status === "waiting_input" ||
+          r.status === "waiting_worker"
+      ) || null;
     const failedRow = rows.find((r) => r.status === "failed") || null;
     let percent = total > 0 ? Math.round((doneCount / total) * 100) : 0;
     if (activeRun.status === "running" && percent === 0 && total > 0) {
@@ -642,7 +651,8 @@ export const WorkflowToolbar: React.FC<WorkflowToolbarProps> = ({
           className={cn(
             "wf-run-progress-bar",
             activeRun?.status === "failed" && "is-failed",
-            activeRun?.status === "waiting_input" && "is-waiting",
+            (activeRun?.status === "waiting_input" || activeRun?.status === "waiting_worker") &&
+              "is-waiting",
             activeRun?.status === "completed" && "is-completed"
           )}
           id="wf-run-progress-bar"
@@ -662,7 +672,10 @@ export const WorkflowToolbar: React.FC<WorkflowToolbarProps> = ({
               </span>
             ) : runProgress.waitingRow ? (
               <span className="wf-run-progress-current is-warn">
-                {t("wfStatusWaitingInput")} · {runProgress.waitingRow.title}
+                {activeRun?.status === "waiting_worker"
+                  ? t("wfStatusWaitingWorker")
+                  : t("wfStatusWaitingInput")}{" "}
+                · {runProgress.waitingRow.title}
               </span>
             ) : runProgress.failedRow ? (
               <span className="wf-run-progress-current is-err" title={runProgress.failedRow.error || activeRun?.error || ""}>

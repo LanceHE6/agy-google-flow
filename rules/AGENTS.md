@@ -1,10 +1,12 @@
 # Google Flow Studio 插件规则
 
-- 与 Google Flow 交互时，优先直接调用 `google-flow_studio` MCP 工具：`flow_get_account_status`、`flow_generate`、`flow_get_job`、`flow_cancel_job`、`flow_list_models`、`open_studio`、`flow_extract_keyframes`，节点画布工作流工具 `flow_list_workflows`、`flow_get_workflow`、`flow_save_workflow`、`flow_delete_workflow`、`flow_run_workflow`、`flow_resume_workflow_run`、`flow_get_workflow_run`、`flow_cancel_workflow_run`，以及 Remote GPU Worker 工具 `flow_check_remote_worker`、`flow_shutdown_remote_worker`。
+- 与 Google Flow 交互时，优先直接调用 `google-flow_studio` MCP 工具：`flow_get_account_status`、`flow_generate`、`flow_get_job`、`flow_cancel_job`、`flow_list_models`、`open_studio`、`flow_extract_keyframes`，节点画布工作流工具 `flow_list_workflows`、`flow_get_workflow`、`flow_save_workflow`、`flow_delete_workflow`、`flow_run_workflow`、`flow_resume_workflow_run`、`flow_get_workflow_run`、`flow_cancel_workflow_run`，以及 Remote GPU Worker 工具 `flow_check_remote_worker`、`flow_configure_remote_worker`、`flow_shutdown_remote_worker`；按需启动 Colab 运行时优先调用插件集成的 `google-flow_colab`（`colab-mcp`）工具。
 - **参考视频复刻工作流**：当用户提供本地参考视频要求复刻动作与内容时，可先调用 `flow_extract_keyframes` 批量抽取动作关键帧，再在工作流中使用 `motion_script`（时间轴动作脚本节点）结合 `image_gen`（角色换装/关键帧）与 `video_gen`（首尾帧模式）+ `video_concat` 完成分段复刻与拼接；若已部署 Colab / Remote GPU Worker（`colab/google_flow_worker.ipynb`），优先使用 `video_input` + `motion_transfer` + `bgm_gen` + `video_concat`（如 `preset_mmd_motion_bgm`）完成逐帧动作复刻与 AI 配乐混音。
 - 当用户说「打开 Google Flow」「用 Flow 生图 / 生视频」或询问账号、积分与队列状态时，遵循 `google-flow` skill，使用上述直接 MCP 工具并按需调用 `open_studio`（可传 `view: "workflow"` 与 `workflowId` 打开节点画布）打开或刷新侧边栏工作台。
-- **工作流运行与选图卡点处理**：
-  - 调用 `flow_run_workflow` 后若返回 `waitingForInput: true`（`picker` 选图卡点），向用户展示 `candidates` 候选图供选择，随后调用 `flow_resume_workflow_run({ runId, selectedIndices })`（或 `selectedPaths`）继续执行下游；若返回 `timedOutWhileWaiting: true`，轮询 `flow_get_workflow_run({ runId })` 直至完成、暂停或中止。
+- **工作流运行、选图卡点与按需拉起 Colab GPU（`waiting_worker`）**：
+  - 调用 `flow_run_workflow` 后若返回 `waitingForInput: true`（`picker` 选图卡点），向用户展示 `candidates` 候选图供选择，随后调用 `flow_resume_workflow_run({ runId, selectedIndices })`（或 `selectedPaths`）继续执行下游；
+  - 若返回 `waitingForWorker: true`（上游 Flow 节点已完成，即将进入远程 GPU 节点但 Worker 未上线或已超时回收），**不要提前空跑 Colab**：直接通过插件集成的 `google-flow_colab`（`colab-mcp`）调用 `open_colab_browser_connection` 打开返回的 `colabNotebookUrl`，按 `requiredCapabilities` 只开启本次所需能力并执行 Cell 1–4，读取输出的 Worker URL 与 Bearer Token 后调用 `flow_configure_remote_worker({ url, token, releaseAfterRun: true })`，再调用 `flow_resume_workflow_run({ runId })` 无缝续跑（如未安装 `uv` 或 `colab-mcp` 不可用，则引导用户手动运行 Notebook 后提供 URL/Token）；
+  - 若返回 `timedOutWhileWaiting: true`，轮询 `flow_get_workflow_run({ runId })` 直至完成、暂停或中止。
 - **对话内直接回显生成结果**：
   - **图片生成完成**：先调用 `open_studio({ focusJobId: job.id })` 同步画廊，再将每张生成的本地图片复制到当前对话的 artifact 目录（`<appDataDir>/brain/<conversation-id>/`），在回复中用 `![生成结果](/绝对路径/文件名)` **直接内联显示到聊天栏**，并附带原始输出文件的 `file://` 可点击链接、使用模型与消耗积分。
   - **视频生成完成**：立即调用 `open_studio({ focusJobId: job.id })` 在侧边栏聚焦对应视频方便直接播放，同时在聊天栏回复视频文件的 `file://` 可点击链接、模型/时长参数与消耗积分。

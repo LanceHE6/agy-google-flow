@@ -56,6 +56,7 @@ const EXPECTED_TOOLS = [
   "flow_extract_keyframes",
   "flow_check_remote_worker",
   "flow_shutdown_remote_worker",
+  "flow_configure_remote_worker",
 ];
 
 function makeTempDir(prefix = "flow-mcp-test-") {
@@ -1008,4 +1009,82 @@ test("MCP update_settings maxCreditsPerJob null & browse_directories security bo
     assert.equal(deniedRes.structuredContent.ok, false);
     assert.equal(deniedRes.structuredContent.code, "ACCESS_DENIED");
   }
+});
+
+test("MCP server: mcp_config.json registers colab-mcp and flow_configure_remote_worker saves & verifies without leaking token", async (t) => {
+  const mcpConfig = JSON.parse(
+    fs.readFileSync(path.join(PLUGIN_ROOT, "mcp_config.json"), "utf8")
+  );
+  assert.ok(mcpConfig?.mcpServers?.studio, "mcp_config.json must include studio server");
+  assert.ok(mcpConfig?.mcpServers?.colab, "mcp_config.json must include colab server");
+  assert.equal(mcpConfig.mcpServers.colab.command, "uvx");
+  assert.ok(
+    Array.isArray(mcpConfig.mcpServers.colab.args) &&
+      mcpConfig.mcpServers.colab.args.some((a) => String(a).includes("colab-mcp"))
+  );
+
+  const dataDir = makeTempDir("gf-mcp-cfg-worker-");
+  const secretToken = "tok_live_secret_9876543210";
+
+  const mockWorker = http.createServer((req, res) => {
+    if (req.url === "/v1/health") {
+      if (req.headers.authorization !== `Bearer ${secretToken}`) {
+        res.writeHead(401, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ detail: "Unauthorized" }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          gpuName: "NVIDIA L4",
+          vramTotalGb: 22.5,
+          vramFreeGb: 21.0,
+          capabilities: ["bgm_gen", "video_upscale"],
+          idleTimeoutSec: 900,
+          idleRemainingSec: 890,
+        })
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => mockWorker.listen(0, "127.0.0.1", resolve));
+  const workerAddr = mockWorker.address();
+  const workerUrl = `http://127.0.0.1:${workerAddr.port}`;
+
+  const client = new Client({ name: "test-client", version: "1.0.0" });
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [SERVER_PATH, `--data-dir=${dataDir}`],
+    cwd: PLUGIN_ROOT,
+    stderr: "pipe",
+  });
+
+  t.after(async () => {
+    await client.close().catch(() => {});
+    await new Promise((resolve) => mockWorker.close(resolve));
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  await client.connect(transport);
+
+  const cfgRes = await client.callTool({
+    name: "flow_configure_remote_worker",
+    arguments: {
+      url: workerUrl,
+      token: secretToken,
+      releaseAfterRun: true,
+      verify: true,
+    },
+  });
+  assert.equal(cfgRes.isError, undefined);
+  assert.equal(cfgRes.structuredContent.ok, true);
+  assert.equal(cfgRes.structuredContent.configured, true);
+  assert.equal(cfgRes.structuredContent.connected, true);
+  assert.equal(cfgRes.structuredContent.gpuAllowed, true);
+  assert.equal(cfgRes.structuredContent.remoteWorkerTokenSet, true);
+  assert.equal(JSON.stringify(cfgRes).includes(secretToken), false, "Must never echo plaintext token");
 });

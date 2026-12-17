@@ -48,9 +48,11 @@ description: >-
 - `flow_get_workflow_run({ runId })`：查询工作流运行状态、各节点 `nodeStates`（含远程 GPU 节点 `progress` / `progressMessage`）、缓存命中与输出文件路径。
 - `flow_cancel_workflow_run({ runId })`：取消运行中或等待中的工作流及其关联的底层 Flow 生成任务与 Remote GPU 推理任务（触发 `/v1/jobs/{jobId}/cancel`）。
 
-### Remote GPU Worker 工具（v1.2.0）
+### Remote GPU Worker 与 Colab MCP 工具（v1.2.0）
 - `flow_check_remote_worker({ url?, token? })`：探测 Remote GPU Worker（`GET /v1/health`），返回 GPU 型号、显存、已启用 `capabilities`、看门狗剩余倒计时、`gpuAllowed` 与月度 CU 预算状态（`remoteLedger`）；支持对未保存草稿 URL/Token 做预检，且绝不在返回值中回传明文 Bearer Token。
+- `flow_configure_remote_worker({ url, token, releaseAfterRun?, verify? })`：将 Remote GPU Worker URL 与 Bearer Token 写入本地配置并默认立即做 `/v1/health` 与机型锁/CU 校验（返回值绝不回传明文 Token），配合 `colab-mcp` 按需拉起 Colab 后无缝注入配置。
 - `flow_shutdown_remote_worker({})`：主动调用 `POST /v1/shutdown` 取消排队/运行中的远程任务并触发 Colab `google.colab.runtime.unassign()` 释放运行时，避免 Compute Units 空转。
+- 插件 `mcp_config.json` 同时集成官方 `colab`（`uvx git+https://github.com/googlecolab/colab-mcp`，需本机安装 `uv`），用于按需自动打开 Colab、按最小 `requiredCapabilities` 执行 Cell 1–4 并读取临时 URL/Token。
 
 ### 面板专用工具（`visibility: ["app"]`）
 - `get_state({})`、`update_settings(...)`（`remoteWorkerToken` 仅写不回传明文，仅返回 `remoteWorkerTokenSet` 与末 4 位 `remoteWorkerTokenMask`）、`delete_job({ jobId })`
@@ -107,6 +109,7 @@ description: >-
 2. **执行、选图卡点（`picker`）与跨运行断点续跑**：
    - 调用 `flow_run_workflow({ workflowId, granularity?, startNodeId?, wait: true })` 启动执行。
    - 若遇到开启「暂停等待选择」的 `picker` 节点，`flow_run_workflow` 会立即唤醒并返回 `{ ok: true, waitingForInput: true, waitingNodeId, candidates, run }`。将候选图路径/编号展示给用户确认后，调用 `flow_resume_workflow_run({ runId: run.id, selectedIndices: [...] })`（或传 `selectedPaths`）继续执行下游节点。
+   - **按需拉起 Colab GPU（`waiting_worker` 卡点）**：当工作流先跑完所有 Google Flow 节点、首次进入远程 GPU 节点而 Worker 未配置或已超时回收时，引擎自动暂停并返回 `{ ok: true, waitingForWorker: true, waitingNodeId, requiredCapabilities, colabNotebookUrl, reasonCode, run }`（绝不提前空烧 Colab CU）。此时 Agent 应通过插件集成的 `colab-mcp`（`open_colab_browser_connection`）打开 `colabNotebookUrl`，将 Cell 1 改为 `PROFILE = "Custom"` 并**仅勾选 `requiredCapabilities` 对应开关**，执行 Cell 1–4 获取 URL/Token 后，调用 `flow_configure_remote_worker({ url, token, releaseAfterRun: true })` 与 `flow_resume_workflow_run({ runId: run.id, wait: true })` 无缝续跑；完成后自动触发 `/v1/shutdown` 释放 GPU。
    - 若返回 `timedOutWhileWaiting: true`，间隔轮询 `flow_get_workflow_run({ runId: run.id })` 直至终态或 `waiting_input`；若后续节点因临时错误或风控中断，已完成的上游节点缓存会保留在 `workflow-runs.json` 中，待问题解决后可直接调用 `flow_resume_workflow_run({ runId: run.id })` 续跑。
    - `frame_extract` 节点优先使用内置 `ffmpeg-static`（或系统 `ffmpeg`）抽帧；若均不可用则自动回退到插件内置 Playwright/Chromium 离屏 `<video>` + `<canvas>` 截帧并落盘 PNG 至 `<dataDir>/workflow-frames/`。
    - `video_concat` 节点支持动态多路有序 `video` 输入（`clip_1`, `clip_2`, ...）、可选 `bgm`（`audio`）音轨输入与转场效果（`none` / `fade` / `fadeblack`，时长 `0.2–2.0s`），支持「单段视频 + BGM/静音」混音，拼接落盘 MP4 至 `<dataDir>/workflow-videos/`。

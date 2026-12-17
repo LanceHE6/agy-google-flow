@@ -52,6 +52,8 @@ function getStatusPillInfo(
       return { label: t("wfNodeRunning"), cls: "wf-status-running", spinning: true };
     case "waiting_input":
       return { label: t("wfNodeWaitingInput"), cls: "wf-status-wait" };
+    case "waiting_worker":
+      return { label: t("wfNodeWaitingWorker"), cls: "wf-status-wait" };
     case "failed":
       return { label: t("wfNodeFailed"), cls: "wf-status-err" };
     case "cancelled":
@@ -83,7 +85,7 @@ export const WorkflowNodeShell: React.FC<WorkflowNodeShellProps> = ({
   const displayTitle = label && label.trim() ? label.trim() : title;
 
   const isRunning = nodeState?.status === "running";
-  const isWaiting = nodeState?.status === "waiting_input";
+  const isWaiting = nodeState?.status === "waiting_input" || nodeState?.status === "waiting_worker";
   const isFailed = nodeState?.status === "failed";
   const hasProgressPct =
     isRunning && typeof nodeState?.progress === "number" && Number.isFinite(nodeState.progress);

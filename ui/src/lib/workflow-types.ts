@@ -34,6 +34,7 @@ export type WorkflowRunStatus =
   | "queued"
   | "running"
   | "waiting_input"
+  | "waiting_worker"
   | "completed"
   | "failed"
   | "cancelled";
@@ -42,6 +43,7 @@ export type WorkflowNodeRunStatus =
   | "pending"
   | "running"
   | "waiting_input"
+  | "waiting_worker"
   | "completed"
   | "failed"
   | "cancelled"

@@ -648,3 +648,105 @@ test("preset_mmd_motion_bgm passes DAG validation & projectSanitizedWorkflowForE
   assert.equal(JSON.stringify(sanitized).includes("tok_never_export"), false);
   assert.equal(JSON.stringify(sanitized).includes("secret.trycloudflare.com"), false);
 });
+
+test("waiting_worker lazy-start pause, resume after worker connects, and cancel from waiting_worker", async (t) => {
+  const dataDir = makeTempDir("gf-wf-lazy-worker-");
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+
+  const store = new FlowStore(dataDir);
+  const wfStore = new FlowWorkflowStore(dataDir);
+  const jobRunner = new FlowJobRunner({ store, browserMgr: null });
+
+  const fixtureWav = path.join(dataDir, "fixture.wav");
+  createSyntheticWav(fixtureWav, 0.5);
+
+  // 1. Unconfigured worker pauses cleanly at the first remote node (collecting remaining requiredCapabilities)
+  const runnerNoFactory = new FlowWorkflowRunner({
+    store,
+    workflowStore: wfStore,
+    jobRunner,
+  });
+
+  const wf = wfStore.saveWorkflow({
+    name: "Lazy Start Worker Test",
+    nodes: [
+      { id: "p1", type: "prompt", position: { x: 0, y: 0 }, data: { config: { text: "cyberpunk synth" } } },
+      { id: "bgm1", type: "bgm_gen", position: { x: 200, y: 0 }, data: { config: { prompt: "", durationSec: 10 } } },
+      { id: "out1", type: "output", position: { x: 400, y: 0 }, data: { config: { label: "BGM" } } },
+    ],
+    edges: [
+      { id: "e1", source: "p1", sourceHandle: "out", target: "bgm1", targetHandle: "prompt" },
+      { id: "e2", source: "bgm1", sourceHandle: "audio", target: "out1", targetHandle: "media" },
+    ],
+  });
+
+  const started = runnerNoFactory.startRun({ workflowId: wf.id });
+  const waited = await runnerNoFactory.waitForRun(started.run.id, 5000);
+  assert.equal(waited.run.status, "waiting_worker");
+  assert.equal(waited.run.waitingNodeId, "bgm1");
+  assert.equal(waited.run.nodeStates.p1.status, "completed");
+  assert.equal(waited.run.nodeStates.bgm1.status, "waiting_worker");
+  assert.deepEqual(waited.run.nodeStates.bgm1.outputs.requiredCapabilities, ["bgm_gen"]);
+  assert.equal(waited.run.nodeStates.bgm1.outputs.reasonCode, "REMOTE_WORKER_NOT_CONFIGURED");
+  assert.ok(String(waited.run.nodeStates.bgm1.outputs.colabNotebookUrl || "").includes("colab.research.google.com"));
+
+  // Cancel from waiting_worker works cleanly
+  const cancelled = runnerNoFactory.cancelRun(started.run.id, "取消等待 GPU");
+  assert.equal(cancelled.cancelled, true);
+  assert.equal(cancelled.run.status, "cancelled");
+  assert.equal(cancelled.run.nodeStates.bgm1.status, "cancelled");
+
+  // 2. Disconnected worker pauses as waiting_worker, then resumes to completion once worker is back online
+  let workerOnline = false;
+  let healthCalls = 0;
+  const runnerWithFactory = new FlowWorkflowRunner({
+    store,
+    workflowStore: wfStore,
+    jobRunner,
+    remoteWorkerClientFactory: () => ({
+      async healthCheck() {
+        healthCalls += 1;
+        if (!workerOnline) {
+          throw new FlowStoreError("REMOTE_WORKER_DISCONNECTED", "Colab 会话已断开");
+        }
+        return {
+          ok: true,
+          gpuName: "NVIDIA L4",
+          vramTotalGb: 22.5,
+          vramFreeGb: 20.0,
+          capabilities: ["bgm_gen"],
+        };
+      },
+      async submitJob() {
+        return { jobId: "rj_lazy_1", status: "queued" };
+      },
+      async pollJobUntilDone() {
+        return { jobId: "rj_lazy_1", status: "completed", progress: 100, runtimeSec: 3.5 };
+      },
+      async downloadArtifact(_jobId, destPath) {
+        fs.copyFileSync(fixtureWav, destPath);
+        return { path: destPath, mimeType: "audio/wav", size: fs.statSync(destPath).size, sha256: "ok" };
+      },
+      async cancelJob() {
+        return { ok: true, cancelled: true };
+      },
+      async shutdown() {
+        return { ok: true, shuttingDown: true };
+      },
+    }),
+  });
+
+  const started2 = runnerWithFactory.startRun({ workflowId: wf.id });
+  const waited2 = await runnerWithFactory.waitForRun(started2.run.id, 5000);
+  assert.equal(waited2.run.status, "waiting_worker");
+  assert.equal(waited2.run.nodeStates.bgm1.outputs.reasonCode, "REMOTE_WORKER_DISCONNECTED");
+  assert.equal(healthCalls, 1);
+
+  workerOnline = true;
+  const resumed = runnerWithFactory.resumeRun({ runId: started2.run.id });
+  const waited3 = await runnerWithFactory.waitForRun(resumed.run.id, 5000);
+  assert.equal(waited3.run.status, "completed");
+  assert.equal(waited3.run.nodeStates.bgm1.status, "completed");
+  assert.equal(waited3.run.nodeStates.out1.status, "completed");
+  assert.equal(waited3.run.nodeStates.out1.outputs.mediaType, "audio");
+});
