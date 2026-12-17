@@ -1017,13 +1017,12 @@ test("MCP server: mcp_config.json registers colab-mcp and flow_configure_remote_
   );
   assert.ok(mcpConfig?.mcpServers?.studio, "mcp_config.json must include studio server");
   assert.ok(mcpConfig?.mcpServers?.colab, "mcp_config.json must include colab server");
-  assert.equal(mcpConfig.mcpServers.colab.command, "uvx");
+  assert.equal(mcpConfig.mcpServers.colab.command, "node");
   assert.ok(
     Array.isArray(mcpConfig.mcpServers.colab.args) &&
-      mcpConfig.mcpServers.colab.args.some((a) => String(a).includes("colab-mcp")) &&
-      mcpConfig.mcpServers.colab.args.some((a) => String(a).includes("colab-mcp-bridge.py"))
+      mcpConfig.mcpServers.colab.args.some((a) => String(a).includes("colab-mcp-server.mjs"))
   );
-  assert.ok(fs.existsSync(path.join(PLUGIN_ROOT, "server", "colab-mcp-bridge.py")));
+  assert.ok(fs.existsSync(path.join(PLUGIN_ROOT, "server", "colab-mcp-server.mjs")));
 
   const dataDir = makeTempDir("gf-mcp-cfg-worker-");
   const secretToken = "tok_live_secret_9876543210";

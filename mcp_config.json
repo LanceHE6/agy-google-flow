@@ -8,12 +8,9 @@
       ]
     },
     "colab": {
-      "command": "uvx",
+      "command": "node",
       "args": [
-        "--with",
-        "git+https://github.com/googlecolab/colab-mcp",
-        "python",
-        "${PLUGIN_ROOT}/server/colab-mcp-bridge.py"
+        "${PLUGIN_ROOT}/server/colab-mcp-server.mjs"
       ]
     }
   }

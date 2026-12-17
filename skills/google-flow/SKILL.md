@@ -52,7 +52,7 @@ description: >-
 - `flow_check_remote_worker({ url?, token? })`：探测 Remote GPU Worker（`GET /v1/health`），返回 GPU 型号、显存、已启用 `capabilities`、看门狗剩余倒计时、`gpuAllowed` 与月度 CU 预算状态（`remoteLedger`）；支持对未保存草稿 URL/Token 做预检，且绝不在返回值中回传明文 Bearer Token。
 - `flow_configure_remote_worker({ url, token, releaseAfterRun?, verify? })`：将 Remote GPU Worker URL 与 Bearer Token 写入本地配置并默认立即做 `/v1/health` 与机型锁/CU 校验（返回值绝不回传明文 Token），配合 `colab-mcp` 按需拉起 Colab 后无缝注入配置。
 - `flow_shutdown_remote_worker({})`：主动调用 `POST /v1/shutdown` 取消排队/运行中的远程任务并触发 Colab `google.colab.runtime.unassign()` 释放运行时，避免 Compute Units 空转。
-- 插件 `mcp_config.json` 同时集成增强版 `colab` 桥接（`uvx --with git+https://github.com/googlecolab/colab-mcp python server/colab-mcp-bridge.py`，需本机安装 `uv`），`open_colab_browser_connection({ notebook_url? })` 默认直接打开预设 **L4 GPU** 元数据的 `colab/google_flow_worker.ipynb`（或用户在设置 `remoteWorkerColabUrl` 中配置的个人 Google Drive 副本链接），无需手动从空白 CPU 笔记本切 GPU，自动按最小 `requiredCapabilities` 执行 Cell 1–4 并读取临时 URL/Token。
+- 插件 `mcp_config.json` 同时集成纯 Node.js 版 `colab` MCP 服务（`node ${PLUGIN_ROOT}/server/colab-mcp-server.mjs`，零 `uv`/Python 依赖、零联网秒启），`open_colab_browser_connection({ notebook_url? })` 默认直接打开预设 **L4 GPU** 元数据的 `colab/google_flow_worker.ipynb`（或用户在设置 `remoteWorkerColabUrl` 中配置的个人 Google Drive 副本链接），无需手动从空白 CPU 笔记本切 GPU，自动按最小 `requiredCapabilities` 执行 Cell 1–4 并读取临时 URL/Token。
 
 ### 面板专用工具（`visibility: ["app"]`）
 - `get_state({})`、`update_settings(...)`（`remoteWorkerToken` 仅写不回传明文，仅返回 `remoteWorkerTokenSet` 与末 4 位 `remoteWorkerTokenMask`）、`delete_job({ jobId })`
