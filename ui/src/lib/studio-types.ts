@@ -49,6 +49,7 @@ export interface SyncProgress {
 }
 
 export type BrowserRunMode = "headless" | "headed";
+export type UpdateChannel = "stable" | "preview";
 
 export interface StudioSettings {
   flowUrl: string;
@@ -65,6 +66,8 @@ export interface StudioSettings {
   language?: UiLanguage;
   browserMode?: BrowserRunMode;
   jobCooldownSec?: number;
+  updateChannel?: UpdateChannel;
+  previewBranch?: string;
   outputDir: string;
 }
 
@@ -172,7 +175,10 @@ export interface PluginUpdateResult {
   hasUpdate: boolean;
   hasVersionUpdate?: boolean;
   hasCommitUpdate?: boolean;
-  updateSource?: "release" | "branch";
+  hasBranchSwitch?: boolean;
+  updateSource?: "release" | "branch" | "preview";
+  updateChannel?: UpdateChannel;
+  targetBranch?: string;
   defaultBranch?: string;
   releaseUrl?: string;
   releaseNotes?: string;
@@ -229,6 +235,8 @@ export interface DraftSettingsState {
   language: UiLanguage;
   browserMode: BrowserRunMode;
   jobCooldownSec: string;
+  updateChannel: UpdateChannel;
+  previewBranch: string;
 }
 
 export interface DirShortcut {

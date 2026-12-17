@@ -226,6 +226,8 @@ export const App: React.FC = () => {
     language: loadInitialLanguage(),
     browserMode: "headless",
     jobCooldownSec: "10",
+    updateChannel: "stable",
+    previewBranch: "alpha",
   }));
 
   const [previewCache, setPreviewCache] = React.useState<
@@ -613,6 +615,8 @@ export const App: React.FC = () => {
               ? Math.max(0, Math.min(60, Math.round(Number(nextState.settings.jobCooldownSec))))
               : 10
           ),
+          updateChannel: nextState.settings.updateChannel === "preview" ? "preview" : "stable",
+          previewBranch: nextState.settings.previewBranch || "alpha",
         });
       }
 
@@ -1972,7 +1976,12 @@ export const App: React.FC = () => {
     if (!app || busyUpdateCheck || busyUpdateApply) return;
     setBusyUpdateCheck(true);
     try {
-      const res = await callServerTool<PluginUpdateResult>(app, "check_plugin_update", {});
+      const channel = draftSettings.updateChannel === "preview" ? "preview" : "stable";
+      const previewBranch = (draftSettings.previewBranch || "alpha").trim() || "alpha";
+      const res = await callServerTool<PluginUpdateResult>(app, "check_plugin_update", {
+        channel,
+        previewBranch,
+      });
       if (!res.ok || !res.data) {
         setBanner(
           `检查更新失败：${extractToolError(res.raw, "无法连接 GitHub")}`,
@@ -1981,13 +1990,14 @@ export const App: React.FC = () => {
         return;
       }
       setUpdateResult(res.data);
+      const branchTag = res.data.targetBranch ? ` [${res.data.targetBranch}]` : "";
       if (res.data.hasUpdate) {
         setBanner(
-          `发现新版本 v${res.data.latestVersion}（当前 v${res.data.currentVersion}）。`,
+          `发现新版本 v${res.data.latestVersion}${branchTag}（当前 v${res.data.currentVersion}）。`,
           "info"
         );
       } else {
-        setBanner(`当前已是最新版本（v${res.data.currentVersion}）。`, "ok");
+        setBanner(`当前已是最新版本（v${res.data.currentVersion}${branchTag}）。`, "ok");
       }
     } catch (err) {
       setBanner(
@@ -1997,13 +2007,20 @@ export const App: React.FC = () => {
     } finally {
       setBusyUpdateCheck(false);
     }
-  }, [busyUpdateApply, busyUpdateCheck, setBanner]);
+  }, [busyUpdateApply, busyUpdateCheck, draftSettings.previewBranch, draftSettings.updateChannel, setBanner]);
 
   const handleApplyPluginUpdate = React.useCallback(async () => {
     const app = appRef.current;
     if (!app || busyUpdateApply || busyUpdateCheck) return;
     setBusyUpdateApply(true);
     try {
+      const channel = draftSettings.updateChannel === "preview" ? "preview" : "stable";
+      const previewBranch = (draftSettings.previewBranch || "alpha").trim() || "alpha";
+      // Persist selected channel/branch so future checks stay on the same channel
+      await callServerTool(app, "update_settings", {
+        updateChannel: channel,
+        previewBranch,
+      }).catch(() => {});
       const res = await callServerTool<{
         ok?: boolean;
         updated?: boolean;
@@ -2012,7 +2029,12 @@ export const App: React.FC = () => {
         needsReload?: boolean;
         message?: string;
         pluginInfo?: PluginInfo;
-      }>(app, "apply_plugin_update", {}, { timeout: 180000 });
+      }>(
+        app,
+        "apply_plugin_update",
+        { channel, previewBranch },
+        { timeout: 180000 }
+      );
       if (!res.ok || !res.data) {
         setBanner(
           `拉取更新失败：${extractToolError(res.raw, "请检查 Git 状态或网络连接")}`,
@@ -2044,7 +2066,7 @@ export const App: React.FC = () => {
     } finally {
       setBusyUpdateApply(false);
     }
-  }, [applyIncomingState, busyUpdateApply, busyUpdateCheck, setBanner]);
+  }, [applyIncomingState, busyUpdateApply, busyUpdateCheck, draftSettings.previewBranch, draftSettings.updateChannel, setBanner]);
 
   const handleClearAuth = React.useCallback(async () => {
     const app = appRef.current;
@@ -2091,6 +2113,8 @@ export const App: React.FC = () => {
           0,
           Math.min(60, Math.round(Number(draftSettings.jobCooldownSec || 0)))
         ),
+        updateChannel: draftSettings.updateChannel === "preview" ? "preview" : "stable",
+        previewBranch: (draftSettings.previewBranch || "alpha").trim() || "alpha",
       };
       const res = await callServerTool<Record<string, unknown>>(
         app,
@@ -3474,6 +3498,8 @@ export const App: React.FC = () => {
                     ? Math.max(0, Math.min(60, Math.round(Number(state.settings.jobCooldownSec))))
                     : 10
                 ),
+                updateChannel: state.settings.updateChannel === "preview" ? "preview" : "stable",
+                previewBranch: state.settings.previewBranch || "alpha",
               });
               if (isNarrow) setSidebarOpenNarrow(false);
             }}

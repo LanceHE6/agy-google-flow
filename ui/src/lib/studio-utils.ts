@@ -133,6 +133,8 @@ export const DEFAULT_STUDIO_STATE: StudioState = {
     language: "zh-CN",
     browserMode: "headless",
     jobCooldownSec: 10,
+    updateChannel: "stable",
+    previewBranch: "alpha",
     outputDir: "",
   },
   jobs: [],

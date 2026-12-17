@@ -139,7 +139,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 }) => {
   const { t } = useI18n();
   const [openMenu, setOpenMenu] = React.useState<
-    "language" | "browserMode" | "imageModel" | "videoModel" | null
+    "language" | "browserMode" | "imageModel" | "videoModel" | "updateChannel" | null
   >(null);
 
   React.useEffect(() => {
@@ -360,6 +360,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <span className="settings-update-title">{t("versionAndUpdates")}</span>
               <span className="settings-version-pill tabular-nums" id="plugin-version-badge">
                 v{currentVersion}
+                {pluginInfo?.gitBranch ? ` · ${pluginInfo.gitBranch}` : ""}
                 {pluginInfo?.localCommitShort ? ` · ${pluginInfo.localCommitShort}` : ""}
               </span>
             </div>
@@ -396,6 +397,43 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           </div>
 
+          <div className="param-grid" style={{ marginTop: 8, marginBottom: 8 }}>
+            <div className={draftSettings.updateChannel === "preview" ? "field" : "field param-span-2"}>
+              <label htmlFor="cfg-update-channel">{t("updateChannelLabel")}</label>
+              <SettingsDropdown
+                id="cfg-update-channel"
+                value={draftSettings.updateChannel || "stable"}
+                options={[
+                  { value: "stable", label: t("updateChannelStable") },
+                  { value: "preview", label: t("updateChannelPreview") },
+                ]}
+                open={openMenu === "updateChannel"}
+                direction="up"
+                ariaLabel={t("updateChannelLabel")}
+                onToggle={() =>
+                  setOpenMenu((prev) => (prev === "updateChannel" ? null : "updateChannel"))
+                }
+                onSelect={(val) => {
+                  onChangeField("updateChannel", val);
+                  setOpenMenu(null);
+                }}
+              />
+            </div>
+
+            {draftSettings.updateChannel === "preview" ? (
+              <div className="field">
+                <label htmlFor="cfg-preview-branch">{t("previewBranchLabel")}</label>
+                <input
+                  id="cfg-preview-branch"
+                  type="text"
+                  placeholder={t("previewBranchPlaceholder")}
+                  value={draftSettings.previewBranch}
+                  onChange={(e) => onChangeField("previewBranch", e.target.value)}
+                />
+              </div>
+            ) : null}
+          </div>
+
           {updateResult ? (
             <div className="settings-update-body" id="settings-update-status">
               {updateResult.appliedMessage ? (
@@ -406,6 +444,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     {t("newVersionFound")}
                     <strong>
                       v{updateResult.latestVersion}
+                      {updateResult.targetBranch ? ` [${updateResult.targetBranch}]` : ""}
                       {updateResult.remoteCommitShort
                         ? ` (${updateResult.remoteCommitShort})`
                         : ""}

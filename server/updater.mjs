@@ -12,6 +12,22 @@ const execFileAsync = promisify(execFile);
 export const DEFAULT_GITHUB_REPO = "https://github.com/LanceHE6/agy-google-flow";
 const REQUEST_TIMEOUT_MS = 12000;
 
+export function sanitizeBranchName(raw, fallback = "alpha") {
+  const s = String(raw || "").trim();
+  if (
+    s &&
+    s.length <= 80 &&
+    /^[A-Za-z0-9._/-]+$/.test(s) &&
+    !s.startsWith("-") &&
+    !s.startsWith("/") &&
+    !s.endsWith("/") &&
+    !s.includes("..")
+  ) {
+    return s;
+  }
+  return fallback;
+}
+
 export function parseGithubRepo(repoInput = "") {
   const raw =
     typeof repoInput === "string"
@@ -189,16 +205,96 @@ async function defaultFetchJson(url, { proxyServer = "" } = {}) {
 export async function checkPluginUpdate({
   pluginDir,
   proxyServer = "",
+  channel = "stable",
+  previewBranch = "alpha",
   fetchJson = defaultFetchJson,
   execCmd = runExec,
 } = {}) {
   const info = await getPluginInfo(pluginDir, { execCmd });
   const parsedRepo = parseGithubRepo(info.repository) || parseGithubRepo(DEFAULT_GITHUB_REPO);
   const { owner, repo, url: repoUrl } = parsedRepo;
+  const effectiveChannel = channel === "preview" ? "preview" : "stable";
 
   const opts = { proxyServer };
-  const releaseApiUrl = `https://api.github.com/repos/${owner}/${repo}/releases/latest`;
   const repoApiUrl = `https://api.github.com/repos/${owner}/${repo}`;
+
+  if (effectiveChannel === "preview") {
+    const targetBranch = sanitizeBranchName(previewBranch, "alpha");
+    const rawManifestUrl = `https://raw.githubusercontent.com/${owner}/${repo}/${encodeURIComponent(targetBranch)}/plugin.json`;
+    const commitApiUrl = `https://api.github.com/repos/${owner}/${repo}/commits/${encodeURIComponent(targetBranch)}`;
+
+    let manifestRes;
+    let commitRes;
+    try {
+      [manifestRes, commitRes] = await Promise.all([
+        fetchJson(rawManifestUrl, opts).catch(() => ({ ok: false, status: 0, data: null })),
+        fetchJson(commitApiUrl, opts).catch(() => ({ ok: false, status: 0, data: null })),
+      ]);
+    } catch (err) {
+      throw new FlowStoreError(
+        "UPDATE_CHECK_FAILED",
+        `检查预览分支更新失败：${sanitizeErrorMessage(err?.message || err)}`
+      );
+    }
+
+    if (!manifestRes?.ok && !commitRes?.ok) {
+      if (commitRes?.status === 404 || manifestRes?.status === 404) {
+        throw new FlowStoreError(
+          "BRANCH_NOT_FOUND",
+          `远端预览分支「${targetBranch}」不存在，请检查分支名称是否正确。`
+        );
+      }
+      throw new FlowStoreError(
+        "UPDATE_CHECK_FAILED",
+        "无法连接到 GitHub 检查预览分支更新，请检查网络或代理服务器设置。"
+      );
+    }
+
+    const branchVersion =
+      manifestRes?.ok && manifestRes.data?.version
+        ? String(manifestRes.data.version).trim().replace(/^v/i, "")
+        : info.version;
+    const remoteCommit =
+      commitRes?.ok && typeof commitRes.data?.sha === "string" ? commitRes.data.sha.trim() : "";
+    const remoteCommitShort = remoteCommit ? remoteCommit.slice(0, 7) : "";
+    const remoteCommitMessage =
+      commitRes?.ok && typeof commitRes.data?.commit?.message === "string"
+        ? commitRes.data.commit.message.split(/\r?\n/)[0].trim()
+        : "";
+
+    const hasVersionUpdate = compareSemver(branchVersion, info.version) > 0;
+    const hasBranchSwitch = Boolean(info.isGitRepo && info.gitBranch && info.gitBranch !== targetBranch);
+    const hasCommitUpdate = Boolean(
+      info.isGitRepo && info.localCommit && remoteCommit && info.localCommit !== remoteCommit
+    );
+    const hasUpdate = hasVersionUpdate || hasCommitUpdate || hasBranchSwitch;
+
+    return {
+      ok: true,
+      checkedAt: new Date().toISOString(),
+      currentVersion: info.version,
+      latestVersion: branchVersion,
+      hasUpdate,
+      hasVersionUpdate,
+      hasCommitUpdate,
+      hasBranchSwitch,
+      updateSource: "preview",
+      updateChannel: "preview",
+      targetBranch,
+      defaultBranch: targetBranch,
+      releaseUrl: `${repoUrl}/tree/${encodeURIComponent(targetBranch)}`,
+      releaseNotes: remoteCommitMessage,
+      repository: repoUrl,
+      isGitRepo: info.isGitRepo,
+      gitBranch: info.gitBranch,
+      localCommit: info.localCommit,
+      localCommitShort: info.localCommitShort,
+      remoteCommit,
+      remoteCommitShort,
+    };
+  }
+
+  const releaseApiUrl = `https://api.github.com/repos/${owner}/${repo}/releases/latest`;
 
   let repoMeta = null;
   let releaseRes = null;
@@ -258,6 +354,7 @@ export async function checkPluginUpdate({
       : "";
 
   const hasVersionUpdate = compareSemver(latestVersion, info.version) > 0;
+  const hasBranchSwitch = Boolean(info.isGitRepo && info.gitBranch && info.gitBranch !== defaultBranch);
   const hasCommitUpdate = Boolean(
     info.isGitRepo &&
       info.localCommit &&
@@ -265,7 +362,7 @@ export async function checkPluginUpdate({
       info.localCommit !== remoteCommit &&
       (!info.gitBranch || info.gitBranch === defaultBranch)
   );
-  const hasUpdate = hasVersionUpdate || hasCommitUpdate;
+  const hasUpdate = hasVersionUpdate || hasCommitUpdate || hasBranchSwitch;
 
   const releaseUrl =
     updateSource === "release" && releaseRes?.data?.html_url
@@ -285,7 +382,10 @@ export async function checkPluginUpdate({
     hasUpdate,
     hasVersionUpdate,
     hasCommitUpdate,
+    hasBranchSwitch,
     updateSource,
+    updateChannel: "stable",
+    targetBranch: defaultBranch,
     defaultBranch,
     releaseUrl,
     releaseNotes,
@@ -302,6 +402,8 @@ export async function checkPluginUpdate({
 export async function applyPluginUpdate({
   pluginDir,
   proxyServer = "",
+  channel = "stable",
+  previewBranch = "alpha",
   execCmd = runExec,
   platform = process.platform,
 } = {}) {
@@ -332,12 +434,51 @@ export async function applyPluginUpdate({
     );
   }
 
+  const effectiveChannel = channel === "preview" ? "preview" : "stable";
+  const targetBranch =
+    effectiveChannel === "preview" ? sanitizeBranchName(previewBranch, "alpha") : "main";
   const beforeDepsHash = runtimeDepsFingerprint(pluginDir);
 
   try {
     await execCmd("git", ["fetch", "--tags", "origin"], pluginDir, 30000);
-    await execCmd("git", ["pull", "--ff-only"], pluginDir, 45000);
+    if (effectiveChannel === "preview") {
+      try {
+        await execCmd(
+          "git",
+          ["rev-parse", "--verify", `refs/remotes/origin/${targetBranch}`],
+          pluginDir,
+          10000
+        );
+      } catch {
+        throw new FlowStoreError(
+          "BRANCH_NOT_FOUND",
+          `远端预览分支「${targetBranch}」不存在，请先推送该分支或检查分支名称。`
+        );
+      }
+
+      if (before.gitBranch !== targetBranch) {
+        await execCmd(
+          "git",
+          ["checkout", "-B", targetBranch, `origin/${targetBranch}`],
+          pluginDir,
+          30000
+        );
+      } else {
+        try {
+          await execCmd("git", ["pull", "--ff-only", "origin", targetBranch], pluginDir, 45000);
+        } catch {
+          // Worktree is guaranteed clean; align with force-pushed/rebased preview branch safely
+          await execCmd("git", ["reset", "--hard", `origin/${targetBranch}`], pluginDir, 30000);
+        }
+      }
+    } else if (before.gitBranch && before.gitBranch !== "main" && before.gitBranch !== "master") {
+      // Switching back from a preview branch (e.g. alpha) to stable main
+      await execCmd("git", ["checkout", "-B", "main", "origin/main"], pluginDir, 30000);
+    } else {
+      await execCmd("git", ["pull", "--ff-only"], pluginDir, 45000);
+    }
   } catch (err) {
+    if (err instanceof FlowStoreError) throw err;
     throw new FlowStoreError(
       "GIT_PULL_FAILED",
       `Git 拉取更新失败（仅允许快进更新 --ff-only）：${sanitizeErrorMessage(err?.stderr || err?.message || err)}`
@@ -378,19 +519,25 @@ export async function applyPluginUpdate({
 
   const updated =
     before.localCommit !== after.localCommit ||
+    before.gitBranch !== after.gitBranch ||
     compareSemver(after.version, before.version) !== 0;
 
+  const branchLabel = after.gitBranch ? ` [${after.gitBranch}]` : "";
   return {
     ok: true,
     updated,
+    updateChannel: effectiveChannel,
+    targetBranch: after.gitBranch || targetBranch,
     previousVersion: before.version,
     currentVersion: after.version,
+    previousBranch: before.gitBranch,
+    currentBranch: after.gitBranch,
     previousCommitShort: before.localCommitShort,
     currentCommitShort: after.localCommitShort,
     dependenciesUpdated,
     needsReload: updated,
     message: updated
-      ? `已更新到 v${after.version}${after.localCommitShort ? ` (${after.localCommitShort})` : ""}，请刷新 MCP 服务或重启 Antigravity 使新版本生效。`
-      : `当前已是最新提交（v${after.version}${after.localCommitShort ? ` · ${after.localCommitShort}` : ""}）。`,
+      ? `已更新到 v${after.version}${branchLabel}${after.localCommitShort ? ` (${after.localCommitShort})` : ""}，请刷新 MCP 服务或重启 Antigravity 使新版本生效。`
+      : `当前已是最新提交（v${after.version}${branchLabel}${after.localCommitShort ? ` · ${after.localCommitShort}` : ""}）。`,
   };
 }

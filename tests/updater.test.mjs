@@ -264,3 +264,105 @@ test("applyPluginUpdate refuses non-git or dirty worktrees and fast-forward pull
   });
   assert.equal(info.version, "1.2.1");
 });
+
+test("preview update channel checks arbitrary remote branch commits without requiring version bump or tags and switches branches cleanly", async (t) => {
+  const dir = makeTempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  fs.mkdirSync(path.join(dir, ".git"));
+  fs.mkdirSync(path.join(dir, "node_modules"));
+  fs.writeFileSync(
+    path.join(dir, "plugin.json"),
+    JSON.stringify({
+      name: "google-flow",
+      version: "1.1.2",
+      repository: "https://github.com/LanceHE6/agy-google-flow",
+    })
+  );
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "x", version: "1.1.2" }));
+
+  // 1. Check preview branch 'dev' while currently on 'main' -> detects update even with identical version
+  const checkRes = await checkPluginUpdate({
+    pluginDir: dir,
+    channel: "preview",
+    previewBranch: "dev",
+    fetchJson: async (url) => {
+      if (url.includes("/dev/plugin.json")) {
+        return { ok: true, status: 200, data: { version: "1.1.2" } };
+      }
+      if (url.includes("/commits/dev")) {
+        return {
+          ok: true,
+          status: 200,
+          data: {
+            sha: "9999999abcdef1234567890",
+            commit: { message: "wip: test remote worker on dev branch" },
+          },
+        };
+      }
+      return { ok: false, status: 404, data: null };
+    },
+    execCmd: async (_cmd, args) => {
+      if (args.includes("--abbrev-ref")) return { stdout: "main", stderr: "" };
+      if (args.includes("HEAD")) return { stdout: "1111111abcdef1234567890", stderr: "" };
+      return { stdout: "", stderr: "" };
+    },
+  });
+
+  assert.equal(checkRes.ok, true);
+  assert.equal(checkRes.updateChannel, "preview");
+  assert.equal(checkRes.targetBranch, "dev");
+  assert.equal(checkRes.hasUpdate, true);
+  assert.equal(checkRes.hasBranchSwitch, true);
+  assert.equal(checkRes.hasCommitUpdate, true);
+  assert.equal(checkRes.remoteCommitShort, "9999999");
+  assert.equal(checkRes.releaseNotes, "wip: test remote worker on dev branch");
+
+  // 2. Non-existent preview branch returns BRANCH_NOT_FOUND
+  await assert.rejects(
+    () =>
+      checkPluginUpdate({
+        pluginDir: dir,
+        channel: "preview",
+        previewBranch: "nonexistent-branch",
+        fetchJson: async () => ({ ok: false, status: 404, data: null }),
+        execCmd: async (_cmd, args) => ({
+          stdout: args.includes("--abbrev-ref") ? "main" : "1111111",
+          stderr: "",
+        }),
+      }),
+    (err) => err instanceof FlowStoreError && err.code === "BRANCH_NOT_FOUND"
+  );
+
+  // 3. Apply preview update switches from main -> dev via git checkout -B dev origin/dev
+  let currentBranch = "main";
+  let currentSha = "1111111abcdef1234567890";
+  const cmds = [];
+  const applyRes = await applyPluginUpdate({
+    pluginDir: dir,
+    channel: "preview",
+    previewBranch: "dev",
+    execCmd: async (cmd, args) => {
+      cmds.push([cmd, ...args]);
+      if (args[0] === "status") return { stdout: "", stderr: "" };
+      if (args[0] === "remote") return { stdout: "origin", stderr: "" };
+      if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: currentBranch, stderr: "" };
+      if (args[0] === "rev-parse" && args[1] === "HEAD") return { stdout: currentSha, stderr: "" };
+      if (args[0] === "rev-parse" && args[1] === "--verify") return { stdout: "9999999abcdef1234567890", stderr: "" };
+      if (args[0] === "checkout" && args[1] === "-B" && args[2] === "dev") {
+        currentBranch = "dev";
+        currentSha = "9999999abcdef1234567890";
+        return { stdout: "Switched to branch 'dev'", stderr: "" };
+      }
+      return { stdout: "", stderr: "" };
+    },
+  });
+
+  assert.equal(applyRes.ok, true);
+  assert.equal(applyRes.updated, true);
+  assert.equal(applyRes.currentBranch, "dev");
+  assert.equal(applyRes.currentCommitShort, "9999999");
+  assert.ok(
+    cmds.some((c) => c[0] === "git" && c[1] === "checkout" && c[2] === "-B" && c[3] === "dev" && c[4] === "origin/dev")
+  );
+});

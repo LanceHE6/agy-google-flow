@@ -539,6 +539,8 @@ export class FlowStore {
         language: "zh-CN",
         browserMode: "headless",
         jobCooldownSec: 10,
+        updateChannel: "stable",
+        previewBranch: "alpha",
         outputDir: this.defaultOutputDir,
       },
       jobs: [],
@@ -781,6 +783,23 @@ export class FlowStore {
       const cd = Number(patch.jobCooldownSec);
       if (Number.isFinite(cd) && cd >= 0 && cd <= 60) {
         next.jobCooldownSec = Math.round(cd);
+      }
+    }
+    if (patch.updateChannel === "stable" || patch.updateChannel === "preview") {
+      next.updateChannel = patch.updateChannel;
+    }
+    if (patch.previewBranch !== undefined) {
+      const cleanBr = String(patch.previewBranch || "").trim();
+      if (
+        cleanBr &&
+        cleanBr.length <= 80 &&
+        /^[A-Za-z0-9._/-]+$/.test(cleanBr) &&
+        !cleanBr.startsWith("-") &&
+        !cleanBr.startsWith("/") &&
+        !cleanBr.endsWith("/") &&
+        !cleanBr.includes("..")
+      ) {
+        next.previewBranch = cleanBr;
       }
     }
     if (patch.outputDir !== undefined && String(patch.outputDir).trim()) {

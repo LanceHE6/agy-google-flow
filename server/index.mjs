@@ -450,6 +450,8 @@ server.registerTool(
       language: z.enum(["zh-CN", "en"]).optional(),
       browserMode: z.enum(["headless", "headed"]).optional(),
       jobCooldownSec: z.number().int().min(0).max(60).optional(),
+      updateChannel: z.enum(["stable", "preview"]).optional(),
+      previewBranch: z.string().max(80).optional(),
       outputDir: z.string().optional(),
     },
     _meta: { ui: { visibility: ["app"] } },
@@ -1404,28 +1406,35 @@ server.registerTool(
   })
 );
 
-// 25. App-only: check GitHub repository for plugin updates (user-initiated only)
+// 25. App-only: check GitHub repository for plugin updates (stable or preview branch)
 server.registerTool(
   "check_plugin_update",
   {
     title: "Check GitHub for plugin updates",
     description:
-      "App-only tool invoked explicitly by the user to check GitHub Releases and default branch for a newer plugin version.",
-    inputSchema: {},
+      "App-only tool invoked explicitly by the user to check GitHub Releases/main (stable) or a configured preview branch for updates.",
+    inputSchema: {
+      channel: z.enum(["stable", "preview"]).optional(),
+      previewBranch: z.string().max(80).optional(),
+    },
     _meta: { ui: { visibility: ["app"] } },
   },
-  wrapTool(async () => {
-    const settingsProxy = store.getState().settings?.proxyServer || "";
+  wrapTool(async ({ channel, previewBranch } = {}) => {
+    const settings = store.getState().settings || {};
+    const effectiveChannel = channel || settings.updateChannel || "stable";
+    const effectivePreviewBranch = previewBranch || settings.previewBranch || "alpha";
     const res = await checkPluginUpdate({
       pluginDir: PLUGIN_ROOT,
-      proxyServer: settingsProxy,
+      proxyServer: settings.proxyServer || "",
+      channel: effectiveChannel,
+      previewBranch: effectivePreviewBranch,
     });
     return {
       content: [
         {
           type: "text",
           text: res.hasUpdate
-            ? `发现新版本：v${res.latestVersion}（当前 v${res.currentVersion}）`
+            ? `发现新版本：v${res.latestVersion} [${res.targetBranch || res.defaultBranch}]（当前 v${res.currentVersion}）`
             : `已是最新版本：v${res.currentVersion}`,
         },
       ],
@@ -1434,19 +1443,29 @@ server.registerTool(
   })
 );
 
-// 26. App-only: apply fast-forward git update from GitHub repository
+// 26. App-only: apply git update from GitHub repository (stable or preview branch)
 server.registerTool(
   "apply_plugin_update",
   {
     title: "Pull latest plugin version from GitHub",
     description:
-      "App-only tool invoked explicitly by the user to fast-forward pull the latest version from the configured GitHub repository and refresh production dependencies if needed.",
-    inputSchema: {},
+      "App-only tool invoked explicitly by the user to pull the latest version from stable main or a preview branch and refresh production dependencies if needed.",
+    inputSchema: {
+      channel: z.enum(["stable", "preview"]).optional(),
+      previewBranch: z.string().max(80).optional(),
+    },
     _meta: { ui: { visibility: ["app"] } },
   },
-  wrapTool(async () => {
-    const proxyServer = store.getState()?.settings?.proxyServer || "";
-    const res = await applyPluginUpdate({ pluginDir: PLUGIN_ROOT, proxyServer });
+  wrapTool(async ({ channel, previewBranch } = {}) => {
+    const settings = store.getState()?.settings || {};
+    const effectiveChannel = channel || settings.updateChannel || "stable";
+    const effectivePreviewBranch = previewBranch || settings.previewBranch || "alpha";
+    const res = await applyPluginUpdate({
+      pluginDir: PLUGIN_ROOT,
+      proxyServer: settings.proxyServer || "",
+      channel: effectiveChannel,
+      previewBranch: effectivePreviewBranch,
+    });
     const pluginInfo = await getPluginInfo(PLUGIN_ROOT);
     return {
       content: [{ type: "text", text: res.message }],
