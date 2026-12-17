@@ -30,7 +30,10 @@ import {
   sanitizeErrorMessage,
 } from "../server/browser.mjs";
 import { FlowJobRunner } from "../server/job-runner.mjs";
-import { inspectBatchExecuteSubmitCandidate } from "../server/flow-driver.mjs";
+import {
+  inspectBatchExecuteSubmitCandidate,
+  pickUploadedAssetCandidate,
+} from "../server/flow-driver.mjs";
 
 function makeTempDir(prefix = "flow-proto-test-") {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -834,4 +837,50 @@ test("FlowJobRunner enforces configurable jobCooldownSec between consecutive job
   assert.equal(startTimes.length, 2);
   assert.ok(startTimes[1] - startTimes[0] >= 850, `Expected ~1s cooldown gap, got ${startTimes[1] - startTimes[0]}ms`);
   await runner.shutdown();
+});
+
+test("pickUploadedAssetCandidate prioritizes active item, then upload RPC match, then new drawer item, and never blindly clicks historical index 0", () => {
+  const endFrameItem = {
+    index: 0,
+    isActive: false,
+    src: "https://lh3.googleusercontent.com/end-frame-id?sig=1",
+    normalizedKey: "https://lh3.googleusercontent.com/end-frame-id",
+    mediaIds: ["11111111-1111-4111-8111-111111111111"],
+  };
+  const startFrameActiveItem = {
+    index: 1,
+    isActive: true,
+    src: "https://lh3.googleusercontent.com/start-frame-id?sig=2",
+    normalizedKey: "https://lh3.googleusercontent.com/start-frame-id",
+    mediaIds: ["22222222-2222-4222-8222-222222222222"],
+  };
+
+  // 1. Regression: end frame is DOM index 0, newly uploaded start frame is index 1 with .asset-item-active
+  const pickedActive = pickUploadedAssetCandidate([endFrameItem, startFrameActiveItem], {
+    beforeAssetKeys: new Set([endFrameItem.normalizedKey]),
+  });
+  assert.equal(pickedActive?.index, 1, "Must pick .asset-item-active instead of DOM index 0 (end frame)");
+  assert.equal(pickedActive?.matchReason, "active_class");
+
+  // 2. When .asset-item-active is absent, match by maseQ upload RPC mediaId
+  const startFrameInactive = { ...startFrameActiveItem, isActive: false };
+  const pickedByRpc = pickUploadedAssetCandidate([endFrameItem, startFrameInactive], {
+    beforeAssetKeys: new Set([endFrameItem.normalizedKey]),
+    uploadedMediaIds: new Set(["22222222-2222-4222-8222-222222222222"]),
+  });
+  assert.equal(pickedByRpc?.index, 1);
+  assert.equal(pickedByRpc?.matchReason, "upload_rpc");
+
+  // 3. When neither active nor RPC ID matched, pick newly added item absent from pre-upload drawer snapshot
+  const pickedByDiff = pickUploadedAssetCandidate([endFrameItem, startFrameInactive], {
+    beforeAssetKeys: new Set([endFrameItem.normalizedKey]),
+  });
+  assert.equal(pickedByDiff?.index, 1);
+  assert.equal(pickedByDiff?.matchReason, "new_drawer_item");
+
+  // 4. When drawer only contains historical items, return null instead of mis-clicking index 0
+  const pickedNone = pickUploadedAssetCandidate([endFrameItem], {
+    beforeAssetKeys: new Set([endFrameItem.normalizedKey]),
+  });
+  assert.equal(pickedNone, null, "Must never blindly fall back to historical index 0");
 });

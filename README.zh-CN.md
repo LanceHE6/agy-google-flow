@@ -8,7 +8,7 @@
     <a href="./README.md">English</a> · <strong>简体中文</strong>
   </p>
   <p>
-    <img src="https://img.shields.io/badge/version-1.1.0-18181b?style=flat-square" alt="Version 1.1.0" />
+    <img src="https://img.shields.io/badge/version-1.1.1-18181b?style=flat-square" alt="Version 1.1.1" />
     <img src="https://img.shields.io/badge/node-%3E%3D18-3b82f6?style=flat-square" alt="Node.js >= 18" />
     <img src="https://img.shields.io/badge/Antigravity-MCP%20App%20Plugin-10b981?style=flat-square" alt="Antigravity Plugin" />
     <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-64748b?style=flat-square" alt="Cross-platform" />

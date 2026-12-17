@@ -532,6 +532,73 @@ async function readCreditQuoteFromOverlay(page) {
   return { quote, warningVisible };
 }
 
+export function pickUploadedAssetCandidate(
+  assets = [],
+  { beforeAssetKeys = null, uploadedMediaIds = null, uploadedUrlKeys = null } = {}
+) {
+  if (!Array.isArray(assets) || assets.length === 0) return null;
+
+  // Priority 1: Explicit active highlight set by Google Flow for the just-uploaded asset
+  const active = assets.find((item) => Boolean(item?.isActive));
+  if (active) {
+    return { ...active, matchReason: "active_class" };
+  }
+
+  // Priority 2: Exact match against mediaIds or normalized URLs returned by the maseQ upload RPC
+  const idSet = normalizeIdSet(uploadedMediaIds);
+  const urlSet = uploadedUrlKeys instanceof Set ? uploadedUrlKeys : new Set(uploadedUrlKeys || []);
+  if (idSet.size > 0 || urlSet.size > 0) {
+    const byRpc = assets.find((item) => {
+      const itemKey = String(item?.normalizedKey || "").trim();
+      if (itemKey && urlSet.has(itemKey)) return true;
+      const itemIds = Array.isArray(item?.mediaIds) ? item.mediaIds : [];
+      return itemIds.some((id) => idSet.has(String(id || "").trim().toLowerCase()));
+    });
+    if (byRpc) {
+      return { ...byRpc, matchReason: "upload_rpc" };
+    }
+  }
+
+  // Priority 3: Newly appeared asset item not present in the pre-upload drawer snapshot
+  const beforeSet =
+    beforeAssetKeys instanceof Set ? beforeAssetKeys : new Set(beforeAssetKeys || []);
+  if (beforeSet.size > 0) {
+    const fresh = assets.find((item) => {
+      const key = String(item?.normalizedKey || item?.src || "").trim();
+      return Boolean(key) && !beforeSet.has(key);
+    });
+    if (fresh) {
+      return { ...fresh, matchReason: "new_drawer_item" };
+    }
+  }
+
+  // Never blindly fall back to index 0 (which is often a previously generated end frame)
+  return null;
+}
+
+async function snapshotDrawerAssetItems(page) {
+  const raw = await page
+    .evaluate(() => {
+      const btns = Array.from(document.querySelectorAll(".cdk-overlay-pane button.asset-item"));
+      return btns.map((btn, index) => {
+        const img = btn.querySelector("img");
+        const src = (img?.currentSrc || img?.src || img?.getAttribute("src") || "").trim();
+        const isActive =
+          btn.classList.contains("asset-item-active") ||
+          btn.getAttribute("aria-selected") === "true" ||
+          btn.getAttribute("aria-pressed") === "true";
+        return { index, isActive, src };
+      });
+    })
+    .catch(() => []);
+
+  return raw.map((item) => ({
+    ...item,
+    normalizedKey: item.src ? normalizeMediaUrlForSyncKey(item.src) : "",
+    mediaIds: item.src ? extractNormalizedUuids(item.src) : [],
+  }));
+}
+
 async function uploadSingleFileViaTrigger(page, triggerLocator, filePath, signal) {
   assertNotAborted(signal);
 
@@ -539,6 +606,7 @@ async function uploadSingleFileViaTrigger(page, triggerLocator, filePath, signal
     "flow-prompt-box img, flow-prompt-box .attachment-chip, flow-prompt-box [data-testid*='ingredient' i]"
   );
   const beforeChipCount = await chipLocator.count().catch(() => 0);
+  const beforeAssetKeys = new Set();
 
   const uploadRpcPromise = page
     .waitForResponse(
@@ -562,6 +630,13 @@ async function uploadSingleFileViaTrigger(page, triggerLocator, filePath, signal
     if (await waitVisible(preAgreeBtn, 500)) {
       await preAgreeBtn.click({ timeout: 1500 }).catch(() => {});
       await page.waitForTimeout(300);
+    }
+
+    // Snapshot existing drawer assets BEFORE uploading so we never mis-click a historical item (e.g. end frame)
+    const preDrawerItems = await snapshotDrawerAssetItems(page);
+    for (const item of preDrawerItems) {
+      const key = item.normalizedKey || item.src;
+      if (key) beforeAssetKeys.add(key);
     }
 
     const uploadMenuBtn = page
@@ -618,6 +693,25 @@ async function uploadSingleFileViaTrigger(page, triggerLocator, filePath, signal
       `参考图上传 RPC (maseQ) 返回 HTTP ${uploadRes.status()}`
     );
   }
+  const uploadedMediaIds = new Set();
+  const uploadedUrlKeys = new Set();
+  if (uploadRes) {
+    const uploadText = await uploadRes.text().catch(() => "");
+    if (uploadText) {
+      const extracted = extractGenerationMedia(uploadText);
+      for (const id of extracted.mediaIds || []) {
+        const lower = String(id || "").trim().toLowerCase();
+        if (lower) uploadedMediaIds.add(lower);
+      }
+      for (const u of extracted.urls || extracted.mediaUrls || []) {
+        const norm = normalizeMediaUrlForSyncKey(u);
+        if (norm) uploadedUrlKeys.add(norm);
+      }
+      for (const uid of extractNormalizedUuids(uploadText)) {
+        uploadedMediaIds.add(uid);
+      }
+    }
+  }
 
   await page.waitForTimeout(700);
   if ((await chipLocator.count().catch(() => 0)) <= beforeChipCount) {
@@ -632,15 +726,36 @@ async function uploadSingleFileViaTrigger(page, triggerLocator, filePath, signal
   if ((await chipLocator.count().catch(() => 0)) <= beforeChipCount) {
     // Flow's Assets Picker drawer highlights the newly uploaded asset as `button.asset-item.asset-item-active`
     // and requires clicking it to attach to flow-prompt-box.
-    const activeAssetBtn = page
-      .locator(".cdk-overlay-pane button.asset-item.asset-item-active, .cdk-overlay-pane button.asset-item")
-      .first();
-    if (await waitVisible(activeAssetBtn, 2500)) {
-      await activeAssetBtn.click({ timeout: 3000 }).catch(() => {});
+    // IMPORTANT: Never use a comma-combined locator with `.first()`, which picks DOM index 0 (often a historical item).
+    const activeOnlyBtn = page.locator(".cdk-overlay-pane button.asset-item.asset-item-active").first();
+    if (await waitVisible(activeOnlyBtn, 2500)) {
+      await activeOnlyBtn.click({ timeout: 3000 }).catch(() => {});
       await page.waitForTimeout(500);
+    } else {
+      // Poll briefly for the newly uploaded item to appear in the drawer and match by RPC ID/URL or pre-upload diff
+      let picked = null;
+      const deadline = Date.now() + 3000;
+      while (Date.now() < deadline && !signal?.aborted) {
+        const drawerItems = await snapshotDrawerAssetItems(page);
+        picked = pickUploadedAssetCandidate(drawerItems, {
+          beforeAssetKeys,
+          uploadedMediaIds,
+          uploadedUrlKeys,
+        });
+        if (picked) break;
+        await page.waitForTimeout(300);
+      }
+      if (picked) {
+        const targetBtn = page.locator(".cdk-overlay-pane button.asset-item").nth(picked.index);
+        if (await waitVisible(targetBtn, 1500)) {
+          await targetBtn.click({ timeout: 3000 }).catch(() => {});
+          await page.waitForTimeout(500);
+        }
+      }
     }
   }
-  await page
+
+  const bound = await page
     .waitForFunction(
       (prevCount) => {
         const els = document.querySelectorAll(
@@ -651,7 +766,15 @@ async function uploadSingleFileViaTrigger(page, triggerLocator, filePath, signal
       beforeChipCount,
       { timeout: 6000 }
     )
-    .catch(() => {});
+    .then(() => true)
+    .catch(() => false);
+
+  if (!bound && (await chipLocator.count().catch(() => 0)) <= beforeChipCount) {
+    throw new FlowBrowserError(
+      "REFERENCE_ERROR",
+      `参考图已上传但未能在素材抽屉中匹配并绑定到提示框插槽，已中止提交以防误选旧图: ${path.basename(filePath)}`
+    );
+  }
 }
 
 async function uploadReferenceFiles(
