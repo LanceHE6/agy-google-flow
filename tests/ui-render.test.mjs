@@ -3169,4 +3169,190 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
     assert.deepEqual(errors, []);
     await context.close();
   });
+
+  // 12. SettingsModal Flow Budget Guards & Remote GPU Worker (token mask, pre-save test, clear token, shutdown)
+  await t.test("SettingsModal Flow Budget Guards & Remote GPU Worker controls", async () => {
+    const context = await browser.newContext({ viewport: { width: 1280, height: 860 } });
+    const page = await context.newPage();
+    const errors = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") errors.push(`console.error: ${msg.text()}`);
+    });
+    page.on("pageerror", (err) => errors.push(`pageerror: ${err.message}`));
+
+    await page.goto(server.url);
+
+    let storedSettings = {
+      flowUrl: "https://flow.google.com",
+      proxyServer: "",
+      defaultMode: "image",
+      defaultImageModel: "Nano Banana 3",
+      defaultVideoModel: "Omni 1.2 Flash",
+      defaultAspectRatio: "16:9",
+      defaultCount: 1,
+      outputDir: "/tmp/flow-outputs",
+      language: "zh-CN",
+      maxCreditsPerRun: 150,
+      minCreditsReserve: 50,
+      remoteWorkerUrl: "https://demo-colab.trycloudflare.com",
+      remoteWorkerTokenSet: true,
+      remoteWorkerTokenMask: "••••8899",
+      remoteWorkerAllowedGpus: ["T4", "L4"],
+      remoteWorkerMonthlyCuCap: 160,
+      remoteWorkerIdleTimeoutMin: 15,
+      remoteWorkerMaxSessionMin: 60,
+      remoteWorkerReleaseAfterRun: false,
+    };
+
+    let remoteLedger = {
+      monthKey: "2026-12",
+      estimatedCuUsed: 12.5,
+      totalRuntimeSec: 9000,
+      lastGpuName: "Tesla T4",
+      lastHealth: null,
+      lastCheckedAt: null,
+      lastShutdownAt: null,
+    };
+
+    await page.exposeFunction("__handleToolCall", async (name, args) => {
+      if (name === "get_state") {
+        return {
+          content: [{ type: "text", text: "ok" }],
+          structuredContent: {
+            auth: { status: "logged_in", accountHint: "studio.user@example.com" },
+            account: { email: "studio.user@example.com", credits: 900, recaptchaReady: true, projects: [] },
+            settings: storedSettings,
+            remoteLedger,
+            jobs: [],
+            outputDir: "/tmp/flow-outputs",
+          },
+        };
+      }
+      if (name === "flow_list_models") return defaultModelsResponse();
+      if (name === "update_settings") {
+        const next = { ...storedSettings, ...args };
+        if (args.remoteWorkerToken === "") {
+          next.remoteWorkerTokenSet = false;
+          next.remoteWorkerTokenMask = "";
+        } else if (typeof args.remoteWorkerToken === "string" && args.remoteWorkerToken.length > 0) {
+          next.remoteWorkerTokenSet = true;
+          next.remoteWorkerTokenMask = `••••${args.remoteWorkerToken.slice(-4)}`;
+        }
+        delete next.remoteWorkerToken;
+        storedSettings = next;
+        return {
+          content: [{ type: "text", text: "ok" }],
+          structuredContent: { ok: true, settings: storedSettings, remoteLedger },
+        };
+      }
+      if (name === "flow_check_remote_worker") {
+        const health = {
+          ok: true,
+          gpuName: "Tesla T4",
+          vramTotalGb: 15,
+          vramFreeGb: 14.2,
+          uptimeSec: 120,
+          idleTimeoutSec: 900,
+          idleRemainingSec: 780,
+          maxSessionSec: 3600,
+          capabilities: ["bgm_gen", "video_upscale"],
+          activeJobId: null,
+        };
+        return {
+          content: [{ type: "text", text: "ok" }],
+          structuredContent: {
+            ok: true,
+            connected: true,
+            gpuAllowed: true,
+            cuGuardOk: true,
+            health,
+            remoteLedger,
+            warnings: [],
+          },
+        };
+      }
+      if (name === "flow_shutdown_remote_worker") {
+        remoteLedger = {
+          ...remoteLedger,
+          lastHealth: null,
+          lastShutdownAt: "2026-12-17T03:00:00.000Z",
+        };
+        return {
+          content: [{ type: "text", text: "ok" }],
+          structuredContent: {
+            ok: true,
+            shuttingDown: true,
+            remoteLedger,
+            state: { settings: storedSettings, remoteLedger },
+          },
+        };
+      }
+      return { content: [{ type: "text", text: "ok" }], structuredContent: { ok: true } };
+    });
+
+    await page.evaluate(() => window.__mountStudio());
+    const frame = page.frameLocator("#studio-frame");
+    const frameHandle = await page.$("#studio-frame");
+    const contentFrame = await frameHandle.contentFrame();
+
+    await frame.locator("#btn-sidebar-settings").click();
+    await frame.locator("#settings-drawer").waitFor({ state: "visible" });
+
+    assert.equal(await frame.locator("#cfg-max-credits").count(), 0, "Legacy #cfg-max-credits must stay absent");
+    assert.equal(await frame.locator("#cfg-max-credits-per-run").inputValue(), "150");
+    assert.equal(await frame.locator("#cfg-min-credits-reserve").inputValue(), "50");
+
+    await frame.locator("#settings-remote-worker-section").waitFor({ state: "visible" });
+    assert.equal(await frame.locator("#cfg-remote-worker-token").getAttribute("type"), "password");
+    assert.equal(await frame.locator("#cfg-remote-worker-token").inputValue(), "");
+    assert.match(
+      await frame.locator("#cfg-remote-worker-token").getAttribute("placeholder"),
+      /••••8899/
+    );
+
+    // Save unrelated setting without touching token -> update_settings MUST NOT send remoteWorkerToken
+    await frame.locator("#cfg-max-credits-per-run").fill("220");
+    await frame.locator("#btn-save-settings").click();
+    await frame.locator("#settings-drawer").waitFor({ state: "detached" });
+
+    // Reopen, test pre-save connection with unsaved draft URL + token, check T4 VRAM warning, shutdown & clear token
+    await frame.locator("#btn-sidebar-settings").click();
+    await frame.locator("#settings-drawer").waitFor({ state: "visible" });
+    await frame.locator("#cfg-remote-worker-url").fill("https://unsaved-draft.trycloudflare.com");
+    await frame.locator("#cfg-remote-worker-token").fill("tok_unsaved_4321");
+    await frame.locator("#btn-test-remote-worker").click();
+
+    await frame.locator("#settings-remote-worker-section .badge-ok").waitFor({ state: "visible" });
+    await frame.locator("#settings-remote-health-summary .wf-node-warn-banner").waitFor({ state: "visible" });
+
+    const inv = await inspectFrameInvariants(contentFrame);
+    assert.equal(inv.overflowX, false, "Settings remote section must not cause horizontal overflow");
+
+    await frame.locator("#btn-shutdown-remote-worker").click();
+    await frame.locator("#btn-clear-remote-token").click();
+    await frame.locator("#btn-save-settings").click();
+    await frame.locator("#settings-drawer").waitFor({ state: "detached" });
+
+    const calls = await page.evaluate(() => window.__mcpCalls);
+    const toolCalls = calls.filter((c) => c.method === "tools/call").map((c) => c.params);
+    const saveCalls = toolCalls.filter((p) => p.name === "update_settings");
+    assert.equal(saveCalls.length, 2);
+    assert.equal("remoteWorkerToken" in saveCalls[0].arguments, false, "Saving unrelated setting must omit remoteWorkerToken");
+    assert.equal(saveCalls[0].arguments.maxCreditsPerRun, 220);
+    assert.equal(saveCalls[1].arguments.remoteWorkerToken, "");
+
+    assert.ok(
+      toolCalls.some(
+        (p) =>
+          p.name === "flow_check_remote_worker" &&
+          p.arguments?.url === "https://unsaved-draft.trycloudflare.com" &&
+          p.arguments?.token === "tok_unsaved_4321"
+      ),
+      "Test Connection must probe unsaved draft URL + dirty token"
+    );
+    assert.ok(toolCalls.some((p) => p.name === "flow_shutdown_remote_worker"));
+
+    assert.deepEqual(errors, []);
+    await context.close();
+  });
 });

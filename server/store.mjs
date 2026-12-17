@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
+import { getGpuCuRatePerHour, isGpuAllowed, validateRemoteWorkerUrl } from "./remote-worker.mjs";
 
 export const DEFAULT_FLOW_URL = "https://flow.google.com";
 export const DEFAULT_IMAGE_MODEL = "Nano Banana 3";
@@ -179,6 +180,39 @@ const MIME_BY_EXT = {
 export function guessMimeType(filePath) {
   const ext = path.extname(filePath || "").toLowerCase();
   return MIME_BY_EXT[ext] || "application/octet-stream";
+}
+
+export function estimateJobCredits({ mode, model, count, resolution, duration } = {}) {
+  const n = Math.max(1, Math.min(4, Math.round(Number(count || 1))));
+  if (mode === "image") {
+    return 0;
+  }
+  const m = String(model || "");
+  const dur = Math.max(3, Math.min(15, Math.round(Number(duration || 8))));
+  const is360p = String(resolution || "").toLowerCase() === "360p";
+
+  if (/omni\s*1\.2/i.test(m)) {
+    const perSec = is360p ? 2 : 4;
+    return perSec * dur * n;
+  }
+  if (/omni\s*1\.1/i.test(m)) {
+    const perSec = is360p ? 1 : 2;
+    return perSec * dur * n;
+  }
+  if (/quality/i.test(m)) return 100 * n;
+  if (/fast/i.test(m)) return 20 * n;
+  return 10 * n;
+}
+
+function currentMonthKey() {
+  return new Date().toISOString().slice(0, 7);
+}
+
+function maskSecretToken(rawToken = "") {
+  const s = typeof rawToken === "string" ? rawToken.trim() : "";
+  if (!s) return "";
+  if (s.length < 4) return "••••";
+  return `••••${s.slice(-4)}`;
 }
 
 export class FlowStoreError extends Error {
@@ -535,6 +569,15 @@ export class FlowStore {
         defaultResolution: "720p",
         defaultCount: 1,
         maxCreditsPerJob: null,
+        maxCreditsPerRun: 150,
+        minCreditsReserve: 50,
+        remoteWorkerUrl: "",
+        remoteWorkerToken: "",
+        remoteWorkerAllowedGpus: ["T4", "L4"],
+        remoteWorkerMonthlyCuCap: 160,
+        remoteWorkerIdleTimeoutMin: 15,
+        remoteWorkerMaxSessionMin: 60,
+        remoteWorkerReleaseAfterRun: false,
         autoTranslatePrompt: true,
         language: "zh-CN",
         browserMode: "headless",
@@ -542,6 +585,15 @@ export class FlowStore {
         updateChannel: "stable",
         previewBranch: "alpha",
         outputDir: this.defaultOutputDir,
+      },
+      remoteLedger: {
+        monthKey: currentMonthKey(),
+        estimatedCuUsed: 0,
+        totalRuntimeSec: 0,
+        lastGpuName: "",
+        lastHealth: null,
+        lastCheckedAt: null,
+        lastShutdownAt: null,
       },
       jobs: [],
     };
@@ -587,6 +639,12 @@ export class FlowStore {
         parsed && typeof parsed.account === "object" && parsed.account ? parsed.account : {};
       const parsedAuth =
         parsed && typeof parsed.auth === "object" && parsed.auth ? parsed.auth : {};
+      const parsedLedger =
+        parsed && typeof parsed.remoteLedger === "object" && parsed.remoteLedger
+          ? parsed.remoteLedger
+          : {};
+      const curMonth = currentMonthKey();
+      const sameMonth = parsedLedger.monthKey === curMonth;
 
       return {
         auth: { ...base.auth, ...parsedAuth },
@@ -594,7 +652,23 @@ export class FlowStore {
         settings: {
           ...base.settings,
           ...parsedSettings,
+          remoteWorkerAllowedGpus: Array.isArray(parsedSettings.remoteWorkerAllowedGpus)
+            ? parsedSettings.remoteWorkerAllowedGpus.map((g) => String(g || "").trim()).filter(Boolean)
+            : base.settings.remoteWorkerAllowedGpus,
           outputDir: parsedSettings.outputDir || this.defaultOutputDir,
+        },
+        remoteLedger: {
+          ...base.remoteLedger,
+          ...parsedLedger,
+          monthKey: curMonth,
+          estimatedCuUsed:
+            sameMonth && Number.isFinite(Number(parsedLedger.estimatedCuUsed))
+              ? Math.max(0, Number(parsedLedger.estimatedCuUsed))
+              : 0,
+          totalRuntimeSec:
+            sameMonth && Number.isFinite(Number(parsedLedger.totalRuntimeSec))
+              ? Math.max(0, Number(parsedLedger.totalRuntimeSec))
+              : 0,
         },
         jobs: Array.isArray(parsed.jobs)
           ? parsed.jobs.map(normalizeJob).filter((j) => j && j.id)
@@ -629,10 +703,106 @@ export class FlowStore {
 
   getState() {
     const state = this._readState();
+    const rawToken = typeof state.settings?.remoteWorkerToken === "string"
+      ? state.settings.remoteWorkerToken
+      : "";
+    const publicSettings = { ...state.settings };
+    delete publicSettings.remoteWorkerToken;
+    publicSettings.remoteWorkerTokenSet = Boolean(rawToken);
+    publicSettings.remoteWorkerTokenMask = maskSecretToken(rawToken);
     return {
       ...state,
+      settings: publicSettings,
       dataDir: this.dataDir,
       outputDir: state.settings.outputDir || this.defaultOutputDir,
+    };
+  }
+
+  getRemoteWorkerCredentials() {
+    const state = this._readState();
+    return {
+      url: state.settings.remoteWorkerUrl || "",
+      token: state.settings.remoteWorkerToken || "",
+    };
+  }
+
+  getRemoteLedger() {
+    return this._readState().remoteLedger;
+  }
+
+  updateRemoteHealthSnapshot(health = null) {
+    const state = this._readState();
+    state.remoteLedger = {
+      ...state.remoteLedger,
+      lastHealth: health && typeof health === "object" ? { ...health } : null,
+      lastGpuName: health?.gpuName ? String(health.gpuName) : state.remoteLedger.lastGpuName || "",
+      lastCheckedAt: new Date().toISOString(),
+    };
+    this._writeState(state);
+    return state.remoteLedger;
+  }
+
+  markRemoteShutdown() {
+    const state = this._readState();
+    const prevHealth =
+      state.remoteLedger?.lastHealth && typeof state.remoteLedger.lastHealth === "object"
+        ? {
+            ...state.remoteLedger.lastHealth,
+            ok: false,
+            activeJobId: null,
+            idleRemainingSec: 0,
+          }
+        : null;
+    state.remoteLedger = {
+      ...state.remoteLedger,
+      lastHealth: prevHealth,
+      lastShutdownAt: new Date().toISOString(),
+    };
+    this._writeState(state);
+    return state.remoteLedger;
+  }
+
+  recordRemoteUsage({ gpuName = "", runtimeSec = 0 } = {}) {
+    const state = this._readState();
+    const sec = Math.max(0, Number(runtimeSec || 0));
+    const rate = getGpuCuRatePerHour(gpuName);
+    const addedCu = (sec / 3600) * rate;
+    const prevCu = Number(state.remoteLedger?.estimatedCuUsed || 0);
+    const prevSec = Number(state.remoteLedger?.totalRuntimeSec || 0);
+    state.remoteLedger = {
+      ...state.remoteLedger,
+      estimatedCuUsed: Math.round((prevCu + addedCu) * 10000) / 10000,
+      totalRuntimeSec: Math.round((prevSec + sec) * 100) / 100,
+      ...(gpuName ? { lastGpuName: String(gpuName) } : {}),
+    };
+    this._writeState(state);
+    return state.remoteLedger;
+  }
+
+  assertRemoteBudget({ gpuName = "" } = {}) {
+    const state = this._readState();
+    const allowedGpus = Array.isArray(state.settings?.remoteWorkerAllowedGpus)
+      ? state.settings.remoteWorkerAllowedGpus
+      : ["T4", "L4"];
+    if (!isGpuAllowed(gpuName, allowedGpus)) {
+      throw new FlowStoreError(
+        "GPU_MODEL_BLOCKED",
+        `当前 GPU 型号「${gpuName || "未知"}」未在允许列表 (${allowedGpus.join(", ")}) 中，已阻止提交以防止超额消耗 CU。`
+      );
+    }
+    const cap = Number(state.settings?.remoteWorkerMonthlyCuCap ?? 160);
+    const used = Number(state.remoteLedger?.estimatedCuUsed ?? 0);
+    if (Number.isFinite(cap) && used >= cap) {
+      throw new FlowStoreError(
+        "CU_CAP_EXCEEDED",
+        `本月预估 Remote GPU Compute Units 已达上限（已用 ${used.toFixed(2)} / 上限 ${cap} CU），已阻止继续运行以防产生额外费用。`
+      );
+    }
+    return {
+      ok: true,
+      gpuName,
+      estimatedCuUsed: used,
+      monthlyCuCap: cap,
     };
   }
 
@@ -769,6 +939,61 @@ export class FlowStore {
           next.maxCreditsPerJob = Math.round(mc);
         }
       }
+    }
+    if (patch.maxCreditsPerRun !== undefined) {
+      if (patch.maxCreditsPerRun === null || patch.maxCreditsPerRun === "") {
+        next.maxCreditsPerRun = null;
+      } else {
+        const mcr = Number(patch.maxCreditsPerRun);
+        if (Number.isFinite(mcr) && mcr >= 0) {
+          next.maxCreditsPerRun = Math.round(mcr);
+        }
+      }
+    }
+    if (patch.minCreditsReserve !== undefined) {
+      const mr = Number(patch.minCreditsReserve);
+      if (Number.isFinite(mr) && mr >= 0) {
+        next.minCreditsReserve = Math.round(mr);
+      }
+    }
+    if (patch.remoteWorkerUrl !== undefined) {
+      next.remoteWorkerUrl = validateRemoteWorkerUrl(patch.remoteWorkerUrl);
+    }
+    if (patch.remoteWorkerToken !== undefined && patch.remoteWorkerToken !== null) {
+      const rawTok = String(patch.remoteWorkerToken);
+      if (rawTok === "") {
+        next.remoteWorkerToken = "";
+      } else if (!rawTok.startsWith("••••")) {
+        next.remoteWorkerToken = rawTok.trim();
+      }
+    }
+    if (patch.remoteWorkerAllowedGpus !== undefined) {
+      if (Array.isArray(patch.remoteWorkerAllowedGpus)) {
+        next.remoteWorkerAllowedGpus = patch.remoteWorkerAllowedGpus
+          .map((g) => String(g || "").trim())
+          .filter(Boolean);
+      }
+    }
+    if (patch.remoteWorkerMonthlyCuCap !== undefined) {
+      const cap = Number(patch.remoteWorkerMonthlyCuCap);
+      if (Number.isFinite(cap) && cap >= 1 && cap <= 2000) {
+        next.remoteWorkerMonthlyCuCap = cap;
+      }
+    }
+    if (patch.remoteWorkerIdleTimeoutMin !== undefined) {
+      const idle = Number(patch.remoteWorkerIdleTimeoutMin);
+      if (Number.isFinite(idle) && idle >= 1 && idle <= 120) {
+        next.remoteWorkerIdleTimeoutMin = Math.round(idle);
+      }
+    }
+    if (patch.remoteWorkerMaxSessionMin !== undefined) {
+      const maxSes = Number(patch.remoteWorkerMaxSessionMin);
+      if (Number.isFinite(maxSes) && maxSes >= 5 && maxSes <= 240) {
+        next.remoteWorkerMaxSessionMin = Math.round(maxSes);
+      }
+    }
+    if (patch.remoteWorkerReleaseAfterRun !== undefined) {
+      next.remoteWorkerReleaseAfterRun = Boolean(patch.remoteWorkerReleaseAfterRun);
     }
     if (patch.autoTranslatePrompt !== undefined) {
       next.autoTranslatePrompt = Boolean(patch.autoTranslatePrompt);
@@ -1476,12 +1701,13 @@ export class FlowStore {
   readRecordedMediaPreview(input) {
     const opts =
       typeof input === "string"
-        ? { path: input, includeVideoDataUrl: false }
+        ? { path: input, includeVideoDataUrl: false, includeAudioDataUrl: false }
         : input && typeof input === "object"
           ? input
           : {};
     const filePath = opts.path;
     const includeVideoDataUrl = Boolean(opts.includeVideoDataUrl);
+    const includeAudioDataUrl = Boolean(opts.includeAudioDataUrl);
     const allowPathCheck = typeof opts.allowPathCheck === "function" ? opts.allowPathCheck : undefined;
 
     const { target, realTarget, stat } = this._assertRecordedOutput(filePath, { allowPathCheck });
@@ -1531,6 +1757,39 @@ export class FlowStore {
           previewable: false,
           dataUrl: null,
           reason: "Video larger than 8 MiB; open in side pane instead",
+        };
+      }
+      const buf = fs.readFileSync(realTarget);
+      return {
+        path: target,
+        filename,
+        mimeType,
+        size: stat.size,
+        previewable: true,
+        dataUrl: `data:${mimeType};base64,${buf.toString("base64")}`,
+      };
+    }
+
+    if (mimeType.startsWith("audio/")) {
+      if (!includeAudioDataUrl) {
+        return {
+          path: target,
+          filename,
+          mimeType,
+          size: stat.size,
+          previewable: false,
+          dataUrl: null,
+        };
+      }
+      if (stat.size > VIDEO_PREVIEW_MAX_BYTES) {
+        return {
+          path: target,
+          filename,
+          mimeType,
+          size: stat.size,
+          previewable: false,
+          dataUrl: null,
+          reason: "Audio larger than 8 MiB; open in side pane instead",
         };
       }
       const buf = fs.readFileSync(realTarget);

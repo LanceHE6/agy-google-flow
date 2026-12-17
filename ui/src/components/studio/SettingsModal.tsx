@@ -1,14 +1,30 @@
 import * as React from "react";
-import { ArrowDownToLine, Check, ChevronDown, ExternalLink, RefreshCw, X } from "lucide-react";
+import {
+  ArrowDownToLine,
+  Check,
+  ChevronDown,
+  Cpu,
+  ExternalLink,
+  Power,
+  RefreshCw,
+  ShieldCheck,
+  Trash2,
+  X,
+} from "lucide-react";
 import { cn } from "../../lib/cn";
 import { useI18n } from "../../lib/i18n";
 import { getModelsForMode } from "../../lib/studio-utils";
 import type {
+  BrowserRunMode,
   DraftSettingsState,
   ModelsState,
   PluginInfo,
   PluginUpdateResult,
+  RemoteHealthSnapshot,
+  RemoteLedgerState,
   ResolvedAlert,
+  UiLanguage,
+  UpdateChannel,
 } from "../../lib/studio-types";
 import { Dialog } from "../ui/dialog";
 import { InlineModalAlert } from "./ToastAlert";
@@ -19,13 +35,22 @@ export interface SettingsModalProps {
   modelsState: ModelsState | null;
   pluginInfo?: PluginInfo | null;
   updateResult?: PluginUpdateResult | null;
+  remoteLedger?: RemoteLedgerState | null;
+  remoteHealth?: RemoteHealthSnapshot | null;
+  remoteTestMeta?: { gpuAllowed?: boolean; cuGuardOk?: boolean; warnings?: string[] } | null;
   busySettings: boolean;
   busyUpdateCheck?: boolean;
   busyUpdateApply?: boolean;
+  busyRemoteCheck?: boolean;
+  busyRemoteShutdown?: boolean;
   activeAlert: ResolvedAlert | null;
   onDismissAlert: (alert: ResolvedAlert) => void;
   onClose: () => void;
-  onChangeField: (field: keyof DraftSettingsState, value: string) => void;
+  onChangeField: <K extends keyof DraftSettingsState>(field: K, value: DraftSettingsState[K]) => void;
+  onChangeRemoteToken?: (value: string) => void;
+  onClearRemoteToken?: () => void;
+  onTestRemoteWorker?: () => void;
+  onShutdownRemoteWorker?: () => void;
   onBrowseOutdir: () => void;
   onSave: () => void;
   onCheckUpdate?: () => void;
@@ -124,13 +149,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   modelsState,
   pluginInfo,
   updateResult,
+  remoteLedger,
+  remoteHealth,
+  remoteTestMeta,
   busySettings,
   busyUpdateCheck = false,
   busyUpdateApply = false,
+  busyRemoteCheck = false,
+  busyRemoteShutdown = false,
   activeAlert,
   onDismissAlert,
   onClose,
   onChangeField,
+  onChangeRemoteToken,
+  onClearRemoteToken,
+  onTestRemoteWorker,
+  onShutdownRemoteWorker,
   onBrowseOutdir,
   onSave,
   onCheckUpdate,
@@ -183,6 +217,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     "https://github.com/LanceHE6/agy-google-flow";
   const repoSlug = pluginInfo?.repoSlug || "LanceHE6/agy-google-flow";
   const isGitRepo = Boolean(pluginInfo?.isGitRepo ?? updateResult?.isGitRepo);
+  const effectiveRemoteHealth = remoteHealth || remoteLedger?.lastHealth || null;
+  const cuUsed = Number(remoteLedger?.estimatedCuUsed ?? 0);
+  const cuCap = Math.max(1, Number(draftSettings.remoteWorkerMonthlyCuCap || 160));
+  const cuPct = Math.max(0, Math.min(100, Math.round((cuUsed / cuCap) * 100)));
+  const totalRuntimeMin = Math.round(Number(remoteLedger?.totalRuntimeSec ?? 0) / 60);
+  const tokenIsStored =
+    Boolean(draftSettings.remoteWorkerTokenSet) && !draftSettings.remoteWorkerTokenCleared;
+  const tokenPlaceholder = tokenIsStored
+    ? t("remoteWorkerTokenSavedPlaceholder", {
+        mask: draftSettings.remoteWorkerTokenMask || "••••",
+      })
+    : t("remoteWorkerTokenPlaceholder");
 
   return (
     <Dialog
@@ -231,7 +277,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 setOpenMenu((prev) => (prev === "language" ? null : "language"))
               }
               onSelect={(val) => {
-                onChangeField("language", val);
+                onChangeField("language", val as UiLanguage);
                 setOpenMenu(null);
               }}
             />
@@ -295,7 +341,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 setOpenMenu((prev) => (prev === "browserMode" ? null : "browserMode"))
               }
               onSelect={(val) => {
-                onChangeField("browserMode", val);
+                onChangeField("browserMode", val as BrowserRunMode);
                 setOpenMenu(null);
               }}
             />
@@ -351,6 +397,246 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 setOpenMenu(null);
               }}
             />
+          </div>
+        </div>
+
+        {/* Flow Budget Guards */}
+        <div className="settings-section-divider" id="settings-flow-budget-section">
+          <div className="row" style={{ gap: 6 }}>
+            <ShieldCheck size={14} strokeWidth={1.85} aria-hidden="true" />
+            <span className="settings-section-subtitle">{t("flowBudgetSectionTitle")}</span>
+          </div>
+          <div className="param-grid">
+            <div className="field">
+              <label htmlFor="cfg-max-credits-per-run">{t("maxCreditsPerRunLabel")}</label>
+              <input
+                id="cfg-max-credits-per-run"
+                type="number"
+                min={0}
+                step={10}
+                title={t("maxCreditsPerRunHint")}
+                placeholder="150"
+                value={draftSettings.maxCreditsPerRun}
+                onChange={(e) => onChangeField("maxCreditsPerRun", e.target.value)}
+              />
+            </div>
+
+            <div className="field">
+              <label htmlFor="cfg-min-credits-reserve">{t("minCreditsReserveLabel")}</label>
+              <input
+                id="cfg-min-credits-reserve"
+                type="number"
+                min={0}
+                step={10}
+                title={t("minCreditsReserveHint")}
+                placeholder="50"
+                value={draftSettings.minCreditsReserve}
+                onChange={(e) => onChangeField("minCreditsReserve", e.target.value)}
+              />
+            </div>
+          </div>
+        </div>
+
+        {/* Remote GPU Worker Section */}
+        <div className="settings-update-card" id="settings-remote-worker-section">
+          <div className="settings-update-head">
+            <div className="settings-update-meta">
+              <Cpu size={14} strokeWidth={1.85} aria-hidden="true" />
+              <span className="settings-update-title">{t("remoteWorkerSectionTitle")}</span>
+              {effectiveRemoteHealth?.ok ? (
+                <span className="badge badge-ok">{t("remoteWorkerOnline")}</span>
+              ) : (
+                <span className="badge badge-muted">{t("remoteWorkerOffline")}</span>
+              )}
+            </div>
+            <div className="settings-update-actions">
+              {onTestRemoteWorker ? (
+                <button
+                  className="btn btn-xs btn-tinted"
+                  id="btn-test-remote-worker"
+                  type="button"
+                  disabled={busyRemoteCheck || busyRemoteShutdown || !draftSettings.remoteWorkerUrl.trim()}
+                  onClick={onTestRemoteWorker}
+                >
+                  <RefreshCw
+                    size={12}
+                    strokeWidth={1.75}
+                    className={busyRemoteCheck ? "is-spinning" : undefined}
+                    aria-hidden="true"
+                  />
+                  <span>
+                    {busyRemoteCheck ? t("remoteWorkerTesting") : t("remoteWorkerTestBtn")}
+                  </span>
+                </button>
+              ) : null}
+              {onShutdownRemoteWorker ? (
+                <button
+                  className="btn btn-xs btn-danger"
+                  id="btn-shutdown-remote-worker"
+                  type="button"
+                  disabled={busyRemoteShutdown || busyRemoteCheck || !draftSettings.remoteWorkerUrl.trim()}
+                  onClick={onShutdownRemoteWorker}
+                >
+                  <Power size={12} strokeWidth={1.75} aria-hidden="true" />
+                  <span>
+                    {busyRemoteShutdown
+                      ? t("remoteWorkerShuttingDown")
+                      : t("remoteWorkerShutdownBtn")}
+                  </span>
+                </button>
+              ) : null}
+            </div>
+          </div>
+
+          <div className="param-grid" style={{ marginTop: 4 }}>
+            <div className="field param-span-2">
+              <label htmlFor="cfg-remote-worker-url">{t("remoteWorkerUrlLabel")}</label>
+              <input
+                id="cfg-remote-worker-url"
+                type="text"
+                placeholder={t("remoteWorkerUrlPlaceholder")}
+                value={draftSettings.remoteWorkerUrl}
+                onChange={(e) => onChangeField("remoteWorkerUrl", e.target.value)}
+              />
+            </div>
+
+            <div className="field param-span-2">
+              <label htmlFor="cfg-remote-worker-token">{t("remoteWorkerTokenLabel")}</label>
+              <div className="ref-input-row">
+                <input
+                  id="cfg-remote-worker-token"
+                  type="password"
+                  autoComplete="new-password"
+                  placeholder={tokenPlaceholder}
+                  value={draftSettings.remoteWorkerToken}
+                  onChange={(e) => {
+                    if (onChangeRemoteToken) {
+                      onChangeRemoteToken(e.target.value);
+                    } else {
+                      onChangeField("remoteWorkerToken", e.target.value);
+                      onChangeField("remoteWorkerTokenDirty", true);
+                    }
+                  }}
+                />
+                {tokenIsStored && onClearRemoteToken ? (
+                  <button
+                    className="btn btn-xs btn-danger"
+                    id="btn-clear-remote-token"
+                    type="button"
+                    onClick={onClearRemoteToken}
+                  >
+                    <Trash2 size={11} strokeWidth={1.85} aria-hidden="true" />
+                    <span>{t("remoteWorkerClearToken")}</span>
+                  </button>
+                ) : null}
+              </div>
+            </div>
+
+            <div className="field">
+              <label htmlFor="cfg-remote-allowed-gpus">{t("remoteWorkerAllowedGpusLabel")}</label>
+              <input
+                id="cfg-remote-allowed-gpus"
+                type="text"
+                placeholder={t("remoteWorkerAllowedGpusPlaceholder")}
+                value={draftSettings.remoteWorkerAllowedGpus}
+                onChange={(e) => onChangeField("remoteWorkerAllowedGpus", e.target.value)}
+              />
+            </div>
+
+            <div className="field">
+              <label htmlFor="cfg-remote-cu-cap">{t("remoteWorkerCuCapLabel")}</label>
+              <input
+                id="cfg-remote-cu-cap"
+                type="number"
+                min={1}
+                max={2000}
+                step={10}
+                value={draftSettings.remoteWorkerMonthlyCuCap}
+                onChange={(e) => onChangeField("remoteWorkerMonthlyCuCap", e.target.value)}
+              />
+            </div>
+
+            <div className="field">
+              <label htmlFor="cfg-remote-idle-timeout">{t("remoteWorkerIdleTimeoutLabel")}</label>
+              <input
+                id="cfg-remote-idle-timeout"
+                type="number"
+                min={1}
+                max={120}
+                step={1}
+                value={draftSettings.remoteWorkerIdleTimeoutMin}
+                onChange={(e) => onChangeField("remoteWorkerIdleTimeoutMin", e.target.value)}
+              />
+            </div>
+
+            <div className="field">
+              <label htmlFor="cfg-remote-max-session">{t("remoteWorkerMaxSessionLabel")}</label>
+              <input
+                id="cfg-remote-max-session"
+                type="number"
+                min={5}
+                max={240}
+                step={5}
+                value={draftSettings.remoteWorkerMaxSessionMin}
+                onChange={(e) => onChangeField("remoteWorkerMaxSessionMin", e.target.value)}
+              />
+            </div>
+
+            <div className="field param-span-2">
+              <label className="wf-checkbox-row" htmlFor="cfg-remote-release-after-run">
+                <input
+                  id="cfg-remote-release-after-run"
+                  type="checkbox"
+                  checked={Boolean(draftSettings.remoteWorkerReleaseAfterRun)}
+                  onChange={(e) =>
+                    onChangeField("remoteWorkerReleaseAfterRun", e.target.checked)
+                  }
+                />
+                <span>{t("remoteWorkerReleaseAfterRunLabel")}</span>
+              </label>
+            </div>
+          </div>
+
+          <div className="settings-remote-health" id="settings-remote-health-summary">
+            <div className="settings-remote-health-row">
+              <span className="tabular-nums">
+                {t("remoteWorkerCuUsage", {
+                  used: cuUsed.toFixed(2),
+                  cap: cuCap,
+                  min: totalRuntimeMin,
+                })}
+              </span>
+              <span className="tabular-nums">{cuPct}%</span>
+            </div>
+            <div className="settings-cu-track" aria-hidden="true">
+              <div
+                className={cn(
+                  "settings-cu-fill",
+                  cuPct >= 100 ? "is-err" : cuPct >= 80 ? "is-warn" : ""
+                )}
+                style={{ width: `${cuPct}%` }}
+              />
+            </div>
+            {effectiveRemoteHealth?.ok ? (
+              <div className="muted-text tabular-nums">
+                {t("remoteWorkerGpuInfo", {
+                  gpu: effectiveRemoteHealth.gpuName || "GPU",
+                  free: Number(effectiveRemoteHealth.vramFreeGb ?? 0).toFixed(1),
+                  total: Number(effectiveRemoteHealth.vramTotalGb ?? 0).toFixed(1),
+                  idle: Math.max(
+                    0,
+                    Math.round((Number(effectiveRemoteHealth.idleRemainingSec ?? 0)) / 60)
+                  ),
+                })}
+              </div>
+            ) : null}
+            {typeof effectiveRemoteHealth?.vramTotalGb === "number" &&
+            effectiveRemoteHealth.vramTotalGb < 20 ? (
+              <div className="wf-node-warn-banner">{t("remoteWorkerVramWarn")}</div>
+            ) : null}
+            {remoteTestMeta?.warnings?.length ? (
+              <div className="wf-node-warn-banner">{remoteTestMeta.warnings.join(" ")}</div>
+            ) : null}
           </div>
         </div>
 
@@ -414,7 +700,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   setOpenMenu((prev) => (prev === "updateChannel" ? null : "updateChannel"))
                 }
                 onSelect={(val) => {
-                  onChangeField("updateChannel", val);
+                  onChangeField("updateChannel", val as UpdateChannel);
                   setOpenMenu(null);
                 }}
               />

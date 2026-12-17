@@ -129,6 +129,8 @@ export const DEFAULT_STUDIO_STATE: StudioState = {
     defaultResolution: "720p",
     defaultCount: 1,
     maxCreditsPerJob: null,
+    maxCreditsPerRun: 150,
+    minCreditsReserve: 50,
     autoTranslatePrompt: true,
     language: "zh-CN",
     browserMode: "headless",
@@ -136,6 +138,23 @@ export const DEFAULT_STUDIO_STATE: StudioState = {
     updateChannel: "stable",
     previewBranch: "alpha",
     outputDir: "",
+    remoteWorkerUrl: "",
+    remoteWorkerTokenSet: false,
+    remoteWorkerTokenMask: "",
+    remoteWorkerAllowedGpus: ["T4", "L4"],
+    remoteWorkerMonthlyCuCap: 160,
+    remoteWorkerIdleTimeoutMin: 15,
+    remoteWorkerMaxSessionMin: 60,
+    remoteWorkerReleaseAfterRun: false,
+  },
+  remoteLedger: {
+    monthKey: "",
+    estimatedCuUsed: 0,
+    totalRuntimeSec: 0,
+    lastGpuName: "",
+    lastHealth: null,
+    lastCheckedAt: null,
+    lastShutdownAt: null,
   },
   jobs: [],
   models: null,
@@ -238,14 +257,14 @@ export function jobBadgeInfo(status?: string): {
 export function isSafeDataUrl(url: unknown): url is string {
   return (
     typeof url === "string" &&
-    /^data:(?:image|video)\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+$/i.test(url)
+    /^data:(?:image|video|audio)\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+$/i.test(url)
   );
 }
 
 export function isSafeLocalStreamUrl(url: unknown): url is string {
   return (
     typeof url === "string" &&
-    /^http:\/\/127\.0\.0\.1:\d{1,5}\/media\?[A-Za-z0-9%._~&=-]+$/.test(url)
+    /^http:\/\/127\.0\.0\.1:\d{1,5}\/media\?[A-Za-z0-9%._~&=+-]+$/.test(url)
   );
 }
 
@@ -256,6 +275,13 @@ export function resolveVideoPosterSrc(entry?: MediaPreviewEntry | null): string 
 }
 
 export function resolvePlayableVideoSrc(entry?: MediaPreviewEntry | null): string | null {
+  if (!entry) return null;
+  if (isSafeLocalStreamUrl(entry.streamUrl)) return entry.streamUrl;
+  if (entry.previewable && isSafeDataUrl(entry.dataUrl)) return entry.dataUrl;
+  return null;
+}
+
+export function resolvePlayableAudioSrc(entry?: MediaPreviewEntry | null): string | null {
   if (!entry) return null;
   if (isSafeLocalStreamUrl(entry.streamUrl)) return entry.streamUrl;
   if (entry.previewable && isSafeDataUrl(entry.dataUrl)) return entry.dataUrl;

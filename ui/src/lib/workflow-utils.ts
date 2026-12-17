@@ -20,6 +20,7 @@ export const PORT_COLORS: Record<HandlePortType, string> = {
   image: "#10b981",
   images: "#8b5cf6",
   video: "#f59e0b",
+  audio: "#ec4899",
   media: "#8b5cf6",
 };
 
@@ -28,6 +29,7 @@ export const PORT_CSS_VARS: Record<HandlePortType, string> = {
   image: "var(--port-image)",
   images: "var(--port-images)",
   video: "var(--port-video)",
+  audio: "var(--port-audio)",
   media: "var(--port-media)",
 };
 
@@ -124,8 +126,51 @@ const STATIC_PORT_SPECS: Record<Exclude<WorkflowNodeType, "template" | "video_co
     outputs: [{ id: "frame", type: "image" }],
   },
   output: {
-    inputs: [{ id: "media", type: "media", accepts: ["image", "images", "video"], multiple: false }],
+    inputs: [
+      { id: "media", type: "media", accepts: ["image", "images", "video", "audio"], multiple: false },
+    ],
     outputs: [],
+  },
+  bgm_gen: {
+    inputs: [{ id: "prompt", type: "text", accepts: ["text"], multiple: false }],
+    outputs: [{ id: "audio", type: "audio" }],
+  },
+  video_upscale: {
+    inputs: [{ id: "video", type: "video", accepts: ["video"], multiple: false }],
+    outputs: [{ id: "video", type: "video" }],
+  },
+  video_input: {
+    inputs: [],
+    outputs: [{ id: "video", type: "video" }],
+  },
+  motion_transfer: {
+    inputs: [
+      { id: "character", type: "image", accepts: ["image", "images"], multiple: false },
+      { id: "drivingVideo", type: "video", accepts: ["video"], multiple: false },
+    ],
+    outputs: [{ id: "video", type: "video" }],
+  },
+  sfx_gen: {
+    inputs: [
+      { id: "video", type: "video", accepts: ["video"], multiple: false },
+      { id: "prompt", type: "text", accepts: ["text"], multiple: false },
+    ],
+    outputs: [{ id: "audio", type: "audio" }],
+  },
+  tts_lipsync: {
+    inputs: [
+      { id: "video", type: "video", accepts: ["video"], multiple: false },
+      { id: "script", type: "text", accepts: ["text"], multiple: false },
+      { id: "refAudio", type: "audio", accepts: ["audio"], multiple: false },
+    ],
+    outputs: [{ id: "video", type: "video" }],
+  },
+  video_matting: {
+    inputs: [{ id: "video", type: "video", accepts: ["video"], multiple: false }],
+    outputs: [
+      { id: "video", type: "video" },
+      { id: "mask", type: "video" },
+    ],
   },
 };
 
@@ -174,12 +219,15 @@ export function getNodePortSpec(
     const cfg = (node.data?.config || {}) as Partial<VideoConcatNodeConfig>;
     const slots = normalizeVideoConcatSlots(cfg.slots);
     return {
-      inputs: slots.map((slotId) => ({
-        id: slotId,
-        type: "video",
-        accepts: ["video"],
-        multiple: false,
-      })),
+      inputs: [
+        ...slots.map((slotId) => ({
+          id: slotId,
+          type: "video" as const,
+          accepts: ["video" as const],
+          multiple: false,
+        })),
+        { id: "bgm", type: "audio", accepts: ["audio"], multiple: false },
+      ],
       outputs: [{ id: "video", type: "video" }],
     };
   }
@@ -339,6 +387,56 @@ export function getDefaultNodeConfig(type: WorkflowNodeType): WorkflowNodeConfig
       };
     case "output":
       return { label: "" };
+    case "bgm_gen":
+      return {
+        prompt: "",
+        durationSec: 15,
+        instrumental: true,
+        tags: "",
+        seed: null,
+      };
+    case "video_upscale":
+      return {
+        scale: 2,
+        targetFps: "60",
+        denoise: 0.3,
+      };
+    case "video_input":
+      return {
+        videoPath: "",
+        precompress: true,
+        targetResolution: "480p",
+        maxFps: 24,
+      };
+    case "motion_transfer":
+      return {
+        mode: "move",
+        resolution: "480p",
+        steps: 20,
+        precompress: true,
+        seed: null,
+      };
+    case "sfx_gen":
+      return {
+        prompt: "",
+        alignment: "frame_sync",
+        durationSec: null,
+        seed: null,
+      };
+    case "tts_lipsync":
+      return {
+        text: "",
+        voicePreset: "default",
+        refAudioPath: "",
+        speed: 1.0,
+        seed: null,
+      };
+    case "video_matting":
+      return {
+        mode: "matting",
+        backgroundColor: "green",
+        refineEdges: true,
+      };
   }
 }
 
@@ -354,6 +452,13 @@ export function getDefaultNodeLabel(type: WorkflowNodeType, lang: "zh-CN" | "en"
     frame_extract: "视频截帧",
     video_concat: "视频拼接",
     output: "结果预览",
+    bgm_gen: "AI 配乐 (Remote)",
+    video_upscale: "超分补帧 (Remote)",
+    video_input: "本地视频输入",
+    motion_transfer: "动作复刻 (Remote)",
+    sfx_gen: "视频配音/音效 (Remote)",
+    tts_lipsync: "配音口型同步 (Remote)",
+    video_matting: "视频抠像 (Remote)",
   };
   const en: Record<WorkflowNodeType, string> = {
     prompt: "Prompt",
@@ -366,6 +471,13 @@ export function getDefaultNodeLabel(type: WorkflowNodeType, lang: "zh-CN" | "en"
     frame_extract: "Frame Extract",
     video_concat: "Video Concat",
     output: "Output",
+    bgm_gen: "BGM Gen (Remote)",
+    video_upscale: "Upscale/60fps (Remote)",
+    video_input: "Video Input",
+    motion_transfer: "Motion Transfer (Remote)",
+    sfx_gen: "Video SFX (Remote)",
+    tts_lipsync: "TTS Lip-Sync (Remote)",
+    video_matting: "Video Matting (Remote)",
   };
   return lang === "en" ? en[type] : zh[type];
 }
@@ -385,6 +497,13 @@ export function generateUniqueNodeId(
     frame_extract: "frame",
     video_concat: "concat",
     output: "out",
+    bgm_gen: "bgm",
+    video_upscale: "upscale",
+    video_input: "vin",
+    motion_transfer: "motionx",
+    sfx_gen: "sfx",
+    tts_lipsync: "lip",
+    video_matting: "matte",
   };
   const prefix = prefixMap[type] || "node";
   const used = new Set(existingNodes.map((n) => n.id));
@@ -528,13 +647,18 @@ export function sanitizeWorkflowFilename(name: string): string {
 }
 
 export function isVideoPath(filePath: string): boolean {
-  return /\.(mp4|webm|mov|m4v|mkv)$/i.test(String(filePath || ""));
+  return /\.(mp4|webm|mov|m4v|mkv|avi)$/i.test(String(filePath || ""));
+}
+
+export function isAudioPath(filePath: string): boolean {
+  return /\.(mp3|wav|m4a|aac|ogg|flac|opus)$/i.test(String(filePath || ""));
 }
 
 const DEFAULT_RUNTIME: WorkflowRuntimeContextValue = {
   activeRun: null,
   previewCache: {},
   modelsState: null,
+  remoteHealth: null,
   isPreset: false,
   busyRun: false,
   busyUpload: false,
@@ -545,6 +669,7 @@ const DEFAULT_RUNTIME: WorkflowRuntimeContextValue = {
   onRunFromNode: () => {},
   onResumePicker: () => {},
   onUploadMediaToNode: () => {},
+  onBrowseVideoFile: () => {},
   onOpenGalleryPicker: () => {},
   onOpenLightbox: () => {},
   onSaveMediaCopy: () => {},

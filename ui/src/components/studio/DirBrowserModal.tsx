@@ -1,5 +1,5 @@
 import * as React from "react";
-import { Folder, HardDrive, X } from "lucide-react";
+import { FileVideo, Folder, HardDrive, X } from "lucide-react";
 import { cn } from "../../lib/cn";
 import { useI18n } from "../../lib/i18n";
 import { buildDirBreadcrumbs } from "../../lib/studio-utils";
@@ -10,15 +10,27 @@ export interface DirBrowserModalProps {
   dirBrowser: DirBrowserState;
   onClose: () => void;
   onNavigate: (targetPath: string) => void;
+  onSelectFile?: (filePath: string) => void;
+  onConfirmFile?: (filePath: string) => void;
   onCreateFolder: (name: string) => void;
   onChangeNewFolderName: (name: string) => void;
   onConfirm: () => void;
+}
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "";
+  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${bytes} B`;
 }
 
 export const DirBrowserModal: React.FC<DirBrowserModalProps> = ({
   dirBrowser,
   onClose,
   onNavigate,
+  onSelectFile,
+  onConfirmFile,
   onCreateFolder,
   onChangeNewFolderName,
   onConfirm,
@@ -37,10 +49,15 @@ export const DirBrowserModal: React.FC<DirBrowserModalProps> = ({
     }
   }, [dirBrowser.open, dirBrowser.currentPath]);
 
+  const isVideoFileMode = dirBrowser.mode === "videoFile";
+  const files = Array.isArray(dirBrowser.files) ? dirBrowser.files : [];
+
   const title =
     dirBrowser.mode === "download"
       ? `${t("selectDownloadDir")}${dirBrowser.downloadPaths.length > 1 ? ` (${dirBrowser.downloadPaths.length})` : ""}`
-      : t("selectOutputDir");
+      : isVideoFileMode
+        ? t("selectVideoFile")
+        : t("selectOutputDir");
 
   const handleCreateSubmit = () => {
     const name = dirBrowser.newFolderName.trim();
@@ -154,35 +171,70 @@ export const DirBrowserModal: React.FC<DirBrowserModalProps> = ({
             <div className="muted-text" style={{ padding: 12, textAlign: "center" }}>
               {t("readingDir")}
             </div>
-          ) : dirBrowser.directories.length === 0 ? (
+          ) : dirBrowser.directories.length === 0 && (!isVideoFileMode || files.length === 0) ? (
             <div className="muted-text" style={{ padding: 12, textAlign: "center" }}>
-              {t("noSubfolders")}
+              {isVideoFileMode ? t("noVideoFiles") : t("noSubfolders")}
             </div>
           ) : (
-            dirBrowser.directories.map((d) => {
-              const isDriveItem = /^[A-Za-z]:\\?$/.test(d.name);
-              return (
-                <button
-                  key={d.path}
-                  className="dir-item"
-                  data-dir-nav={d.path}
-                  type="button"
-                  disabled={dirBrowser.loading}
-                  onClick={() => onNavigate(d.path)}
-                >
-                  {isDriveItem ? (
-                    <HardDrive size={15} strokeWidth={1.75} aria-hidden="true" />
-                  ) : (
-                    <Folder size={15} strokeWidth={1.75} aria-hidden="true" />
-                  )}
-                  <span className="dir-item-name">{d.name}</span>
-                </button>
-              );
-            })
+            <>
+              {dirBrowser.directories.map((d) => {
+                const isDriveItem = /^[A-Za-z]:\\?$/.test(d.name);
+                return (
+                  <button
+                    key={d.path}
+                    className="dir-item"
+                    data-dir-nav={d.path}
+                    type="button"
+                    disabled={dirBrowser.loading}
+                    onClick={() => onNavigate(d.path)}
+                  >
+                    {isDriveItem ? (
+                      <HardDrive size={15} strokeWidth={1.75} aria-hidden="true" />
+                    ) : (
+                      <Folder size={15} strokeWidth={1.75} aria-hidden="true" />
+                    )}
+                    <span className="dir-item-name">{d.name}</span>
+                  </button>
+                );
+              })}
+
+              {isVideoFileMode && files.length > 0 ? (
+                <>
+                  <div className="dir-section-divider">{t("videoFilesDivider")}</div>
+                  {files.map((f) => {
+                    const isSelected = dirBrowser.selectedFilePath === f.path;
+                    return (
+                      <button
+                        key={f.path}
+                        className={cn("dir-item", isSelected && "is-selected")}
+                        data-dir-file={f.path}
+                        type="button"
+                        disabled={dirBrowser.loading}
+                        onClick={() => onSelectFile?.(f.path)}
+                        onDoubleClick={() => {
+                          if (onConfirmFile) {
+                            onConfirmFile(f.path);
+                          } else {
+                            onSelectFile?.(f.path);
+                            onConfirm();
+                          }
+                        }}
+                      >
+                        <FileVideo size={15} strokeWidth={1.75} aria-hidden="true" />
+                        <span className="dir-item-name">{f.name}</span>
+                        {f.size > 0 ? (
+                          <span className="dir-item-meta">{formatBytes(f.size)}</span>
+                        ) : null}
+                      </button>
+                    );
+                  })}
+                </>
+              ) : null}
+            </>
           )}
         </div>
 
-        {!isDrivesRoot ? (
+        {!isDrivesRoot && !isVideoFileMode ? (
           <div className="ref-input-row">
             <input
               id="dir-new-folder-input"
@@ -214,17 +266,28 @@ export const DirBrowserModal: React.FC<DirBrowserModalProps> = ({
         <span className="muted-text">
           {dirBrowser.mode === "download"
             ? t("downloadDirHint")
-            : t("outputDirHint")}
+            : isVideoFileMode
+              ? t("videoFileHint")
+              : t("outputDirHint")}
         </span>
         <div className="row">
           <button
             className="btn btn-primary btn-sm"
             id="btn-dir-confirm"
             type="button"
-            disabled={!dirBrowser.currentPath || isDrivesRoot || dirBrowser.loading}
+            disabled={
+              dirBrowser.loading ||
+              (isVideoFileMode
+                ? !dirBrowser.selectedFilePath
+                : !dirBrowser.currentPath || isDrivesRoot)
+            }
             onClick={onConfirm}
           >
-            {dirBrowser.mode === "download" ? t("downloadToDir") : t("selectThisDir")}
+            {dirBrowser.mode === "download"
+              ? t("downloadToDir")
+              : isVideoFileMode
+                ? t("selectThisFile")
+                : t("selectThisDir")}
           </button>
         </div>
       </div>

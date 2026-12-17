@@ -7,13 +7,14 @@ import {
   VIDEO_MODELS,
 } from "./store.mjs";
 
-export const PORT_TYPES = /** @type {const} */ (["text", "image", "images", "video"]);
+export const PORT_TYPES = /** @type {const} */ (["text", "image", "images", "video", "audio"]);
 
 export const PORT_COLORS = Object.freeze({
   text: "#3b82f6",
   image: "#10b981",
   images: "#8b5cf6",
   video: "#f59e0b",
+  audio: "#ec4899",
   media: "#8b5cf6",
 });
 
@@ -22,11 +23,18 @@ export const NODE_TYPES = /** @type {const} */ ([
   "template",
   "motion_script",
   "media",
+  "video_input",
   "image_gen",
   "video_gen",
   "picker",
   "frame_extract",
   "video_concat",
+  "bgm_gen",
+  "video_upscale",
+  "motion_transfer",
+  "sfx_gen",
+  "tts_lipsync",
+  "video_matting",
   "output",
 ]);
 
@@ -333,6 +341,108 @@ export const VideoConcatConfigSchema = z
     bgmFadeOut: Math.round(cfg.bgmFadeOut * 10) / 10,
   }));
 
+export const VideoInputConfigSchema = z
+  .object({
+    videoPath: z.string().default(""),
+    precompress: z.boolean().default(true),
+    targetResolution: z.enum(["480p", "720p", "original"]).default("480p"),
+    maxFps: z.number().int().min(12).max(60).default(24),
+    placeholderFilename: z.string().optional(),
+  })
+  .default({
+    videoPath: "",
+    precompress: true,
+    targetResolution: "480p",
+    maxFps: 24,
+  });
+
+export const BgmGenConfigSchema = z
+  .object({
+    prompt: z.string().default(""),
+    durationSec: z.number().min(5).max(180).default(15),
+    instrumental: z.boolean().default(true),
+    tags: z.string().default(""),
+    seed: z.number().int().nullable().default(null),
+  })
+  .default({
+    prompt: "",
+    durationSec: 15,
+    instrumental: true,
+    tags: "",
+    seed: null,
+  });
+
+export const VideoUpscaleConfigSchema = z
+  .object({
+    scale: z.union([z.literal(2), z.literal(4)]).default(2),
+    targetFps: z.enum(["keep", "60"]).default("60"),
+    denoise: z.number().min(0).max(1).default(0.3),
+  })
+  .default({
+    scale: 2,
+    targetFps: "60",
+    denoise: 0.3,
+  });
+
+export const MotionTransferConfigSchema = z
+  .object({
+    mode: z.enum(["move", "mix"]).default("move"),
+    resolution: z.enum(["480p", "720p"]).default("480p"),
+    steps: z.number().int().min(4).max(50).default(20),
+    precompress: z.boolean().default(true),
+    seed: z.number().int().nullable().default(null),
+  })
+  .default({
+    mode: "move",
+    resolution: "480p",
+    steps: 20,
+    precompress: true,
+    seed: null,
+  });
+
+export const SfxGenConfigSchema = z
+  .object({
+    prompt: z.string().default(""),
+    alignment: z.enum(["frame_sync", "ambient"]).default("frame_sync"),
+    durationSec: z.number().min(1).max(180).nullable().default(null),
+    seed: z.number().int().nullable().default(null),
+  })
+  .default({
+    prompt: "",
+    alignment: "frame_sync",
+    durationSec: null,
+    seed: null,
+  });
+
+export const TtsLipsyncConfigSchema = z
+  .object({
+    text: z.string().default(""),
+    voicePreset: z.string().default("default"),
+    refAudioPath: z.string().default(""),
+    refAudioPlaceholderFilename: z.string().optional(),
+    speed: z.number().min(0.5).max(2.0).default(1.0),
+    seed: z.number().int().nullable().default(null),
+  })
+  .default({
+    text: "",
+    voicePreset: "default",
+    refAudioPath: "",
+    speed: 1.0,
+    seed: null,
+  });
+
+export const VideoMattingConfigSchema = z
+  .object({
+    mode: z.enum(["matting", "pose"]).default("matting"),
+    backgroundColor: z.enum(["transparent", "green", "black", "white"]).default("green"),
+    refineEdges: z.boolean().default(true),
+  })
+  .default({
+    mode: "matting",
+    backgroundColor: "green",
+    refineEdges: true,
+  });
+
 export const OutputConfigSchema = z
   .object({
     label: z.string().default(""),
@@ -365,11 +475,18 @@ export const WorkflowNodeSchema = z.discriminatedUnion("type", [
   makeNodeSchema("template", TemplateConfigSchema),
   makeNodeSchema("motion_script", MotionScriptConfigSchema),
   makeNodeSchema("media", MediaConfigSchema),
+  makeNodeSchema("video_input", VideoInputConfigSchema),
   makeNodeSchema("image_gen", ImageGenConfigSchema),
   makeNodeSchema("video_gen", VideoGenConfigSchema),
   makeNodeSchema("picker", PickerConfigSchema),
   makeNodeSchema("frame_extract", FrameExtractConfigSchema),
   makeNodeSchema("video_concat", VideoConcatConfigSchema),
+  makeNodeSchema("bgm_gen", BgmGenConfigSchema),
+  makeNodeSchema("video_upscale", VideoUpscaleConfigSchema),
+  makeNodeSchema("motion_transfer", MotionTransferConfigSchema),
+  makeNodeSchema("sfx_gen", SfxGenConfigSchema),
+  makeNodeSchema("tts_lipsync", TtsLipsyncConfigSchema),
+  makeNodeSchema("video_matting", VideoMattingConfigSchema),
   makeNodeSchema("output", OutputConfigSchema),
 ]);
 
@@ -425,6 +542,8 @@ export const WorkflowNodeRunStateSchema = z.object({
   fingerprint: z.string().default(""),
   confirmedSelection: ConfirmedSelectionSchema.optional(),
   jobId: z.string().optional(),
+  progress: z.number().min(0).max(100).optional(),
+  progressMessage: z.string().optional(),
   outputs: z.record(z.unknown()).default({}),
   error: z.string().optional(),
   errorCode: z.string().optional(),
@@ -495,8 +614,51 @@ const STATIC_PORT_SPECS = Object.freeze({
     inputs: [{ id: "video", type: "video", accepts: ["video"], multiple: false }],
     outputs: [{ id: "frame", type: "image" }],
   },
+  video_input: {
+    inputs: [],
+    outputs: [{ id: "video", type: "video" }],
+  },
+  bgm_gen: {
+    inputs: [{ id: "prompt", type: "text", accepts: ["text"], multiple: false }],
+    outputs: [{ id: "audio", type: "audio" }],
+  },
+  video_upscale: {
+    inputs: [{ id: "video", type: "video", accepts: ["video"], multiple: false }],
+    outputs: [{ id: "video", type: "video" }],
+  },
+  motion_transfer: {
+    inputs: [
+      { id: "character", type: "image", accepts: ["image", "images"], multiple: false },
+      { id: "drivingVideo", type: "video", accepts: ["video"], multiple: false },
+    ],
+    outputs: [{ id: "video", type: "video" }],
+  },
+  sfx_gen: {
+    inputs: [
+      { id: "video", type: "video", accepts: ["video"], multiple: false },
+      { id: "prompt", type: "text", accepts: ["text"], multiple: false },
+    ],
+    outputs: [{ id: "audio", type: "audio" }],
+  },
+  tts_lipsync: {
+    inputs: [
+      { id: "video", type: "video", accepts: ["video"], multiple: false },
+      { id: "script", type: "text", accepts: ["text"], multiple: false },
+      { id: "refAudio", type: "audio", accepts: ["audio"], multiple: false },
+    ],
+    outputs: [{ id: "video", type: "video" }],
+  },
+  video_matting: {
+    inputs: [{ id: "video", type: "video", accepts: ["video"], multiple: false }],
+    outputs: [
+      { id: "video", type: "video" },
+      { id: "mask", type: "video" },
+    ],
+  },
   output: {
-    inputs: [{ id: "media", type: "media", accepts: ["image", "images", "video"], multiple: false }],
+    inputs: [
+      { id: "media", type: "media", accepts: ["image", "images", "video", "audio"], multiple: false },
+    ],
     outputs: [],
   },
 });
@@ -522,12 +684,20 @@ export function getNodePortSpec(node) {
     const cfg = node.data?.config || {};
     const slots = normalizeVideoConcatSlots(cfg.slots);
     return {
-      inputs: slots.map((slotId) => ({
-        id: slotId,
-        type: "video",
-        accepts: ["video"],
-        multiple: false,
-      })),
+      inputs: [
+        ...slots.map((slotId) => ({
+          id: slotId,
+          type: "video",
+          accepts: ["video"],
+          multiple: false,
+        })),
+        {
+          id: "bgm",
+          type: "audio",
+          accepts: ["audio"],
+          multiple: false,
+        },
+      ],
       outputs: [{ id: "video", type: "video" }],
     };
   }
@@ -575,8 +745,34 @@ export function projectSanitizedWorkflowForExport(workflow, exportedAt = new Dat
         delete cfg.bgmPlaceholderFilename;
       }
       cleanConfig = cfg;
+    } else if (node.type === "video_input") {
+      const cfg = structuredClone(node.data.config);
+      const videoName = extractCrossPlatformBasename(cfg.videoPath || cfg.placeholderFilename || "");
+      cfg.videoPath = "";
+      if (videoName) {
+        cfg.placeholderFilename = videoName;
+      } else {
+        delete cfg.placeholderFilename;
+      }
+      cleanConfig = cfg;
+    } else if (node.type === "tts_lipsync") {
+      const cfg = structuredClone(node.data.config);
+      const refAudioName = extractCrossPlatformBasename(
+        cfg.refAudioPath || cfg.refAudioPlaceholderFilename || ""
+      );
+      cfg.refAudioPath = "";
+      if (refAudioName) {
+        cfg.refAudioPlaceholderFilename = refAudioName;
+      } else {
+        delete cfg.refAudioPlaceholderFilename;
+      }
+      cleanConfig = cfg;
     } else {
       cleanConfig = structuredClone(node.data.config);
+    }
+    if (cleanConfig && typeof cleanConfig === "object") {
+      delete cleanConfig.remoteWorkerUrl;
+      delete cleanConfig.remoteWorkerToken;
     }
     return {
       id: node.id,

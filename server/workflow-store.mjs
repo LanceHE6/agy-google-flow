@@ -2,7 +2,11 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { ZodError } from "zod";
-import { FlowStoreError, SUPPORTED_MEDIA_INPUT_EXTS } from "./store.mjs";
+import {
+  FlowStoreError,
+  SUPPORTED_AUDIO_INPUT_EXTS,
+  SUPPORTED_MEDIA_INPUT_EXTS,
+} from "./store.mjs";
 import {
   WorkflowDefinitionSchema,
   WorkflowExportSchema,
@@ -15,6 +19,7 @@ import { getPresetById, isPresetId, listPresets } from "./workflow-presets.mjs";
 
 const MAX_RUNS_HISTORY = 50;
 const INTERRUPTED_RUN_ERROR = "进程重启导致工作流中断";
+const SUPPORTED_REMOTE_VIDEO_EXTS = new Set([".mp4", ".webm", ".mov", ".m4v", ".mkv"]);
 
 function formatZodError(err) {
   if (err instanceof ZodError) {
@@ -71,12 +76,16 @@ export class FlowWorkflowStore {
     this.uploadsDir = path.join(this.dataDir, "uploads");
     this.workflowFramesDir = path.join(this.dataDir, "workflow-frames");
     this.workflowVideosDir = path.join(this.dataDir, "workflow-videos");
+    this.workflowRemoteDir = path.join(this.dataDir, "workflow-remote");
+    this.workflowPrecompressedDir = path.join(this.workflowRemoteDir, "precompressed");
     this._workflowsRevision = 0;
     this._runsRevision = 0;
     fs.mkdirSync(this.dataDir, { recursive: true });
     fs.mkdirSync(this.uploadsDir, { recursive: true });
     fs.mkdirSync(this.workflowFramesDir, { recursive: true });
     fs.mkdirSync(this.workflowVideosDir, { recursive: true });
+    fs.mkdirSync(this.workflowRemoteDir, { recursive: true });
+    fs.mkdirSync(this.workflowPrecompressedDir, { recursive: true });
     this._ensureFiles();
     this._recoverInterruptedRuns();
   }
@@ -510,6 +519,16 @@ export class FlowWorkflowStore {
     if (
       isInsideRealDir(realTarget, this.workflowVideosDir) &&
       (ext === ".mp4" || ext === ".webm" || ext === ".mov")
+    ) {
+      return true;
+    }
+
+    // (e) Remote worker artifacts and precompressed videos strictly inside workflow-remote/
+    if (
+      isInsideRealDir(realTarget, this.workflowRemoteDir) &&
+      (SUPPORTED_MEDIA_INPUT_EXTS.has(ext) ||
+        SUPPORTED_AUDIO_INPUT_EXTS.has(ext) ||
+        SUPPORTED_REMOTE_VIDEO_EXTS.has(ext))
     ) {
       return true;
     }

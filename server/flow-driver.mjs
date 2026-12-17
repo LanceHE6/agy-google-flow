@@ -515,6 +515,49 @@ async function setVideoDuration(page, settingsOverlay, durationSeconds) {
   return false;
 }
 
+const BILLING_UPGRADE_CTA_RE =
+  /buy\s+credits|purchase\s+credits|get\s+more\s+credits|upgrade\s+(?:plan|to\s+pro|membership)|subscribe\s+now|out\s+of\s+credits/i;
+
+export async function detectBillingOrUpgradePrompt(page) {
+  if (!page) return { detected: false, reason: "" };
+  try {
+    let texts = [];
+    if (typeof page.locator === "function") {
+      const loc = page.locator(
+        ".cdk-overlay-pane:visible, [role='dialog']:visible, flow-g1-promo-dialog:visible"
+      );
+      if (typeof loc.allInnerTexts === "function") {
+        texts = await loc.allInnerTexts().catch(() => []);
+      }
+    } else if (typeof page.evaluate === "function") {
+      texts = await page
+        .evaluate(() => {
+          const els = document.querySelectorAll(
+            ".cdk-overlay-pane, [role='dialog'], flow-g1-promo-dialog"
+          );
+          return Array.from(els)
+            .filter((el) => {
+              const r = el.getBoundingClientRect();
+              return r.width > 0 && r.height > 0;
+            })
+            .map((el) => el.innerText || el.textContent || "");
+        })
+        .catch(() => []);
+    }
+    for (const raw of texts) {
+      const text = String(raw || "").replace(/\s+/g, " ").trim();
+      if (!text) continue;
+      const match = BILLING_UPGRADE_CTA_RE.exec(text);
+      if (match) {
+        return { detected: true, reason: match[0] };
+      }
+    }
+  } catch {
+    // strictly read-only inspection; ignore DOM errors
+  }
+  return { detected: false, reason: "" };
+}
+
 async function readCreditQuoteFromOverlay(page) {
   const quoteText = await page
     .locator("flow-credit-cost-label, .settings-credit-cost, .cdk-overlay-pane, flow-prompt-box")
@@ -976,6 +1019,22 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
     endFramePath: job.endFramePath,
   });
 
+  const preSettings = store.getState().settings || {};
+  const reserveFloor = Number(preSettings.minCreditsReserve ?? 50);
+  const preLiveCredits = store.getAccount().credits;
+  if (
+    typeof preLiveCredits === "number" &&
+    Number.isFinite(preLiveCredits) &&
+    Number.isFinite(reserveFloor) &&
+    reserveFloor > 0 &&
+    preLiveCredits < reserveFloor
+  ) {
+    throw new FlowBrowserError(
+      "CREDIT_RESERVE_REACHED",
+      `当前剩余积分 (${preLiveCredits}) 低于安全保留底线 (${reserveFloor})，已阻止提交以防止耗尽积分。`
+    );
+  }
+
   const updateProgress = (stage, percent, message) => {
     if (store.getJob(job.id)) {
       store.setJobProgress(job.id, { stage, percent, message });
@@ -1098,6 +1157,14 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
     updateProgress("configuring", 20, "正在切换至 Classic Composer 并配置参数…");
     const composerMode = await switchToClassicComposer(page);
 
+    const preOverlayBilling = await detectBillingOrUpgradePrompt(page);
+    if (preOverlayBilling.detected) {
+      throw new FlowBrowserError(
+        "INSUFFICIENT_CREDITS",
+        `检测到 Google Flow 付费或升级提示 (${preOverlayBilling.reason})，已立即中止以避免额外费用。`
+      );
+    }
+
     let estimatedCreditsCost = 0;
 
     if (composerMode === "classic") {
@@ -1191,8 +1258,17 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
         }
       }
 
-      // Pre-submit credit guard only when per-job maxCredits is explicitly specified
+      // Pre-submit credit guard & zero-billing-UI check
       await page.waitForTimeout(150);
+      const overlayBilling = await detectBillingOrUpgradePrompt(page);
+      if (overlayBilling.detected) {
+        await closeSettingsOverlay(page);
+        throw new FlowBrowserError(
+          "INSUFFICIENT_CREDITS",
+          `检测到 Google Flow 付费或升级提示 (${overlayBilling.reason})，已立即中止以避免额外费用。`
+        );
+      }
+
       const { quote, warningVisible } = await readCreditQuoteFromOverlay(page);
       const maxCredits =
         job.maxCredits !== null &&
@@ -1202,6 +1278,29 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
           ? Number(job.maxCredits)
           : null;
       const liveCredits = store.getAccount().credits;
+      const reserve = Number(store.getState().settings?.minCreditsReserve ?? 50);
+
+      if (
+        typeof liveCredits === "number" &&
+        Number.isFinite(liveCredits) &&
+        Number.isFinite(reserve) &&
+        reserve > 0
+      ) {
+        if (liveCredits < reserve) {
+          await closeSettingsOverlay(page);
+          throw new FlowBrowserError(
+            "CREDIT_RESERVE_REACHED",
+            `当前剩余积分 (${liveCredits}) 低于安全保留底线 (${reserve})，已中止提交。`
+          );
+        }
+        if (quote !== null && liveCredits - quote < reserve) {
+          await closeSettingsOverlay(page);
+          throw new FlowBrowserError(
+            "CREDIT_RESERVE_REACHED",
+            `本次预计消耗 ${quote} 积分，提交后剩余 (${liveCredits - quote}) 将低于安全保留底线 (${reserve})，已中止提交。`
+          );
+        }
+      }
 
       if (quote !== null) {
         estimatedCreditsCost = quote;

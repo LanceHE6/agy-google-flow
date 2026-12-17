@@ -25,6 +25,7 @@ import {
   pruneSelectedMediaMap,
   resolveActiveAlert,
   resolveActiveFilterForFocusJob,
+  resolvePlayableAudioSrc,
   resolvePlayableVideoSrc,
   sanitizeModelChoice,
   supportsImageResolution,
@@ -54,6 +55,8 @@ import type {
   ModelsState,
   PluginInfo,
   PluginUpdateResult,
+  RemoteHealthSnapshot,
+  RemoteLedgerState,
   ResolvedAlert,
   SelectedMediaItem,
   StudioState,
@@ -72,6 +75,8 @@ import type {
 import {
   createEmptyDraftWorkflow,
   createWorkflowNode,
+  isAudioPath,
+  isVideoPath,
   sanitizeWorkflowFilename,
 } from "./lib/workflow-utils";
 import {
@@ -111,9 +116,69 @@ const INITIAL_DIR_BROWSER: DirBrowserState = {
   parentPath: null,
   shortcuts: [],
   directories: [],
+  files: [],
+  selectedFilePath: "",
+  targetNodeId: "",
   newFolderName: "",
   error: "",
 };
+
+function buildDraftSettingsFromState(s: StudioState, fallbackLang: UiLanguage): DraftSettingsState {
+  const st = s.settings || DEFAULT_STUDIO_STATE.settings;
+  const maxCreditsPerRun =
+    st.maxCreditsPerRun !== null && st.maxCreditsPerRun !== undefined && Number.isFinite(Number(st.maxCreditsPerRun))
+      ? String(Math.max(0, Math.round(Number(st.maxCreditsPerRun))))
+      : "";
+  const minCreditsReserve = String(
+    Number.isFinite(Number(st.minCreditsReserve))
+      ? Math.max(0, Math.round(Number(st.minCreditsReserve)))
+      : 50
+  );
+  const allowedGpus = Array.isArray(st.remoteWorkerAllowedGpus)
+    ? st.remoteWorkerAllowedGpus.join(", ")
+    : "T4, L4";
+  return {
+    proxyServer: st.proxyServer || "",
+    flowUrl: st.flowUrl || "https://flow.google.com",
+    outputDir: s.outputDir || st.outputDir || "",
+    defaultImageModel: st.defaultImageModel || "Nano Banana 3",
+    defaultVideoModel: st.defaultVideoModel || "Omni 1.2 Flash",
+    language: normalizeLanguage(st.language || fallbackLang),
+    browserMode: st.browserMode === "headed" ? "headed" : "headless",
+    jobCooldownSec: String(
+      Number.isFinite(Number(st.jobCooldownSec))
+        ? Math.max(0, Math.min(60, Math.round(Number(st.jobCooldownSec))))
+        : 10
+    ),
+    updateChannel: st.updateChannel === "preview" ? "preview" : "stable",
+    previewBranch: st.previewBranch || "alpha",
+    maxCreditsPerRun,
+    minCreditsReserve,
+    remoteWorkerUrl: st.remoteWorkerUrl || "",
+    remoteWorkerToken: "",
+    remoteWorkerTokenDirty: false,
+    remoteWorkerTokenCleared: false,
+    remoteWorkerTokenSet: Boolean(st.remoteWorkerTokenSet),
+    remoteWorkerTokenMask: st.remoteWorkerTokenMask || "",
+    remoteWorkerAllowedGpus: allowedGpus,
+    remoteWorkerMonthlyCuCap: String(
+      Number.isFinite(Number(st.remoteWorkerMonthlyCuCap))
+        ? Math.max(1, Math.min(2000, Math.round(Number(st.remoteWorkerMonthlyCuCap))))
+        : 160
+    ),
+    remoteWorkerIdleTimeoutMin: String(
+      Number.isFinite(Number(st.remoteWorkerIdleTimeoutMin))
+        ? Math.max(1, Math.min(120, Math.round(Number(st.remoteWorkerIdleTimeoutMin))))
+        : 15
+    ),
+    remoteWorkerMaxSessionMin: String(
+      Number.isFinite(Number(st.remoteWorkerMaxSessionMin))
+        ? Math.max(5, Math.min(240, Math.round(Number(st.remoteWorkerMaxSessionMin))))
+        : 60
+    ),
+    remoteWorkerReleaseAfterRun: Boolean(st.remoteWorkerReleaseAfterRun),
+  };
+}
 
 function readFileAsDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -144,6 +209,9 @@ function mergeStudioState(prev: StudioState, incoming: Record<string, unknown>):
     auth: { ...prev.auth, ...(data.auth || {}) },
     account: { ...prev.account, ...(data.account || {}) },
     settings: { ...prev.settings, ...(data.settings || {}) },
+    remoteLedger: data.remoteLedger
+      ? { ...(prev.remoteLedger || DEFAULT_STUDIO_STATE.remoteLedger!), ...data.remoteLedger }
+      : prev.remoteLedger,
     jobs: Array.isArray(data.jobs) ? data.jobs : prev.jobs,
     models: (data.models as ModelsState | null | undefined) || prev.models,
     pluginInfo: incomingPluginInfo || prev.pluginInfo || null,
@@ -195,6 +263,14 @@ export const App: React.FC = () => {
   const [busyAuth, setBusyAuth] = React.useState(false);
   const [busyCredits, setBusyCredits] = React.useState(false);
   const [busySettings, setBusySettings] = React.useState(false);
+  const [busyRemoteCheck, setBusyRemoteCheck] = React.useState(false);
+  const [busyRemoteShutdown, setBusyRemoteShutdown] = React.useState(false);
+  const [remoteHealth, setRemoteHealth] = React.useState<RemoteHealthSnapshot | null>(null);
+  const [remoteTestMeta, setRemoteTestMeta] = React.useState<{
+    gpuAllowed?: boolean;
+    cuGuardOk?: boolean;
+    warnings?: string[];
+  } | null>(null);
   const [busyUpdateCheck, setBusyUpdateCheck] = React.useState(false);
   const [busyUpdateApply, setBusyUpdateApply] = React.useState(false);
   const [updateResult, setUpdateResult] = React.useState<PluginUpdateResult | null>(null);
@@ -217,18 +293,9 @@ export const App: React.FC = () => {
   const [dismissedStateSignature, setDismissedStateSignature] = React.useState("");
 
   const [draft, setDraft] = React.useState<DraftState>(INITIAL_DRAFT);
-  const [draftSettings, setDraftSettings] = React.useState<DraftSettingsState>(() => ({
-    proxyServer: "",
-    flowUrl: "https://flow.google.com",
-    outputDir: "",
-    defaultImageModel: "Nano Banana 3",
-    defaultVideoModel: "Omni 1.2 Flash",
-    language: loadInitialLanguage(),
-    browserMode: "headless",
-    jobCooldownSec: "10",
-    updateChannel: "stable",
-    previewBranch: "alpha",
-  }));
+  const [draftSettings, setDraftSettings] = React.useState<DraftSettingsState>(() =>
+    buildDraftSettingsFromState(DEFAULT_STUDIO_STATE, loadInitialLanguage())
+  );
 
   const [previewCache, setPreviewCache] = React.useState<
     Record<string, MediaPreviewEntry>
@@ -357,6 +424,7 @@ export const App: React.FC = () => {
       try {
         const args: Record<string, unknown> = { path: filePath };
         if (isVideo) args.includeVideoDataUrl = true;
+        if (isAudioPath(filePath)) args.includeAudioDataUrl = true;
         const res = await callServerTool<MediaPreviewEntry>(app, "get_media_preview", args);
         const entry: MediaPreviewEntry = res.isError
           ? {
@@ -600,24 +668,10 @@ export const App: React.FC = () => {
       }
 
       if (!showSettingsDrawerRef.current) {
-        setDraftSettings({
-          proxyServer: nextState.settings.proxyServer || "",
-          flowUrl: nextState.settings.flowUrl || "https://flow.google.com",
-          outputDir: nextState.outputDir || nextState.settings.outputDir || "",
-          defaultImageModel:
-            nextState.settings.defaultImageModel || "Nano Banana 3",
-          defaultVideoModel:
-            nextState.settings.defaultVideoModel || "Omni 1.2 Flash",
-          language: normalizeLanguage(nextState.settings.language),
-          browserMode: nextState.settings.browserMode === "headed" ? "headed" : "headless",
-          jobCooldownSec: String(
-            Number.isFinite(Number(nextState.settings.jobCooldownSec))
-              ? Math.max(0, Math.min(60, Math.round(Number(nextState.settings.jobCooldownSec))))
-              : 10
-          ),
-          updateChannel: nextState.settings.updateChannel === "preview" ? "preview" : "stable",
-          previewBranch: nextState.settings.previewBranch || "alpha",
-        });
+        setDraftSettings(buildDraftSettingsFromState(nextState, normalizeLanguage(nextState.settings.language)));
+      }
+      if (nextState.remoteLedger?.lastHealth !== undefined) {
+        setRemoteHealth(nextState.remoteLedger.lastHealth || null);
       }
 
       loadMissingImagePreviews(nextState.jobs || []);
@@ -994,7 +1048,11 @@ export const App: React.FC = () => {
       const out = (job?.outputs || []).find((o) => o.path === filePath);
       const mimeType =
         out?.mimeType ||
-        (/\.(mp4|webm|mov)$/i.test(filePath) ? "video/mp4" : "image/png");
+        (isVideoPath(filePath)
+          ? "video/mp4"
+          : isAudioPath(filePath)
+            ? "audio/mpeg"
+            : "image/png");
       setLightboxSaveCopyDraft("");
       setPreviewCache((prev) => releaseVideoDataUrls(prev, filePath));
       setLightboxMedia({
@@ -1010,6 +1068,11 @@ export const App: React.FC = () => {
         if (mimeType.startsWith("video/")) {
           if (!resolvePlayableVideoSrc(cached)) {
             handleLoadVideoPreview(filePath);
+          }
+        } else if (mimeType.startsWith("audio/")) {
+          if (!resolvePlayableAudioSrc(cached)) {
+            enqueuePreviewPath(filePath, false);
+            pumpPreviewWorkers();
           }
         } else if (mimeType.startsWith("image/")) {
           if (!cached) {
@@ -2095,12 +2158,26 @@ export const App: React.FC = () => {
     }
   }, [applyIncomingState, busyAuth, setBanner]);
 
-  // Settings save (omits maxCreditsPerJob to stay schema-safe)
+  // Settings save (omits maxCreditsPerJob to stay schema-safe; omits remoteWorkerToken unless dirty or cleared)
   const handleSaveSettings = React.useCallback(async () => {
     const app = appRef.current;
     if (!app || busySettings) return;
     setBusySettings(true);
     try {
+      const rawMaxPerRun = draftSettings.maxCreditsPerRun.trim();
+      const maxCreditsPerRun =
+        rawMaxPerRun === ""
+          ? null
+          : Math.max(0, Math.round(Number(rawMaxPerRun) || 0));
+      const minCreditsReserve = Math.max(
+        0,
+        Math.round(Number(draftSettings.minCreditsReserve || 50))
+      );
+      const allowedGpus = draftSettings.remoteWorkerAllowedGpus
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+
       const patch: Record<string, unknown> = {
         proxyServer: draftSettings.proxyServer.trim(),
         flowUrl: draftSettings.flowUrl.trim() || "https://flow.google.com",
@@ -2115,7 +2192,31 @@ export const App: React.FC = () => {
         ),
         updateChannel: draftSettings.updateChannel === "preview" ? "preview" : "stable",
         previewBranch: (draftSettings.previewBranch || "alpha").trim() || "alpha",
+        maxCreditsPerRun,
+        minCreditsReserve,
+        remoteWorkerUrl: draftSettings.remoteWorkerUrl.trim(),
+        remoteWorkerAllowedGpus: allowedGpus,
+        remoteWorkerMonthlyCuCap: Math.max(
+          1,
+          Math.min(2000, Math.round(Number(draftSettings.remoteWorkerMonthlyCuCap || 160)))
+        ),
+        remoteWorkerIdleTimeoutMin: Math.max(
+          1,
+          Math.min(120, Math.round(Number(draftSettings.remoteWorkerIdleTimeoutMin || 15)))
+        ),
+        remoteWorkerMaxSessionMin: Math.max(
+          5,
+          Math.min(240, Math.round(Number(draftSettings.remoteWorkerMaxSessionMin || 60)))
+        ),
+        remoteWorkerReleaseAfterRun: Boolean(draftSettings.remoteWorkerReleaseAfterRun),
       };
+
+      if (draftSettings.remoteWorkerTokenCleared) {
+        patch.remoteWorkerToken = "";
+      } else if (draftSettings.remoteWorkerTokenDirty && draftSettings.remoteWorkerToken.trim()) {
+        patch.remoteWorkerToken = draftSettings.remoteWorkerToken.trim();
+      }
+
       const res = await callServerTool<Record<string, unknown>>(
         app,
         "update_settings",
@@ -2145,6 +2246,114 @@ export const App: React.FC = () => {
       );
     }
   }, [applyIncomingState, busySettings, draftSettings, setBanner]);
+
+  const handleTestRemoteWorker = React.useCallback(async () => {
+    const app = appRef.current;
+    if (!app || busyRemoteCheck) return;
+    const url = draftSettings.remoteWorkerUrl.trim();
+    if (!url) return;
+    setBusyRemoteCheck(true);
+    try {
+      const args: Record<string, unknown> = { url };
+      if (draftSettings.remoteWorkerTokenCleared) {
+        args.token = "";
+      } else if (draftSettings.remoteWorkerTokenDirty && draftSettings.remoteWorkerToken.trim()) {
+        args.token = draftSettings.remoteWorkerToken.trim();
+      }
+      const res = await callServerTool<{
+        ok?: boolean;
+        connected?: boolean;
+        gpuAllowed?: boolean;
+        cuGuardOk?: boolean;
+        health?: RemoteHealthSnapshot;
+        remoteLedger?: RemoteLedgerState;
+        warnings?: string[];
+      }>(app, "flow_check_remote_worker", args);
+      if (!res.ok || !res.data) {
+        setRemoteHealth(null);
+        setRemoteTestMeta(null);
+        setBanner(
+          `${language === "en" ? "Remote GPU check failed: " : "Remote GPU 连接失败："}${extractToolError(res.raw, "未知错误")}`,
+          "err"
+        );
+        return;
+      }
+      const data = res.data;
+      setRemoteHealth(data.health || null);
+      setRemoteTestMeta({
+        gpuAllowed: data.gpuAllowed,
+        cuGuardOk: data.cuGuardOk,
+        warnings: Array.isArray(data.warnings) ? data.warnings : [],
+      });
+      if (data.remoteLedger) {
+        setState((prev) => ({ ...prev, remoteLedger: data.remoteLedger }));
+      }
+      const gpuName = data.health?.gpuName || "GPU";
+      if (data.gpuAllowed === false || data.cuGuardOk === false || (data.warnings && data.warnings.length > 0)) {
+        setBanner(
+          language === "en"
+            ? `Connected to ${gpuName}, with guard warnings.`
+            : `已连接 ${gpuName}，但存在配额或显存提醒。`,
+          "warn"
+        );
+      } else {
+        setBanner(
+          language === "en"
+            ? `Remote GPU ready (${gpuName}).`
+            : `Remote GPU 已就绪（${gpuName}）。`,
+          "ok"
+        );
+      }
+    } catch (err) {
+      setBanner(
+        `${language === "en" ? "Remote GPU check failed: " : "Remote GPU 连接失败："}${err instanceof Error ? err.message : String(err)}`,
+        "err"
+      );
+    } finally {
+      setBusyRemoteCheck(false);
+    }
+  }, [busyRemoteCheck, draftSettings.remoteWorkerToken, draftSettings.remoteWorkerTokenCleared, draftSettings.remoteWorkerTokenDirty, draftSettings.remoteWorkerUrl, language, setBanner]);
+
+  const handleShutdownRemoteWorker = React.useCallback(async () => {
+    const app = appRef.current;
+    if (!app || busyRemoteShutdown) return;
+    setBusyRemoteShutdown(true);
+    try {
+      const res = await callServerTool<{
+        ok?: boolean;
+        shuttingDown?: boolean;
+        remoteLedger?: RemoteLedgerState;
+        state?: Record<string, unknown>;
+      }>(app, "flow_shutdown_remote_worker", {});
+      if (!res.ok) {
+        setBanner(
+          `${language === "en" ? "Failed to release GPU: " : "释放 Remote GPU 失败："}${extractToolError(res.raw, "未知错误")}`,
+          "err"
+        );
+        return;
+      }
+      setRemoteHealth(null);
+      setRemoteTestMeta(null);
+      if (res.data?.state) {
+        applyIncomingState(res.data);
+      } else if (res.data?.remoteLedger) {
+        setState((prev) => ({ ...prev, remoteLedger: res.data?.remoteLedger }));
+      }
+      setBanner(
+        language === "en"
+          ? "Colab GPU release requested (/v1/shutdown)."
+          : "已触发释放 Colab GPU（/v1/shutdown），请等待会话自动回收。",
+        "ok"
+      );
+    } catch (err) {
+      setBanner(
+        `${language === "en" ? "Failed to release GPU: " : "释放 Remote GPU 失败："}${err instanceof Error ? err.message : String(err)}`,
+        "err"
+      );
+    } finally {
+      setBusyRemoteShutdown(false);
+    }
+  }, [applyIncomingState, busyRemoteShutdown, language, setBanner]);
 
   // Project handlers
   const handleRefreshProjects = React.useCallback(async () => {
@@ -2377,7 +2586,11 @@ export const App: React.FC = () => {
 
   // Directory browser handlers
   const loadDirectoryListing = React.useCallback(
-    async (targetPath: string, createFolder = "") => {
+    async (
+      targetPath: string,
+      createFolder = "",
+      opts: { includeFiles?: boolean } = {}
+    ) => {
       const app = appRef.current;
       if (!app) return;
       setDirBrowser((prev) => ({ ...prev, loading: true, error: "" }));
@@ -2385,11 +2598,13 @@ export const App: React.FC = () => {
         const args: Record<string, unknown> = {};
         if (targetPath) args.path = targetPath;
         if (createFolder) args.createFolder = createFolder;
+        if (opts.includeFiles) args.includeFiles = true;
         const res = await callServerTool<{
           currentPath?: string;
           parentPath?: string | null;
           shortcuts?: DirBrowserState["shortcuts"];
           directories?: DirBrowserState["directories"];
+          files?: DirBrowserState["files"];
         }>(app, "browse_directories", args);
         if (!res.ok) {
           setDirBrowser((prev) => ({
@@ -2407,6 +2622,8 @@ export const App: React.FC = () => {
           parentPath: sc.parentPath || null,
           shortcuts: Array.isArray(sc.shortcuts) ? sc.shortcuts : [],
           directories: Array.isArray(sc.directories) ? sc.directories : [],
+          files: Array.isArray(sc.files) ? sc.files : [],
+          selectedFilePath: "",
           newFolderName: "",
           error: "",
         }));
@@ -2428,10 +2645,12 @@ export const App: React.FC = () => {
         autoSave = false,
         mode = "outputDir",
         downloadPaths = [],
+        targetNodeId = "",
       }: {
         autoSave?: boolean;
-        mode?: "outputDir" | "download";
+        mode?: "outputDir" | "download" | "videoFile";
         downloadPaths?: string[];
+        targetNodeId?: string;
       } = {}
     ) => {
       setDirBrowser({
@@ -2439,20 +2658,67 @@ export const App: React.FC = () => {
         open: true,
         loading: true,
         autoSave: Boolean(autoSave),
-        mode: mode === "download" ? "download" : "outputDir",
+        mode,
         downloadPaths: Array.isArray(downloadPaths) ? [...downloadPaths] : [],
+        targetNodeId,
       });
-      loadDirectoryListing(startPath);
+      loadDirectoryListing(startPath, "", { includeFiles: mode === "videoFile" });
     },
     [loadDirectoryListing]
+  );
+
+  const applySelectedVideoFileToNode = React.useCallback(
+    (nodeId: string, chosenFilePath: string) => {
+      if (!nodeId || !chosenFilePath) return;
+      setActiveWorkflow((prev) => {
+        const base = prev.isPreset
+          ? {
+              ...prev,
+              id: "",
+              name: `${prev.name} (${language === "en" ? "Copy" : "副本"})`,
+              isPreset: false,
+            }
+          : prev;
+        return {
+          ...base,
+          nodes: base.nodes.map((n) =>
+            n.id === nodeId
+              ? {
+                  ...n,
+                  data: {
+                    ...n.data,
+                    config: {
+                      ...(n.data.config as unknown as Record<string, unknown>),
+                      videoPath: chosenFilePath,
+                      placeholderFilename: undefined,
+                    } as WorkflowNode["data"]["config"],
+                  },
+                }
+              : n
+          ),
+        };
+      });
+      setIsWorkflowDirty(true);
+    },
+    [language]
   );
 
   const handleConfirmDirBrowser = React.useCallback(async () => {
     const app = appRef.current;
     if (!app) return;
+    const mode = dirBrowser.mode;
+
+    if (mode === "videoFile") {
+      const chosenFile = String(dirBrowser.selectedFilePath || "").trim();
+      const targetNodeId = String(dirBrowser.targetNodeId || "").trim();
+      if (!chosenFile) return;
+      setDirBrowser((prev) => ({ ...prev, open: false, selectedFilePath: "", targetNodeId: "" }));
+      applySelectedVideoFileToNode(targetNodeId, chosenFile);
+      return;
+    }
+
     const chosen = dirBrowser.currentPath.trim();
     if (!chosen || chosen === "__DRIVES__") return;
-    const mode = dirBrowser.mode;
     const downloadPaths = [...dirBrowser.downloadPaths];
     const shouldAutoSave = dirBrowser.autoSave;
 
@@ -3162,9 +3428,11 @@ export const App: React.FC = () => {
       if (!app || !file || busyUpload) return;
       const targetNode = activeWorkflowRef.current?.nodes?.find((n) => n.id === nodeId);
       const isBgmAudioUpload = targetNode?.type === "video_concat";
+      const isLipsyncAudioUpload = targetNode?.type === "tts_lipsync";
+      const isAudioUpload = isBgmAudioUpload || isLipsyncAudioUpload;
       if (file.size > MAX_UPLOAD_BYTES) {
         setBanner(
-          `文件「${file.name}」超过 10 MiB 大小限制，请选择更小的${isBgmAudioUpload ? "音频" : "图片"}文件。`,
+          `文件「${file.name}」超过 10 MiB 大小限制，请选择更小的${isAudioUpload ? "音频" : "图片"}文件。`,
           "err"
         );
         return;
@@ -3176,21 +3444,21 @@ export const App: React.FC = () => {
           app,
           "upload_reference_media",
           {
-            filename: file.name || (isBgmAudioUpload ? "bgm.mp3" : "upload.png"),
+            filename: file.name || (isAudioUpload ? "audio.mp3" : "upload.png"),
             mimeType: file.type || undefined,
             dataBase64: dataUrl,
-            ...(isBgmAudioUpload ? { allowAudio: true } : {}),
+            ...(isAudioUpload ? { allowAudio: true } : {}),
           }
         );
         if (!res.ok || !res.data?.path) {
           setBanner(
-            `上传${isBgmAudioUpload ? "音频" : "图片"}失败：${extractToolError(res.raw, "未知错误")}`,
+            `上传${isAudioUpload ? "音频" : "图片"}失败：${extractToolError(res.raw, "未知错误")}`,
             "err"
           );
           return;
         }
         const uploadedPath = res.data.path;
-        if (!isBgmAudioUpload) {
+        if (!isAudioUpload) {
           setPreviewCache((prev) => ({
             ...prev,
             [uploadedPath]: {
@@ -3226,6 +3494,19 @@ export const App: React.FC = () => {
                   },
                 };
               }
+              if (n.type === "tts_lipsync") {
+                return {
+                  ...n,
+                  data: {
+                    ...n.data,
+                    config: {
+                      ...(n.data.config as unknown as Record<string, unknown>),
+                      refAudioPath: uploadedPath,
+                      refAudioPlaceholderFilename: undefined,
+                    } as WorkflowNode["data"]["config"],
+                  },
+                };
+              }
               const existing = Array.isArray((n.data?.config as { mediaPaths?: string[] })?.mediaPaths)
                 ? ((n.data.config as { mediaPaths: string[] }).mediaPaths)
                 : [];
@@ -3247,7 +3528,7 @@ export const App: React.FC = () => {
         setIsWorkflowDirty(true);
       } catch (err) {
         setBanner(
-          `上传图片失败：${err instanceof Error ? err.message : String(err)}`,
+          `上传${isAudioUpload ? "音频" : "图片"}失败：${err instanceof Error ? err.message : String(err)}`,
           "err"
         );
       } finally {
@@ -3483,24 +3764,7 @@ export const App: React.FC = () => {
             onOpenSettings={() => {
               setShowSettingsDrawer(true);
               setShowAuthDrawer(false);
-              setDraftSettings({
-                proxyServer: state.settings.proxyServer || "",
-                flowUrl: state.settings.flowUrl || "https://flow.google.com",
-                outputDir: state.outputDir || state.settings.outputDir || "",
-                defaultImageModel:
-                  state.settings.defaultImageModel || "Nano Banana 3",
-                defaultVideoModel:
-                  state.settings.defaultVideoModel || "Omni 1.2 Flash",
-                language: normalizeLanguage(state.settings.language || language),
-                browserMode: state.settings.browserMode === "headed" ? "headed" : "headless",
-                jobCooldownSec: String(
-                  Number.isFinite(Number(state.settings.jobCooldownSec))
-                    ? Math.max(0, Math.min(60, Math.round(Number(state.settings.jobCooldownSec))))
-                    : 10
-                ),
-                updateChannel: state.settings.updateChannel === "preview" ? "preview" : "stable",
-                previewBranch: state.settings.previewBranch || "alpha",
-              });
+              setDraftSettings(buildDraftSettingsFromState(state, language));
               if (isNarrow) setSidebarOpenNarrow(false);
             }}
           />
@@ -3517,6 +3781,11 @@ export const App: React.FC = () => {
                   activeRun={activeWorkflowRun}
                   previewCache={previewCache}
                   modelsState={state.models}
+                  remoteWorkerConfigured={Boolean(state.settings?.remoteWorkerUrl)}
+                  remoteLedger={state.remoteLedger || null}
+                  remoteHealth={remoteHealth}
+                  busyRemoteShutdown={busyRemoteShutdown}
+                  onShutdownRemoteWorker={handleShutdownRemoteWorker}
                   isDirty={isWorkflowDirty}
                   busySave={busyWorkflowSave}
                   busyRun={busyWorkflowRun}
@@ -3545,6 +3814,12 @@ export const App: React.FC = () => {
                     handleResumeWorkflowRun(nodeId, selectedIndices, selectedPaths)
                   }
                   onUploadMediaToNode={handleUploadMediaToWorkflowNode}
+                  onBrowseVideoFile={(nodeId) =>
+                    openDirBrowser(state.outputDir || state.settings?.outputDir || "", {
+                      mode: "videoFile",
+                      targetNodeId: nodeId,
+                    })
+                  }
                   onOpenGalleryPicker={(nodeId) => setGalleryPickerNodeId(nodeId)}
                   onOpenLightbox={(filePath, jobId) =>
                     handleOpenLightbox(filePath, jobId || "")
@@ -3887,15 +4162,40 @@ export const App: React.FC = () => {
           modelsState={state.models}
           pluginInfo={state.pluginInfo}
           updateResult={updateResult}
+          remoteLedger={state.remoteLedger || null}
+          remoteHealth={remoteHealth}
+          remoteTestMeta={remoteTestMeta}
           busySettings={busySettings}
           busyUpdateCheck={busyUpdateCheck}
           busyUpdateApply={busyUpdateApply}
+          busyRemoteCheck={busyRemoteCheck}
+          busyRemoteShutdown={busyRemoteShutdown}
           activeAlert={activeAlert}
           onDismissAlert={dismissActiveAlert}
           onClose={() => setShowSettingsDrawer(false)}
           onChangeField={(field, value) =>
             setDraftSettings((prev) => ({ ...prev, [field]: value }))
           }
+          onChangeRemoteToken={(value) =>
+            setDraftSettings((prev) => ({
+              ...prev,
+              remoteWorkerToken: value,
+              remoteWorkerTokenDirty: true,
+              remoteWorkerTokenCleared: false,
+            }))
+          }
+          onClearRemoteToken={() =>
+            setDraftSettings((prev) => ({
+              ...prev,
+              remoteWorkerToken: "",
+              remoteWorkerTokenDirty: true,
+              remoteWorkerTokenCleared: true,
+              remoteWorkerTokenSet: false,
+              remoteWorkerTokenMask: "",
+            }))
+          }
+          onTestRemoteWorker={handleTestRemoteWorker}
+          onShutdownRemoteWorker={handleShutdownRemoteWorker}
           onBrowseOutdir={() =>
             openDirBrowser(draftSettings.outputDir || state.outputDir || "", {
               autoSave: false,
@@ -4014,12 +4314,29 @@ export const App: React.FC = () => {
           onClose={() => setDirBrowser((prev) => ({ ...prev, open: false }))}
           onNavigate={(targetPath) => {
             if (!dirBrowser.loading) {
-              loadDirectoryListing(targetPath);
+              loadDirectoryListing(targetPath, "", {
+                includeFiles: dirBrowser.mode === "videoFile",
+              });
             }
+          }}
+          onSelectFile={(filePath) =>
+            setDirBrowser((prev) => ({ ...prev, selectedFilePath: filePath }))
+          }
+          onConfirmFile={(filePath) => {
+            const targetNodeId = String(dirBrowser.targetNodeId || "").trim();
+            setDirBrowser((prev) => ({
+              ...prev,
+              open: false,
+              selectedFilePath: "",
+              targetNodeId: "",
+            }));
+            applySelectedVideoFileToNode(targetNodeId, filePath);
           }}
           onCreateFolder={(name) => {
             if (!dirBrowser.loading) {
-              loadDirectoryListing(dirBrowser.currentPath, name);
+              loadDirectoryListing(dirBrowser.currentPath, name, {
+                includeFiles: dirBrowser.mode === "videoFile",
+              });
             }
           }}
           onChangeNewFolderName={(val) =>

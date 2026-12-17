@@ -1,0 +1,127 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const NOTEBOOK_PATH = path.resolve(__dirname, "../colab/google_flow_worker.ipynb");
+
+function loadNotebook() {
+  assert.ok(fs.existsSync(NOTEBOOK_PATH), `Notebook missing at ${NOTEBOOK_PATH}`);
+  const raw = fs.readFileSync(NOTEBOOK_PATH, "utf8");
+  const nb = JSON.parse(raw);
+  return { raw, nb };
+}
+
+function getCellSource(cell) {
+  return Array.isArray(cell?.source) ? cell.source.join("") : String(cell?.source || "");
+}
+
+test("colab/google_flow_worker.ipynb is valid nbformat 4 JSON and all Python code cells pass ast.parse", () => {
+  const { nb } = loadNotebook();
+
+  assert.equal(nb.nbformat, 4);
+  assert.ok(Number.isInteger(nb.nbformat_minor) && nb.nbformat_minor >= 0);
+  assert.ok(Array.isArray(nb.cells) && nb.cells.length >= 5);
+
+  const markdownCells = nb.cells.filter((c) => c.cell_type === "markdown");
+  const codeCells = nb.cells.filter((c) => c.cell_type === "code");
+  assert.ok(markdownCells.length >= 1, "Expected at least 1 markdown intro cell");
+  assert.ok(codeCells.length >= 4, "Expected at least 4 Python code cells");
+
+  const pySources = codeCells.map((c) => getCellSource(c));
+  const checkScript = [
+    "import ast, json, sys",
+    "cells = json.loads(sys.stdin.read())",
+    "for idx, src in enumerate(cells):",
+    "    ast.parse(src, filename=f'cell_{idx}')",
+    "print(f'AST_OK:{len(cells)}')",
+  ].join("\n");
+
+  const stdout = execFileSync("python3", ["-c", checkScript], {
+    input: JSON.stringify(pySources),
+    encoding: "utf8",
+  });
+  assert.match(stdout.trim(), /^AST_OK:\d+$/);
+});
+
+test("colab/google_flow_worker.ipynb implements all 6 taskTypes, profiles (Phase2 includes bgm_gen), security & streaming protocol", () => {
+  const { nb } = loadNotebook();
+  const codeText = nb.cells
+    .filter((c) => c.cell_type === "code")
+    .map((c) => getCellSource(c))
+    .join("\n\n");
+
+  // All 6 taskTypes
+  for (const taskType of [
+    "bgm_gen",
+    "video_upscale",
+    "motion_transfer",
+    "sfx_gen",
+    "tts_lipsync",
+    "video_matting",
+  ]) {
+    assert.ok(codeText.includes(taskType), `Missing taskType handler/reference: ${taskType}`);
+  }
+
+  // Profiles & Phase2_MotionTransfer includes bgm_gen
+  for (const profile of [
+    "Phase1_BGM_Upscale",
+    "Phase2_MotionTransfer",
+    "Phase3_Audio_Matting",
+    "Custom",
+  ]) {
+    assert.ok(codeText.includes(profile), `Missing Colab profile: ${profile}`);
+  }
+  const phase2LineMatch = codeText.match(/Phase2_MotionTransfer[\s\S]{0,200}/);
+  assert.ok(phase2LineMatch, "Phase2_MotionTransfer mapping block missing");
+  assert.ok(
+    phase2LineMatch[0].includes("motion_transfer") && phase2LineMatch[0].includes("bgm_gen"),
+    "Phase2_MotionTransfer must enable both motion_transfer and bgm_gen"
+  );
+
+  // Constant-time auth & strong random token
+  assert.ok(codeText.includes("hmac.compare_digest"), "Must verify Bearer token with hmac.compare_digest");
+  assert.ok(codeText.includes("token_urlsafe"), "Must generate random Bearer token via secrets.token_urlsafe");
+
+  // Streaming upload (chunked read, not full await file.read()) & artifact primary/mask + Range + SHA-256
+  assert.match(codeText, /\.read\(\s*(?:1024\s*\*\s*1024|1048576|CHUNK_SIZE)/);
+  assert.equal(/await\s+\w+\.read\(\s*\)/.test(codeText), false, "Must not buffer entire upload with await file.read()");
+  assert.ok(codeText.includes("/v1/health"), "Missing /v1/health endpoint");
+  assert.ok(codeText.includes("/v1/jobs"), "Missing /v1/jobs endpoint");
+  assert.ok(codeText.includes("/artifact"), "Missing /artifact endpoint");
+  assert.ok(codeText.includes("primary") && codeText.includes("mask"), "Artifact endpoint must support ?kind=primary|mask");
+  assert.ok(codeText.includes("206") || codeText.includes("Content-Range"), "Artifact endpoint must support HTTP Range 206");
+  assert.ok(codeText.includes("X-Artifact-SHA256"), "Artifact endpoint must emit X-Artifact-SHA256 header");
+  assert.ok(codeText.includes("idempotencyKey"), "Must support idempotencyKey deduplication");
+
+  // Watchdog idle reset on job finish & 1.5s shutdown grace delay
+  assert.ok(codeText.includes("runtime.unassign"), "Watchdog/shutdown must call google.colab.runtime.unassign()");
+  assert.match(codeText, /last_activity_ts\s*=\s*time\.time\(\)/);
+  assert.ok(codeText.includes("/v1/shutdown"), "Missing /v1/shutdown endpoint");
+  assert.match(codeText, /(?:Timer\(\s*1\.5|sleep\(\s*1\.5)/, "/v1/shutdown must delay ~1.5s before runtime.unassign()");
+
+  // Compatibility hardening & Drive cache
+  assert.ok(
+    codeText.includes("functional_tensor") && codeText.includes("torchvision"),
+    "Must include basicsr torchvision.transforms.functional_tensor compatibility shim"
+  );
+  assert.ok(
+    codeText.includes("sm_75") || codeText.includes("T4"),
+    "Must detect T4 / sm_75 GPU capability"
+  );
+  assert.ok(
+    codeText.includes("float16") && codeText.includes("sdpa"),
+    "Must fall back to float16 + sdpa on T4"
+  );
+  assert.ok(
+    codeText.includes("google_flow_worker_cache") && codeText.includes("HF_HOME") && codeText.includes("TORCH_HOME"),
+    "Must configure Drive HF_HOME/TORCH_HOME cache"
+  );
+  assert.ok(
+    codeText.includes("cloudflared") && codeText.includes("trycloudflare.com"),
+    "Must launch cloudflared quick tunnel"
+  );
+});

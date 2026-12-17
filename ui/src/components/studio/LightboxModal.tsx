@@ -6,6 +6,7 @@ import {
   getThinkingLevelLabel,
   getVideoDurationControlKind,
   resolveImagePreviewSrc,
+  resolvePlayableAudioSrc,
   resolvePlayableVideoSrc,
   resolveVideoPosterSrc,
   supportsImageResolution,
@@ -112,9 +113,11 @@ export const LightboxModal: React.FC<LightboxModalProps> = ({
 
   const isImage = Boolean(media.mimeType?.startsWith("image/"));
   const isVideo = Boolean(media.mimeType?.startsWith("video/"));
+  const isAudio = Boolean(media.mimeType?.startsWith("audio/"));
   const imageSrc = isImage ? resolveImagePreviewSrc(cachedPreview) : null;
   const videoSrc = isVideo ? resolvePlayableVideoSrc(cachedPreview) : null;
   const videoPosterSrc = isVideo ? resolveVideoPosterSrc(cachedPreview) : null;
+  const audioSrc = isAudio ? resolvePlayableAudioSrc(cachedPreview) : null;
   const currentNavIndex = navSequence.findIndex((item) => item.path === media.path);
   const hasPrev = currentNavIndex > 0;
   const hasNext = currentNavIndex >= 0 && currentNavIndex < navSequence.length - 1;
@@ -237,6 +240,14 @@ export const LightboxModal: React.FC<LightboxModalProps> = ({
                     : cachedPreview?.reason ||
                       cachedPreview?.error ||
                       t("videoTooLargeHint")}
+                </div>
+              )
+            ) : isAudio ? (
+              audioSrc ? (
+                <audio controls preload="metadata" src={audioSrc} />
+              ) : (
+                <div className="muted-text">
+                  {cachedPreview?.loading ? t("loading") : t("unsupportedPreview")}
                 </div>
               )
             ) : (

@@ -1,0 +1,650 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+import { FlowStore, FlowStoreError, estimateJobCredits } from "../server/store.mjs";
+import { detectBillingOrUpgradePrompt } from "../server/flow-driver.mjs";
+import { FlowJobRunner } from "../server/job-runner.mjs";
+import { CLOUDFLARE_MAX_UPLOAD_BYTES } from "../server/remote-worker.mjs";
+import { concatVideos, precompressVideo, resolveFfmpegBinary } from "../server/video-concat.mjs";
+import { getPresetById } from "../server/workflow-presets.mjs";
+import { FlowWorkflowRunner } from "../server/workflow-runner.mjs";
+import {
+  NODE_TYPES,
+  PORT_COLORS,
+  PORT_TYPES,
+  projectSanitizedWorkflowForExport,
+  validateWorkflowGraph,
+} from "../server/workflow-schemas.mjs";
+import { FlowWorkflowStore } from "../server/workflow-store.mjs";
+
+function makeTempDir(prefix = "gf-wf-remote-test-") {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function createSyntheticMp4(filePath, { width = 320, height = 240, duration = 0.8, color = "blue" } = {}) {
+  const ffmpegBin = resolveFfmpegBinary();
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  execFileSync(
+    ffmpegBin,
+    [
+      "-y",
+      "-f",
+      "lavfi",
+      "-i",
+      `color=c=${color}:s=${width}x${height}:d=${duration}`,
+      "-f",
+      "lavfi",
+      "-i",
+      `sine=frequency=440:duration=${duration}`,
+      "-c:v",
+      "libx264",
+      "-pix_fmt",
+      "yuv420p",
+      "-c:a",
+      "aac",
+      "-shortest",
+      filePath,
+    ],
+    { stdio: "pipe", timeout: 20000 }
+  );
+}
+
+function createSyntheticWav(filePath, duration = 0.8) {
+  const ffmpegBin = resolveFfmpegBinary();
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  execFileSync(
+    ffmpegBin,
+    ["-y", "-f", "lavfi", "-i", `sine=frequency=330:sample_rate=16000:duration=${duration}`, filePath],
+    { stdio: "pipe", timeout: 15000 }
+  );
+}
+
+function setupRunnerEnv(t, { remoteWorkerClientFactory, videoPrecompressor, videoConcatenator, executor } = {}) {
+  const dir = makeTempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const store = new FlowStore(dir);
+  store.selectProject("proj_remote_1", "Remote GPU Project");
+  store.updateSettings({
+    remoteWorkerUrl: "http://127.0.0.1:8788",
+    remoteWorkerToken: "tok_test_remote_1234",
+  });
+  const workflowStore = new FlowWorkflowStore(dir);
+
+  const jobCalls = [];
+  const jobRunner = new FlowJobRunner({
+    store,
+    executor:
+      executor ||
+      (async ({ job }) => {
+        jobCalls.push(job);
+        const p = path.join(dir, "outputs", `${job.id}.png`);
+        fs.mkdirSync(path.dirname(p), { recursive: true });
+        fs.writeFileSync(p, Buffer.from(`mock-${job.id}`));
+        return { outputPaths: [p], mediaIds: [`m_${job.id}`], creditsCost: 10 };
+      }),
+  });
+  t.after(() => jobRunner.shutdown());
+
+  const precompressCalls = [];
+  const defaultPrecompressor = async ({ inputPath, outputPath, targetResolution, maxFps }) => {
+    precompressCalls.push({ inputPath, outputPath, targetResolution, maxFps });
+    fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+    fs.writeFileSync(outputPath, Buffer.from(`precompressed:${targetResolution}:${maxFps}:${path.basename(inputPath)}`));
+    return {
+      outputPath,
+      originalBytes: fs.statSync(inputPath).size,
+      compressedBytes: fs.statSync(outputPath).size,
+      targetResolution,
+      maxFps,
+    };
+  };
+
+  const concatCalls = [];
+  const defaultConcat = async (opts) => {
+    concatCalls.push(opts);
+    fs.mkdirSync(path.dirname(opts.outputPath), { recursive: true });
+    fs.writeFileSync(opts.outputPath, Buffer.from(`concat:${opts.videoPaths.length}:${opts.bgmPath || ""}`));
+    return {
+      outputPath: opts.outputPath,
+      engine: "mock-concat",
+      clipCount: opts.videoPaths.length,
+      transition: opts.transition || "none",
+    };
+  };
+
+  const runner = new FlowWorkflowRunner({
+    store,
+    workflowStore,
+    jobRunner,
+    videoPrecompressor: videoPrecompressor || defaultPrecompressor,
+    videoConcatenator: videoConcatenator || defaultConcat,
+    remoteWorkerClientFactory,
+  });
+  t.after(() => runner.shutdown());
+
+  return { dir, store, workflowStore, jobRunner, runner, jobCalls, precompressCalls, concatCalls };
+}
+
+test("Flow workflow budget guards: maxCreditsPerRun preflight, minCreditsReserve fuse, and detectBillingOrUpgradePrompt zero click", async (t) => {
+  const { store, workflowStore, runner, jobCalls } = setupRunnerEnv(t);
+
+  // Two uncached video_gen nodes (Omni 1.2 Flash, 720p, 8s, count 4: 4*8*4 = 128 credits each -> 256 total)
+  const wf = workflowStore.saveWorkflow({
+    name: "Budget Guard Workflow",
+    nodes: [
+      { id: "p1", type: "prompt", position: { x: 0, y: 0 }, data: { config: { text: "shot 1" } } },
+      {
+        id: "v1",
+        type: "video_gen",
+        position: { x: 200, y: 0 },
+        data: { config: { prompt: "", videoMode: "frames", model: "Omni 1.2 Flash", aspectRatio: "16:9", resolution: "720p", duration: 8, count: 4 } },
+      },
+      {
+        id: "v2",
+        type: "video_gen",
+        position: { x: 200, y: 150 },
+        data: { config: { prompt: "", videoMode: "frames", model: "Omni 1.2 Flash", aspectRatio: "16:9", resolution: "720p", duration: 8, count: 4 } },
+      },
+      { id: "out", type: "output", position: { x: 450, y: 0 }, data: { config: { label: "out" } } },
+    ],
+    edges: [
+      { id: "e1", source: "p1", sourceHandle: "out", target: "v1", targetHandle: "prompt" },
+      { id: "e2", source: "p1", sourceHandle: "out", target: "v2", targetHandle: "prompt" },
+      { id: "e3", source: "v1", sourceHandle: "video", target: "out", targetHandle: "media" },
+    ],
+  });
+
+  assert.equal(
+    estimateJobCredits({ mode: "video", model: "Omni 1.2 Flash", resolution: "720p", duration: 8, count: 4 }),
+    128
+  );
+  store.updateSettings({ maxCreditsPerRun: 150, minCreditsReserve: 50 });
+
+  const { run: capRun } = runner.startRun({ workflowId: wf.id });
+  const capRes = await runner.waitForRun(capRun.id, { timeoutMs: 5000 });
+  assert.equal(capRes.run.status, "failed");
+  assert.equal(capRes.run.errorCode, "CREDIT_CAP_EXCEEDED");
+  assert.equal(jobCalls.length, 0, "Preflight CREDIT_CAP_EXCEEDED must block before any job runs");
+
+  // Raise maxCreditsPerRun, set account credits below minCreditsReserve
+  store.updateSettings({ maxCreditsPerRun: 500, minCreditsReserve: 50 });
+  store.updateAccount({ credits: 40 });
+  const { run: resRun } = runner.startRun({ workflowId: wf.id });
+  const resOut = await runner.waitForRun(resRun.id, { timeoutMs: 5000 });
+  assert.equal(resOut.run.status, "failed");
+  assert.equal(resOut.run.errorCode, "CREDIT_RESERVE_REACHED");
+  assert.equal(jobCalls.length, 0, "minCreditsReserve must block before job submission");
+
+  // detectBillingOrUpgradePrompt strictly read-only (never clicks)
+  const mockBillingPage = {
+    locator() {
+      return {
+        allInnerTexts: async () => ["You are out of credits. Buy credits to continue."],
+        click: async () => {
+          throw new Error("Must never click billing CTA");
+        },
+      };
+    },
+  };
+  const billingHit = await detectBillingOrUpgradePrompt(mockBillingPage);
+  assert.equal(billingHit.detected, true);
+  assert.match(billingHit.reason, /out of credits|buy credits/i);
+
+  const cleanPage = {
+    locator() {
+      return {
+        allInnerTexts: async () => ["Veo 3.1 - Fast · 20 credits"],
+      };
+    },
+  };
+  const cleanHit = await detectBillingOrUpgradePrompt(cleanPage);
+  assert.equal(cleanHit.detected, false);
+});
+
+test("Workflow schemas & video_concat support audio port (#ec4899), all 7 new nodes, and 1-video + BGM mixing", async (t) => {
+  const dir = makeTempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  assert.ok(PORT_TYPES.includes("audio"));
+  assert.equal(PORT_COLORS.audio, "#ec4899");
+  for (const nt of [
+    "bgm_gen",
+    "video_upscale",
+    "video_input",
+    "motion_transfer",
+    "sfx_gen",
+    "tts_lipsync",
+    "video_matting",
+  ]) {
+    assert.ok(NODE_TYPES.includes(nt), `Missing NODE_TYPES entry: ${nt}`);
+  }
+
+  const clip1 = path.join(dir, "clip1.mp4");
+  const bgm = path.join(dir, "bgm.wav");
+  createSyntheticMp4(clip1, { width: 320, height: 240, duration: 0.7 });
+  createSyntheticWav(bgm, 0.7);
+
+  // 1-video without BGM and without muteOriginalAudio must still be rejected
+  await assert.rejects(
+    () => concatVideos({ videoPaths: [clip1], outputPath: path.join(dir, "fail.mp4") }),
+    (err) => err instanceof FlowStoreError && err.code === "INVALID_ARGUMENT"
+  );
+
+  // 1-video + BGM succeeds cleanly with bundled ffmpeg
+  const outWithBgm = path.join(dir, "single_with_bgm.mp4");
+  const resBgm = await concatVideos({
+    videoPaths: [clip1],
+    bgmPath: bgm,
+    bgmVolume: 0.5,
+    bgmFadeOut: 0.2,
+    outputPath: outWithBgm,
+  });
+  assert.equal(resBgm.clipCount, 1);
+  assert.ok(fs.existsSync(outWithBgm) && fs.statSync(outWithBgm).size > 0);
+
+  // 1-video + muteOriginalAudio succeeds cleanly
+  const outMuted = path.join(dir, "single_muted.mp4");
+  const resMuted = await concatVideos({
+    videoPaths: [clip1],
+    muteOriginalAudio: true,
+    outputPath: outMuted,
+  });
+  assert.equal(resMuted.clipCount, 1);
+  assert.ok(fs.existsSync(outMuted) && fs.statSync(outMuted).size > 0);
+
+  // precompressVideo produces valid compressed 480p mp4
+  const hdClip = path.join(dir, "hd720.mp4");
+  const preOut = path.join(dir, "pre480.mp4");
+  createSyntheticMp4(hdClip, { width: 1280, height: 720, duration: 0.6, color: "green" });
+  const preRes = await precompressVideo({
+    inputPath: hdClip,
+    outputPath: preOut,
+    targetResolution: "480p",
+    maxFps: 24,
+  });
+  assert.equal(preRes.outputPath, preOut);
+  assert.ok(preRes.compressedBytes > 0);
+});
+
+test("FlowWorkflowRunner executes all 6 remote GPU nodes, video_input precompression + skip double precompress, video_matting mask, and releaseGpuAfterRun", async (t) => {
+  const submittedJobs = [];
+  let shutdownCalls = 0;
+
+  const mockFactory = () => ({
+    healthCheck: async () => ({
+      ok: true,
+      gpuName: "NVIDIA L4",
+      vramTotalGb: 24,
+      vramFreeGb: 20,
+      uptimeSec: 60,
+      idleTimeoutSec: 900,
+      idleRemainingSec: 840,
+      maxSessionSec: 3600,
+      capabilities: [
+        "bgm_gen",
+        "video_upscale",
+        "motion_transfer",
+        "sfx_gen",
+        "tts_lipsync",
+        "video_matting",
+      ],
+      activeJobId: null,
+    }),
+    submitJob: async ({ taskType, idempotencyKey, params, files }) => {
+      const jobId = `rj_${submittedJobs.length + 1}_${taskType}`;
+      submittedJobs.push({ jobId, taskType, idempotencyKey, params, files });
+      return { jobId, status: "queued", deduplicated: false };
+    },
+    pollJobUntilDone: async (jobId, { onProgress }) => {
+      onProgress?.({ progress: 60, message: "Halfway", status: "running", runtimeSec: 3.5 });
+      const isAudio = jobId.includes("bgm_gen") || jobId.includes("sfx_gen");
+      const isMatting = jobId.includes("video_matting");
+      return {
+        jobId,
+        status: "completed",
+        progress: 100,
+        message: "Done",
+        runtimeSec: 12,
+        outputMeta: {
+          filename: isAudio ? "out.wav" : "out.mp4",
+          mimeType: isAudio ? "audio/wav" : "video/mp4",
+          sha256: crypto.createHash("sha256").update(`primary:${jobId}`).digest("hex"),
+          ...(isMatting
+            ? {
+                hasMask: true,
+                maskFilename: "mask.mp4",
+                maskMimeType: "video/mp4",
+                maskSha256: crypto.createHash("sha256").update(`mask:${jobId}`).digest("hex"),
+              }
+            : {}),
+        },
+      };
+    },
+    downloadArtifact: async (jobId, destPath, { kind = "primary" } = {}) => {
+      fs.mkdirSync(path.dirname(destPath), { recursive: true });
+      const payload = Buffer.from(`${kind}:${jobId}`);
+      fs.writeFileSync(destPath, payload);
+      return {
+        path: destPath,
+        bytes: payload.length,
+        sha256: crypto.createHash("sha256").update(payload).digest("hex"),
+        mimeType: destPath.endsWith(".wav") ? "audio/wav" : "video/mp4",
+      };
+    },
+    cancelJob: async () => ({ ok: true }),
+    getJob: async () => ({ status: "completed", runtimeSec: 12 }),
+    shutdown: async () => {
+      shutdownCalls += 1;
+      return { ok: true, shuttingDown: true };
+    },
+  });
+
+  const { dir, store, workflowStore, runner, precompressCalls, concatCalls } = setupRunnerEnv(t, {
+    remoteWorkerClientFactory: mockFactory,
+  });
+
+  store.updateSettings({ remoteWorkerReleaseAfterRun: true });
+
+  const charPng = path.join(dir, "char.png");
+  const rawVideo = path.join(dir, "dance.mp4");
+  const refWav = path.join(dir, "voice.wav");
+  fs.writeFileSync(charPng, Buffer.from("png-char"));
+  fs.writeFileSync(rawVideo, Buffer.from("mp4-dance-v1"));
+  fs.writeFileSync(refWav, Buffer.from("wav-voice"));
+
+  const wf = workflowStore.saveWorkflow({
+    name: "Full Remote GPU Pipeline",
+    nodes: [
+      { id: "m_char", type: "media", position: { x: 0, y: 0 }, data: { config: { mediaPaths: [charPng], mode: "list" } } },
+      { id: "v_in", type: "video_input", position: { x: 0, y: 120 }, data: { config: { videoPath: rawVideo, precompress: true, targetResolution: "480p", maxFps: 24 } } },
+      { id: "mt", type: "motion_transfer", position: { x: 240, y: 60 }, data: { config: { mode: "move", resolution: "480p", steps: 16, precompress: true } } },
+      { id: "up", type: "video_upscale", position: { x: 460, y: 60 }, data: { config: { scale: 2, targetFps: "60", denoise: 0.3 } } },
+      { id: "mat", type: "video_matting", position: { x: 680, y: 60 }, data: { config: { mode: "matting", backgroundColor: "green", refineEdges: true } } },
+      { id: "p_bgm", type: "prompt", position: { x: 0, y: 260 }, data: { config: { text: "epic synth" } } },
+      { id: "bgm", type: "bgm_gen", position: { x: 240, y: 260 }, data: { config: { durationSec: 15, instrumental: true } } },
+      { id: "sfx", type: "sfx_gen", position: { x: 460, y: 260 }, data: { config: { prompt: "footsteps", alignment: "frame_sync" } } },
+      { id: "lip", type: "tts_lipsync", position: { x: 680, y: 260 }, data: { config: { text: "Hello", refAudioPath: refWav } } },
+      { id: "cat", type: "video_concat", position: { x: 900, y: 120 }, data: { config: { slots: ["clip_1", "clip_2"], bgmVolume: 0.4 } } },
+      { id: "out", type: "output", position: { x: 1120, y: 120 }, data: { config: { label: "Final" } } },
+      { id: "out_sfx", type: "output", position: { x: 700, y: 380 }, data: { config: { label: "SFX" } } },
+    ],
+    edges: [
+      { id: "e1", source: "m_char", sourceHandle: "image", target: "mt", targetHandle: "character" },
+      { id: "e2", source: "v_in", sourceHandle: "video", target: "mt", targetHandle: "drivingVideo" },
+      { id: "e3", source: "mt", sourceHandle: "video", target: "up", targetHandle: "video" },
+      { id: "e4", source: "up", sourceHandle: "video", target: "mat", targetHandle: "video" },
+      { id: "e5", source: "p_bgm", sourceHandle: "out", target: "bgm", targetHandle: "prompt" },
+      { id: "e6", source: "mt", sourceHandle: "video", target: "sfx", targetHandle: "video" },
+      { id: "e7", source: "mat", sourceHandle: "video", target: "lip", targetHandle: "video" },
+      { id: "e8", source: "lip", sourceHandle: "video", target: "cat", targetHandle: "clip_1" },
+      { id: "e9", source: "mat", sourceHandle: "mask", target: "cat", targetHandle: "clip_2" },
+      { id: "e10", source: "bgm", sourceHandle: "audio", target: "cat", targetHandle: "bgm" },
+      { id: "e11", source: "cat", sourceHandle: "video", target: "out", targetHandle: "media" },
+      { id: "e12", source: "sfx", sourceHandle: "audio", target: "out_sfx", targetHandle: "media" },
+    ],
+  });
+
+  const { run } = runner.startRun({ workflowId: wf.id });
+  const waited = await runner.waitForRun(run.id, { timeoutMs: 10000 });
+  assert.equal(waited.run.status, "completed", waited.run.error);
+
+  // video_input precompressed once; motion_transfer skipped double precompression because file was in workflowPrecompressedDir
+  assert.equal(precompressCalls.length, 1);
+  assert.ok(
+    precompressCalls[0].outputPath.startsWith(workflowStore.workflowPrecompressedDir + path.sep)
+  );
+
+  // All 6 remote tasks submitted with expected multipart field mappings
+  const byType = new Map(submittedJobs.map((j) => [j.taskType, j]));
+  assert.deepEqual([...byType.keys()].sort(), [
+    "bgm_gen",
+    "motion_transfer",
+    "sfx_gen",
+    "tts_lipsync",
+    "video_matting",
+    "video_upscale",
+  ]);
+  assert.ok(byType.get("motion_transfer").files.drivingVideo.startsWith(workflowStore.workflowPrecompressedDir));
+  assert.equal(byType.get("tts_lipsync").files.refAudio, refWav);
+
+  // video_matting downloaded both primary video and ?kind=mask into workflow-remote/
+  const matOut = waited.run.nodeStates.mat.outputs;
+  assert.ok(matOut.video.startsWith(workflowStore.workflowRemoteDir + path.sep));
+  assert.ok(matOut.mask.startsWith(workflowStore.workflowRemoteDir + path.sep));
+  assert.equal(fs.existsSync(matOut.video), true);
+  assert.equal(fs.existsSync(matOut.mask), true);
+
+  // isRecordedWorkflowMedia allows workflow-remote/ artifacts & precompressed/ video, rejects symlinks & non-media
+  assert.equal(workflowStore.isRecordedWorkflowMedia(matOut.video), true);
+  assert.equal(workflowStore.isRecordedWorkflowMedia(waited.run.nodeStates.bgm.outputs.audio), true);
+  assert.equal(workflowStore.isRecordedWorkflowMedia(waited.run.nodeStates.v_in.outputs.video), true);
+  const badRemoteTxt = path.join(workflowStore.workflowRemoteDir, "bad.txt");
+  fs.writeFileSync(badRemoteTxt, "no");
+  assert.equal(workflowStore.isRecordedWorkflowMedia(badRemoteTxt), false);
+  const outsideImg = path.join(dir, "outside.png");
+  fs.writeFileSync(outsideImg, "outside");
+  const escapeLink = path.join(workflowStore.workflowRemoteDir, "escape.png");
+  fs.symlinkSync(outsideImg, escapeLink);
+  assert.equal(workflowStore.isRecordedWorkflowMedia(escapeLink), false);
+
+  // video_concat received wired BGM path; output_sfx received audio mediaType
+  assert.equal(concatCalls.length, 1);
+  assert.equal(concatCalls[0].bgmPath, waited.run.nodeStates.bgm.outputs.audio);
+  assert.equal(waited.run.nodeStates.out_sfx.outputs.mediaType, "audio");
+
+  // CU ledger recorded 6 * 12s = 72s on L4 (5 CU/h -> ~0.1 CU)
+  const ledger = store.getRemoteLedger();
+  assert.equal(ledger.totalRuntimeSec, 72);
+  assert.ok(Math.abs(ledger.estimatedCuUsed - 0.1) < 0.001, `Expected ~0.1 CU, got ${ledger.estimatedCuUsed}`);
+
+  // releaseGpuAfterRun triggered shutdown() once in finally
+  assert.equal(shutdownCalls, 1);
+  assert.ok(ledger.lastShutdownAt);
+
+  // Overwriting rawVideo at same path changes size/mtime -> invalidates video_input cache & re-precompresses
+  fs.writeFileSync(rawVideo, Buffer.from("mp4-dance-v2-longer-payload"));
+  const { run: run2 } = runner.startRun({ workflowId: wf.id });
+  const waited2 = await runner.waitForRun(run2.id, { timeoutMs: 10000 });
+  assert.equal(waited2.run.status, "completed");
+  assert.equal(precompressCalls.length, 2);
+  assert.equal(waited2.run.nodeStates.v_in.cached, false);
+});
+
+test("Remote payload > 95 MiB on non-loopback URL throws REMOTE_PAYLOAD_TOO_LARGE before healthCheck/submitJob", async (t) => {
+  let healthCalls = 0;
+  let submitCalls = 0;
+
+  const { dir, store, workflowStore, runner } = setupRunnerEnv(t, {
+    remoteWorkerClientFactory: () => ({
+      healthCheck: async () => {
+        healthCalls += 1;
+        return { ok: true, gpuName: "NVIDIA L4", capabilities: ["video_upscale"] };
+      },
+      submitJob: async () => {
+        submitCalls += 1;
+        return { jobId: "never" };
+      },
+    }),
+  });
+
+  store.updateSettings({ remoteWorkerUrl: "https://remote-demo.trycloudflare.com" });
+
+  // Create a 96 MiB sparse file so statSync.size > CLOUDFLARE_MAX_UPLOAD_BYTES with ~0 disk usage
+  const hugeVideo = path.join(dir, "huge.mp4");
+  const fd = fs.openSync(hugeVideo, "w");
+  fs.ftruncateSync(fd, CLOUDFLARE_MAX_UPLOAD_BYTES + 1024 * 1024);
+  fs.closeSync(fd);
+
+  const wf = workflowStore.saveWorkflow({
+    name: "Oversize Payload Test",
+    nodes: [
+      { id: "vin", type: "video_input", position: { x: 0, y: 0 }, data: { config: { videoPath: hugeVideo, precompress: false, targetResolution: "original" } } },
+      { id: "up", type: "video_upscale", position: { x: 200, y: 0 }, data: { config: { scale: 2 } } },
+    ],
+    edges: [{ id: "e1", source: "vin", sourceHandle: "video", target: "up", targetHandle: "video" }],
+  });
+
+  const { run } = runner.startRun({ workflowId: wf.id });
+  const waited = await runner.waitForRun(run.id, { timeoutMs: 5000 });
+  assert.equal(waited.run.status, "failed");
+  assert.equal(waited.run.errorCode, "REMOTE_PAYLOAD_TOO_LARGE");
+  assert.equal(healthCalls, 0);
+  assert.equal(submitCalls, 0);
+});
+
+test("idempotencyKey force bypass, post-submit AbortSignal cancel race, and onProgress terminal-run guard", async (t) => {
+  const seenKeys = [];
+  let cancelledJobs = [];
+  let capturedOnProgress = null;
+  let pollCalls = 0;
+
+  let mode = "normal"; // "normal" | "post_submit_abort" | "mid_poll_abort"
+  let currentRunId = "";
+
+  const mockFactory = () => ({
+    healthCheck: async () => ({
+      ok: true,
+      gpuName: "Tesla T4",
+      capabilities: ["bgm_gen"],
+    }),
+    submitJob: async ({ idempotencyKey }) => {
+      seenKeys.push(idempotencyKey);
+      const jobId = `rj_${seenKeys.length}`;
+      if (mode === "post_submit_abort") {
+        // Simulate caller cancelling right as submitJob resolves
+        runner.cancelRun(currentRunId);
+      }
+      return { jobId, status: "queued", deduplicated: false };
+    },
+    pollJobUntilDone: async (jobId, { signal, onProgress }) => {
+      pollCalls += 1;
+      capturedOnProgress = onProgress;
+      onProgress?.({ progress: 40, message: "Generating", status: "running", runtimeSec: 2 });
+      if (mode === "mid_poll_abort") {
+        runner.cancelRun(currentRunId);
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        if (signal.aborted) {
+          const err = new FlowStoreError("CANCELLED", "工作流已取消");
+          throw err;
+        }
+      }
+      return {
+        jobId,
+        status: "completed",
+        progress: 100,
+        runtimeSec: 4,
+        outputMeta: { filename: "out.wav", mimeType: "audio/wav" },
+      };
+    },
+    downloadArtifact: async (_jobId, destPath) => {
+      fs.mkdirSync(path.dirname(destPath), { recursive: true });
+      fs.writeFileSync(destPath, Buffer.from("wav-bytes"));
+      return { path: destPath, bytes: 9, sha256: "abc", mimeType: "audio/wav" };
+    },
+    cancelJob: async (jobId) => {
+      cancelledJobs.push(jobId);
+      return { ok: true, cancelled: true, runtimeSec: 2 };
+    },
+    getJob: async () => ({ status: "cancelled", runtimeSec: 2 }),
+    shutdown: async () => ({ ok: true }),
+  });
+
+  const { workflowStore, runner } = setupRunnerEnv(t, {
+    remoteWorkerClientFactory: mockFactory,
+  });
+
+  const wf = workflowStore.saveWorkflow({
+    name: "Idempotency & Cancel Race",
+    nodes: [
+      { id: "bgm", type: "bgm_gen", position: { x: 0, y: 0 }, data: { config: { prompt: "ambient", durationSec: 10 } } },
+    ],
+    edges: [],
+  });
+
+  // 1. Normal run -> plain fingerprint
+  const r1 = runner.startRun({ workflowId: wf.id });
+  const w1 = await runner.waitForRun(r1.run.id, { timeoutMs: 5000 });
+  assert.equal(w1.run.status, "completed");
+  assert.equal(seenKeys.length, 1);
+  assert.ok(!seenKeys[0].includes(":force:"));
+
+  // Verify onProgress ignores updates once run is already terminal
+  capturedOnProgress({ progress: 12, message: "Late progress" });
+  const afterLate = workflowStore.getRun(r1.run.id);
+  assert.equal(afterLate.status, "completed");
+  assert.equal(afterLate.nodeStates.bgm.progress, 100);
+
+  // 2. Force run -> namespaced :force:<runId>
+  const r2 = runner.startRun({ workflowId: wf.id, force: true });
+  const w2 = await runner.waitForRun(r2.run.id, { timeoutMs: 5000 });
+  assert.equal(w2.run.status, "completed");
+  assert.equal(seenKeys.length, 2);
+  assert.equal(seenKeys[1], `${w2.run.nodeStates.bgm.fingerprint}:force:${r2.run.id}`);
+
+  // 3. Post-submit cancel race: cancelJob called immediately and pollJobUntilDone never invoked
+  const pollsBefore = pollCalls;
+  mode = "post_submit_abort";
+  const r3 = runner.startRun({ workflowId: wf.id, force: true });
+  currentRunId = r3.run.id;
+  const w3 = await runner.waitForRun(r3.run.id, { timeoutMs: 5000 });
+  assert.equal(w3.run.status, "cancelled");
+  assert.equal(pollCalls, pollsBefore, "Post-submit aborted run must not start polling");
+  assert.ok(cancelledJobs.includes("rj_3"));
+
+  // 4. Mid-poll cancel invokes cancelJob and marks cancelled
+  mode = "mid_poll_abort";
+  const r4 = runner.startRun({ workflowId: wf.id, force: true });
+  currentRunId = r4.run.id;
+  const w4 = await runner.waitForRun(r4.run.id, { timeoutMs: 5000 });
+  assert.equal(w4.run.status, "cancelled");
+  assert.ok(cancelledJobs.includes("rj_4"));
+});
+
+test("preset_mmd_motion_bgm passes DAG validation & projectSanitizedWorkflowForExport strips video_input/tts_lipsync paths and worker secrets", () => {
+  const preset = getPresetById("preset_mmd_motion_bgm");
+  assert.ok(preset, "preset_mmd_motion_bgm must exist");
+  assert.equal(preset.isPreset, true);
+  const g = validateWorkflowGraph(preset);
+  assert.ok(g.topoOrder.includes("drv_vid"));
+  assert.ok(g.topoOrder.includes("motion_1"));
+  assert.ok(g.topoOrder.includes("bgm_1"));
+  assert.ok(g.topoOrder.includes("concat_1"));
+
+  const sanitized = projectSanitizedWorkflowForExport({
+    id: "wf_export_remote_1",
+    name: "Remote Export",
+    description: "test",
+    isPreset: false,
+    createdAt: "2026-12-17T00:00:00.000Z",
+    updatedAt: "2026-12-17T00:00:00.000Z",
+    remoteWorkerUrl: "https://secret.trycloudflare.com",
+    remoteWorkerToken: "tok_never_export",
+    nodes: [
+      { id: "vin", type: "video_input", position: { x: 0, y: 0 }, data: { config: { videoPath: "/Users/alice/dance.mp4", precompress: true, targetResolution: "480p", maxFps: 24 } } },
+      { id: "lip", type: "tts_lipsync", position: { x: 200, y: 0 }, data: { config: { text: "hi", refAudioPath: "C:\\Users\\alice\\voice.wav" } } },
+      { id: "cat", type: "video_concat", position: { x: 400, y: 0 }, data: { config: { slots: ["clip_1", "clip_2"], bgmPath: "/tmp/bgm.mp3" } } },
+    ],
+    edges: [],
+  });
+
+  const wfOut = sanitized.workflow;
+  const vin = wfOut.nodes.find((n) => n.id === "vin");
+  const lip = wfOut.nodes.find((n) => n.id === "lip");
+  const cat = wfOut.nodes.find((n) => n.id === "cat");
+  assert.equal(vin.data.config.videoPath, "");
+  assert.equal(vin.data.config.placeholderFilename, "dance.mp4");
+  assert.equal(lip.data.config.refAudioPath, "");
+  assert.equal(lip.data.config.refAudioPlaceholderFilename, "voice.wav");
+  assert.equal(cat.data.config.bgmPath, "");
+  assert.equal(cat.data.config.bgmPlaceholderFilename, "bgm.mp3");
+  assert.equal("remoteWorkerUrl" in wfOut, false);
+  assert.equal("remoteWorkerToken" in wfOut, false);
+  assert.equal(JSON.stringify(sanitized).includes("tok_never_export"), false);
+  assert.equal(JSON.stringify(sanitized).includes("secret.trycloudflare.com"), false);
+});

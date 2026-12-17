@@ -85,6 +85,13 @@ export const WorkflowNodeShell: React.FC<WorkflowNodeShellProps> = ({
   const isRunning = nodeState?.status === "running";
   const isWaiting = nodeState?.status === "waiting_input";
   const isFailed = nodeState?.status === "failed";
+  const hasProgressPct =
+    isRunning && typeof nodeState?.progress === "number" && Number.isFinite(nodeState.progress);
+  const clampedProgress = hasProgressPct
+    ? Math.max(0, Math.min(100, Math.round(nodeState!.progress!)))
+    : 0;
+  const progressMessage =
+    isRunning && typeof nodeState?.progressMessage === "string" ? nodeState.progressMessage : "";
 
   return (
     <div
@@ -120,7 +127,10 @@ export const WorkflowNodeShell: React.FC<WorkflowNodeShellProps> = ({
               {statusPill.spinning ? (
                 <Loader2 size={10} strokeWidth={2.2} className="is-spinning" aria-hidden="true" />
               ) : null}
-              <span>{statusPill.label}</span>
+              <span>
+                {statusPill.label}
+                {hasProgressPct ? ` ${clampedProgress}%` : ""}
+              </span>
             </span>
           ) : null}
 
@@ -268,6 +278,27 @@ export const WorkflowNodeShell: React.FC<WorkflowNodeShellProps> = ({
       ) : null}
 
       <div className="wf-node-body nodrag nopan">{children}</div>
+
+      {isRunning && (hasProgressPct || progressMessage) ? (
+        <div className="wf-node-progress-wrap nodrag nopan" data-wf-node-progress={id}>
+          <div className="wf-node-progress-head">
+            <span className="wf-node-progress-msg" title={progressMessage || undefined}>
+              {progressMessage || t("wfNodeRunning")}
+            </span>
+            {hasProgressPct ? (
+              <span className="tabular-nums">{clampedProgress}%</span>
+            ) : null}
+          </div>
+          {hasProgressPct ? (
+            <div className="wf-node-progress-track" aria-hidden="true">
+              <div
+                className="wf-node-progress-bar"
+                style={{ width: `${clampedProgress}%` }}
+              />
+            </div>
+          ) : null}
+        </div>
+      ) : null}
 
       {nodeState?.error ? (
         <div className="wf-node-error nodrag nopan" role="alert">

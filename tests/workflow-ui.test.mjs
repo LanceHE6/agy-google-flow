@@ -994,8 +994,8 @@ test("Google Flow Studio Workflow Canvas UI acceptance suite", async (t) => {
     await context.close();
   });
 
-  // 4. Interactive Flows: 4 Presets & Clone, Send to Canvas, Picker waiting_input Resume, Output Lightbox & Save-As, Export/Import JSON
-  await t.test("Interactive flows: 4 presets clone, Gallery Send to Canvas, picker waiting_input resume, output lightbox/save-as, export/import JSON", async () => {
+  // 4. Interactive Flows: 5 Presets & Clone, Send to Canvas, Picker waiting_input Resume, Output Lightbox & Save-As, Export/Import JSON
+  await t.test("Interactive flows: 5 presets clone, Gallery Send to Canvas, picker waiting_input resume, output lightbox/save-as, export/import JSON", async () => {
     const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, acceptDownloads: true });
     const page = await context.newPage();
     const errors = await attachErrorListeners(page);
@@ -1202,10 +1202,10 @@ test("Google Flow Studio Workflow Canvas UI acceptance suite", async (t) => {
     assert.equal(await frame.locator("#composer-slot").count(), 0);
     await frame.locator('[data-wf-node-type="media"] img[alt="gal_1.png"]').waitFor({ state: "visible" });
 
-    // 4b. Built-in 4 presets modal -> preview -> clone preset to editable workflow
+    // 4b. Built-in 5 presets modal -> preview -> clone preset to editable workflow
     await frame.locator("#btn-wf-presets").click();
     await frame.locator("#wf-presets-modal").waitFor({ state: "visible" });
-    assert.equal(await frame.locator("#wf-presets-modal [data-preset-card]").count(), 4, "Must render all 4 built-in presets");
+    assert.equal(await frame.locator("#wf-presets-modal [data-preset-card]").count(), 5, "Must render all 5 built-in presets");
     for (const p of PRESETS) {
       assert.equal(await frame.locator(`[data-preset-card="${p.id}"]`).count(), 1);
     }
@@ -1523,6 +1523,234 @@ test("Google Flow Studio Workflow Canvas UI acceptance suite", async (t) => {
     await frame.locator("#btn-save-settings").click();
     await frame.locator("#settings-drawer").waitFor({ state: "detached" });
     assert.equal((await frame.locator("#btn-view-workflow").innerText()).trim(), "画布");
+
+    assert.deepEqual(errors, []);
+    await context.close();
+  });
+
+  // 6. v1.2.0 Remote GPU nodes, #ec4899 audio port, wired BGM VideoConcat controls, progress bar, Output audio player & Toolbar GPU shutdown
+  await t.test("v1.2.0 Remote GPU nodes, audio port (#ec4899), wired BGM concat controls, node progress bar, audio Output & Toolbar GPU shutdown", async () => {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 960 } });
+    const page = await context.newPage();
+    const errors = await attachErrorListeners(page);
+
+    const audioOutPath = "/tmp/flow-outputs/bgm_out.wav";
+    const remoteWf = {
+      id: "wf_remote_all_7",
+      name: "Remote GPU All 7 Nodes",
+      description: "Verifies all v1.2.0 nodes, audio port, progress, audio output",
+      isPreset: false,
+      nodes: [
+        { id: "vin_1", type: "video_input", position: { x: 0, y: 0 }, data: { config: { videoPath: "/tmp/dance.mp4", precompress: true, targetResolution: "480p", maxFps: 24 } } },
+        { id: "bgm_1", type: "bgm_gen", position: { x: 0, y: 260 }, data: { config: { prompt: "synthwave", durationSec: 15, instrumental: true, tags: "", seed: null } } },
+        { id: "mt_1", type: "motion_transfer", position: { x: 320, y: 0 }, data: { config: { mode: "move", resolution: "480p", steps: 20, precompress: true, seed: null } } },
+        { id: "up_1", type: "video_upscale", position: { x: 640, y: 0 }, data: { config: { scale: 2, targetFps: "60", denoise: 0.3 } } },
+        { id: "sfx_1", type: "sfx_gen", position: { x: 640, y: 260 }, data: { config: { prompt: "steps", alignment: "frame_sync", durationSec: null, seed: null } } },
+        { id: "lip_1", type: "tts_lipsync", position: { x: 960, y: 0 }, data: { config: { text: "Hi", voicePreset: "default", refAudioPath: "", speed: 1, seed: null } } },
+        { id: "mat_1", type: "video_matting", position: { x: 960, y: 260 }, data: { config: { mode: "matting", backgroundColor: "green", refineEdges: true } } },
+        { id: "cat_1", type: "video_concat", position: { x: 1280, y: 0 }, data: { config: { slots: ["clip_1", "clip_2"], transition: "none", transitionDuration: 0.5, bgmPath: "", bgmVolume: 0.45, muteOriginalAudio: false, bgmFadeOut: 1.0 } } },
+        { id: "out_audio", type: "output", position: { x: 1280, y: 340 }, data: { config: { label: "BGM Out" } } },
+      ],
+      edges: [
+        { id: "e_vin_mt", source: "vin_1", sourceHandle: "video", target: "mt_1", targetHandle: "drivingVideo" },
+        { id: "e_bgm_cat", source: "bgm_1", sourceHandle: "audio", target: "cat_1", targetHandle: "bgm" },
+        { id: "e_bgm_out", source: "bgm_1", sourceHandle: "audio", target: "out_audio", targetHandle: "media" },
+      ],
+      createdAt: "2026-12-17T00:00:00.000Z",
+      updatedAt: "2026-12-17T00:00:00.000Z",
+    };
+
+    const activeRun = {
+      id: "wfrun_remote_ui_1",
+      workflowId: "wf_remote_all_7",
+      workflowName: "Remote GPU All 7 Nodes",
+      projectId: "proj_wf_1",
+      granularity: "full",
+      startNodeId: null,
+      force: false,
+      status: "running",
+      waitingNodeId: null,
+      error: "",
+      errorCode: null,
+      nodeStates: {
+        bgm_1: {
+          status: "running",
+          progress: 65,
+          progressMessage: "Synthesizing stems",
+          outputs: {},
+        },
+        out_audio: {
+          status: "completed",
+          outputs: { mediaType: "audio", items: [audioOutPath] },
+        },
+      },
+      createdAt: "2026-12-17T00:00:00.000Z",
+      updatedAt: "2026-12-17T00:00:05.000Z",
+    };
+
+    await page.goto(server.url);
+    await page.exposeFunction("__handleToolCall", async (name, args) => {
+      if (name === "get_state") {
+        const base = defaultStatePayload({ jobs: [] });
+        base.settings.remoteWorkerUrl = "https://gpu.trycloudflare.com";
+        base.settings.remoteWorkerTokenSet = true;
+        base.settings.remoteWorkerTokenMask = "••••1234";
+        base.remoteLedger = {
+          monthKey: "2026-12",
+          estimatedCuUsed: 4.5,
+          totalRuntimeSec: 3240,
+          lastGpuName: "NVIDIA L4",
+          lastHealth: {
+            ok: true,
+            gpuName: "NVIDIA L4",
+            vramTotalGb: 24,
+            vramFreeGb: 20,
+            idleRemainingSec: 600,
+            activeJobId: null,
+          },
+        };
+        return { content: [{ type: "text", text: "ok" }], structuredContent: base };
+      }
+      if (name === "flow_list_models") return defaultModelsResponse();
+      if (name === "flow_list_workflows") {
+        return {
+          content: [{ type: "text", text: "ok" }],
+          structuredContent: { ok: true, presets: PRESETS, workflows: [remoteWf] },
+        };
+      }
+      if (name === "list_workflow_runs") {
+        return {
+          content: [{ type: "text", text: "ok" }],
+          structuredContent: { ok: true, runs: [activeRun] },
+        };
+      }
+      if (name === "get_media_preview") {
+        if (args.path === audioOutPath) {
+          return {
+            content: [{ type: "text", text: "ok" }],
+            structuredContent: {
+              path: audioOutPath,
+              mimeType: "audio/wav",
+              previewable: true,
+              dataUrl: "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAAAA=",
+            },
+          };
+        }
+        return {
+          content: [{ type: "text", text: "ok" }],
+          structuredContent: { path: args.path, mimeType: "image/png", previewable: true, dataUrl: TINY_PNG_DATA_URL },
+        };
+      }
+      if (name === "flow_shutdown_remote_worker") {
+        return {
+          content: [{ type: "text", text: "ok" }],
+          structuredContent: {
+            ok: true,
+            shuttingDown: true,
+            remoteLedger: { monthKey: "2026-12", estimatedCuUsed: 4.5, totalRuntimeSec: 3240, lastGpuName: "NVIDIA L4", lastHealth: null },
+          },
+        };
+      }
+      return { content: [{ type: "text", text: "ok" }], structuredContent: { ok: true } };
+    });
+
+    await page.evaluate(() => window.__mountStudio());
+    const frame = page.frameLocator("#studio-frame");
+    const frameHandle = await page.$("#studio-frame");
+    const contentFrame = await frameHandle.contentFrame();
+
+    await frame.locator("#btn-view-workflow").click();
+    await frame.locator('[data-wf-node-id="bgm_1"]').waitFor({ state: "visible" });
+
+    // 1. All 7 new node cards render
+    for (const nt of [
+      "video_input",
+      "bgm_gen",
+      "video_upscale",
+      "motion_transfer",
+      "sfx_gen",
+      "tts_lipsync",
+      "video_matting",
+    ]) {
+      assert.equal(
+        await frame.locator(`.react-flow__node [data-wf-node-type="${nt}"]`).count(),
+        1,
+        `Missing canvas node card for '${nt}'`
+      );
+    }
+
+    // 2. #ec4899 audio port token + handle computed color
+    const audioPortCheck = await contentFrame.evaluate(() => {
+      const token = getComputedStyle(document.documentElement).getPropertyValue("--port-audio").trim();
+      const handle = document.querySelector('.react-flow__handle[data-port-type="audio"]');
+      return {
+        token,
+        bg: handle ? getComputedStyle(handle).backgroundColor : null,
+      };
+    });
+    assert.equal(audioPortCheck.token, "#ec4899");
+    assert.equal(audioPortCheck.bg, "rgb(236, 72, 153)");
+
+    // 3. Node palette contains all 7 new node types
+    await frame.locator("#btn-wf-add-node").click();
+    await frame.locator("#wf-node-palette-menu").waitFor({ state: "visible" });
+    for (const nt of [
+      "video_input",
+      "bgm_gen",
+      "video_upscale",
+      "motion_transfer",
+      "sfx_gen",
+      "tts_lipsync",
+      "video_matting",
+    ]) {
+      assert.equal(await frame.locator(`#wf-node-palette-menu [data-add-node="${nt}"]`).count(), 1);
+    }
+    await frame.locator("#btn-wf-add-node").click();
+
+    // 4. VideoConcatNode reveals wired BGM controls (volume/fadeOut/mute) even when bgmPath is empty
+    const concatNode = frame.locator('[data-wf-node-id="cat_1"]');
+    await concatNode.locator('input[type="checkbox"]').waitFor({ state: "visible" });
+    assert.ok(
+      (await concatNode.locator('input[type="range"]').count()) >= 2,
+      "Wired bgm edge must reveal bgmVolume and bgmFadeOut sliders"
+    );
+
+    // 5. Running remote node shows percentage pill + .wf-node-progress-wrap bar + progressMessage
+    const bgmNode = frame.locator('[data-wf-node-id="bgm_1"]');
+    await bgmNode.locator('[data-node-status="running"]').getByText("65%").waitFor({ state: "visible" });
+    await bgmNode.locator(`[data-wf-node-progress="bgm_1"]`).getByText("Synthesizing stems").waitFor({ state: "visible" });
+
+    // 6. OutputNode audio player (<audio controls class="wf-audio-player">)
+    const audioOutNode = frame.locator('[data-wf-node-id="out_audio"]');
+    await audioOutNode.locator("audio.wf-audio-player[controls]").waitFor({ state: "visible" });
+
+    // 7. Toolbar GPU status pill & Release GPU button
+    await frame.locator("#wf-remote-gpu-status").getByText("NVIDIA L4").waitFor({ state: "visible" });
+    await frame.locator("#btn-wf-shutdown-gpu").click();
+    await page.waitForFunction(
+      () =>
+        Array.isArray(window.__mcpCalls) &&
+        window.__mcpCalls.some(
+          (c) => c.method === "tools/call" && c.params?.name === "flow_shutdown_remote_worker"
+        ),
+      null,
+      { timeout: 5000 }
+    );
+
+    const calls = await page.evaluate(() => window.__mcpCalls);
+    const toolCalls = calls.filter((c) => c.method === "tools/call").map((c) => c.params);
+    assert.ok(toolCalls.some((p) => p.name === "flow_shutdown_remote_worker"));
+
+    // 8. Check light & dark theme + zero horizontal overflow / overlaps
+    const invLight = await inspectFrameInvariants(contentFrame);
+    assert.equal(invLight.overflowX, false);
+    assert.deepEqual(invLight.overlaps, []);
+
+    await frame.locator("#btn-toggle-theme").click();
+    await page.waitForTimeout(220);
+    const invDark = await inspectFrameInvariants(contentFrame);
+    assert.equal(invDark.overflowX, false);
+    assert.deepEqual(invDark.overlaps, []);
 
     assert.deepEqual(errors, []);
     await context.close();

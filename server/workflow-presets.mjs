@@ -465,6 +465,117 @@ const RAW_PRESETS = [
       { id: "e_concat1_out1", source: "concat1", sourceHandle: "video", target: "out1", targetHandle: "media" },
     ],
   },
+  {
+    id: "preset_mmd_motion_bgm",
+    name: "MMD / 参考视频动作复刻 + AI 配乐",
+    description:
+      "导入本地参考视频与角色图，在 Remote GPU 上逐帧复刻舞蹈/动作并生成同步 AI 背景音乐，最后本机混音合成成片。",
+    nodes: [
+      {
+        id: "char_ref",
+        type: "media",
+        position: { x: 40, y: 40 },
+        data: {
+          label: "角色参考图",
+          config: {
+            mediaPaths: [],
+            mode: "single",
+            placeholderFilenames: ["character.png"],
+          },
+        },
+      },
+      {
+        id: "drv_vid",
+        type: "video_input",
+        position: { x: 40, y: 340 },
+        data: {
+          label: "参考动作视频",
+          config: {
+            videoPath: "",
+            precompress: true,
+            targetResolution: "480p",
+            maxFps: 24,
+            placeholderFilename: "dance-reference.mp4",
+          },
+        },
+      },
+      {
+        id: "motion_1",
+        type: "motion_transfer",
+        position: { x: 400, y: 120 },
+        data: {
+          label: "动作复刻渲染",
+          config: {
+            mode: "move",
+            resolution: "480p",
+            steps: 20,
+            precompress: true,
+            seed: null,
+          },
+        },
+      },
+      {
+        id: "bgm_prompt",
+        type: "prompt",
+        position: { x: 400, y: 500 },
+        data: {
+          label: "配乐提示词",
+          config: {
+            text: "Energetic J-pop anime dance track, bright synth leads, punchy drums, 128 BPM",
+          },
+        },
+      },
+      {
+        id: "bgm_1",
+        type: "bgm_gen",
+        position: { x: 740, y: 480 },
+        data: {
+          label: "AI 背景配乐",
+          config: {
+            prompt: "",
+            durationSec: 15,
+            instrumental: true,
+            tags: "j-pop, anime, dance",
+            seed: null,
+          },
+        },
+      },
+      {
+        id: "concat_1",
+        type: "video_concat",
+        position: { x: 1080, y: 200 },
+        data: {
+          label: "音画混音合成",
+          config: {
+            slots: ["clip_1", "clip_2"],
+            transition: "none",
+            transitionDuration: 0.5,
+            bgmPath: "",
+            bgmVolume: 0.45,
+            muteOriginalAudio: false,
+            bgmFadeOut: 1.0,
+          },
+        },
+      },
+      {
+        id: "out_1",
+        type: "output",
+        position: { x: 1440, y: 220 },
+        data: {
+          label: "最终成片",
+          config: { label: "最终成片" },
+        },
+      },
+    ],
+    edges: [
+      { id: "e_char_motion", source: "char_ref", sourceHandle: "image", target: "motion_1", targetHandle: "character" },
+      { id: "e_drv_motion", source: "drv_vid", sourceHandle: "video", target: "motion_1", targetHandle: "drivingVideo" },
+      { id: "e_motion_concat", source: "motion_1", sourceHandle: "video", target: "concat_1", targetHandle: "clip_1" },
+      { id: "e_bgmp_bgm", source: "bgm_prompt", sourceHandle: "out", target: "bgm_1", targetHandle: "prompt" },
+      { id: "e_bgm_concat", source: "bgm_1", sourceHandle: "audio", target: "concat_1", targetHandle: "bgm" },
+      { id: "e_concat_out", source: "concat_1", sourceHandle: "video", target: "out_1", targetHandle: "media" },
+    ],
+  },
 ];
 
 export const PRESETS = RAW_PRESETS.map((raw) => buildPreset(raw));

@@ -1,7 +1,7 @@
 # Google Flow Studio 插件规则
 
-- 与 Google Flow 交互时，优先直接调用 `google-flow_studio` MCP 工具：`flow_get_account_status`、`flow_generate`、`flow_get_job`、`flow_cancel_job`、`flow_list_models`、`open_studio`、`flow_extract_keyframes`，以及节点画布工作流工具 `flow_list_workflows`、`flow_get_workflow`、`flow_save_workflow`、`flow_delete_workflow`、`flow_run_workflow`、`flow_resume_workflow_run`、`flow_get_workflow_run`、`flow_cancel_workflow_run`。
-- **参考视频复刻工作流**：当用户提供本地参考视频要求复刻动作与内容时，可先调用 `flow_extract_keyframes` 批量抽取动作关键帧，再在工作流中使用 `motion_script`（时间轴动作脚本节点）结合 `image_gen`（角色换装/关键帧）与 `video_gen`（首尾帧模式）+ `video_concat` 完成分段复刻与拼接。
+- 与 Google Flow 交互时，优先直接调用 `google-flow_studio` MCP 工具：`flow_get_account_status`、`flow_generate`、`flow_get_job`、`flow_cancel_job`、`flow_list_models`、`open_studio`、`flow_extract_keyframes`，节点画布工作流工具 `flow_list_workflows`、`flow_get_workflow`、`flow_save_workflow`、`flow_delete_workflow`、`flow_run_workflow`、`flow_resume_workflow_run`、`flow_get_workflow_run`、`flow_cancel_workflow_run`，以及 Remote GPU Worker 工具 `flow_check_remote_worker`、`flow_shutdown_remote_worker`。
+- **参考视频复刻工作流**：当用户提供本地参考视频要求复刻动作与内容时，可先调用 `flow_extract_keyframes` 批量抽取动作关键帧，再在工作流中使用 `motion_script`（时间轴动作脚本节点）结合 `image_gen`（角色换装/关键帧）与 `video_gen`（首尾帧模式）+ `video_concat` 完成分段复刻与拼接；若已部署 Colab / Remote GPU Worker（`colab/google_flow_worker.ipynb`），优先使用 `video_input` + `motion_transfer` + `bgm_gen` + `video_concat`（如 `preset_mmd_motion_bgm`）完成逐帧动作复刻与 AI 配乐混音。
 - 当用户说「打开 Google Flow」「用 Flow 生图 / 生视频」或询问账号、积分与队列状态时，遵循 `google-flow` skill，使用上述直接 MCP 工具并按需调用 `open_studio`（可传 `view: "workflow"` 与 `workflowId` 打开节点画布）打开或刷新侧边栏工作台。
 - **工作流运行与选图卡点处理**：
   - 调用 `flow_run_workflow` 后若返回 `waitingForInput: true`（`picker` 选图卡点），向用户展示 `candidates` 候选图供选择，随后调用 `flow_resume_workflow_run({ runId, selectedIndices })`（或 `selectedPaths`）继续执行下游；若返回 `timedOutWhileWaiting: true`，轮询 `flow_get_workflow_run({ runId })` 直至完成、暂停或中止。
@@ -11,4 +11,8 @@
 - 当用户消息包含 `[google-flow-action:login]`、`[google-flow-action:check_login]` 或 `[google-flow-action:generate]` 时，必须先阅读并严格遵循 `google-flow` skill 的对应流程：
   - `[google-flow-action:login]` / `[google-flow-action:check_login]`：调用 `flow_get_account_status({ refresh: true })` 检查持久化会话与实时积分，并同步 `open_studio`；若未登录或会话受阻，引导用户在侧边栏「账号 / Cookie」面板使用「独立窗口登录」或导入本地浏览器 Cookie 后再次检测。
   - `[google-flow-action:generate]`（如侧边栏「AI 润色并生成」触发）：保留用户原意，按需将中文提示词润色/翻译为清晰的英文 `optimizedPrompt`，再调用 `flow_generate({ ..., wait: true })` 执行真实生成；若返回 `timedOutWhileWaiting: true`（常见于较长的视频渲染），轮询 `flow_get_job({ jobId })` 直至任务完成或失败，并按上述规则在聊天栏回显结果。
-- 严格安全边界：遇到登录墙（`AUTH_REQUIRED`）、二次验证、账号选择（`NEEDS_ATTENTION`）、交互式 CAPTCHA 或 `PUBLIC_ERROR_UNUSUAL_ACTIVITY`（`CAPTCHA_OR_CHALLENGE`）时（无论单次任务还是工作流执行），**必须立即停止并保留已完成的上游缓存，提示用户手动完成验证或重新导入 Cookie，绝不尝试绕过**；严禁在日志、状态文件或回复中输出原始 Cookie / Token。
+- 严格安全与防超量消费边界：
+  - 遇到登录墙（`AUTH_REQUIRED`）、二次验证、账号选择（`NEEDS_ATTENTION`）、交互式 CAPTCHA 或 `PUBLIC_ERROR_UNUSUAL_ACTIVITY`（`CAPTCHA_OR_CHALLENGE`）时（无论单次任务还是工作流执行），**必须立即停止并保留已完成的上游缓存，提示用户手动完成验证或重新导入 Cookie，绝不尝试绕过**。
+  - 遇到积分/算力熔断错误（`GPU_MODEL_BLOCKED`、`CU_CAP_EXCEEDED`、`CREDIT_CAP_EXCEEDED`、`CREDIT_RESERVE_REACHED`、`INSUFFICIENT_CREDITS`）时，**绝不绕过或调高限额、绝不点击任何购买积分/升级付费按钮**，必须如实向用户汇报当前消耗、水位线与阻断原因，由用户明确决策或调整配置；远程 GPU 任务失败或 OOM 时**绝不自动重试**，避免空烧 Colab Compute Units。
+  - 任务结束后若用户不再继续使用远程算力，提醒或按用户要求调用 `flow_shutdown_remote_worker` 主动触发 Colab `unassign()` 释放运行时。
+  - 严禁在日志、状态文件、工作流导出或回复中输出原始 Cookie 与 Remote GPU Worker Bearer Token（`remoteWorkerToken`）。

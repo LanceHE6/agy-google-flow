@@ -16,6 +16,8 @@ import {
 import type {
   MediaPreviewEntry,
   ModelsState,
+  RemoteHealthSnapshot,
+  RemoteLedgerState,
 } from "../../lib/studio-types";
 import type { ThemeMode } from "../../lib/theme";
 import type {
@@ -52,6 +54,13 @@ import { PickerNode } from "./nodes/PickerNode";
 import { FrameExtractNode } from "./nodes/FrameExtractNode";
 import { VideoConcatNode } from "./nodes/VideoConcatNode";
 import { OutputNode } from "./nodes/OutputNode";
+import { BgmGenNode } from "./nodes/BgmGenNode";
+import { VideoUpscaleNode } from "./nodes/VideoUpscaleNode";
+import { VideoInputNode } from "./nodes/VideoInputNode";
+import { MotionTransferNode } from "./nodes/MotionTransferNode";
+import { SfxGenNode } from "./nodes/SfxGenNode";
+import { TtsLipsyncNode } from "./nodes/TtsLipsyncNode";
+import { VideoMattingNode } from "./nodes/VideoMattingNode";
 
 const NODE_TYPES: NodeTypes = {
   prompt: PromptNode as NodeTypes[string],
@@ -64,6 +73,13 @@ const NODE_TYPES: NodeTypes = {
   frame_extract: FrameExtractNode as NodeTypes[string],
   video_concat: VideoConcatNode as NodeTypes[string],
   output: OutputNode as NodeTypes[string],
+  bgm_gen: BgmGenNode as NodeTypes[string],
+  video_upscale: VideoUpscaleNode as NodeTypes[string],
+  video_input: VideoInputNode as NodeTypes[string],
+  motion_transfer: MotionTransferNode as NodeTypes[string],
+  sfx_gen: SfxGenNode as NodeTypes[string],
+  tts_lipsync: TtsLipsyncNode as NodeTypes[string],
+  video_matting: VideoMattingNode as NodeTypes[string],
 };
 
 const EDGE_TYPES: EdgeTypes = {
@@ -101,10 +117,16 @@ export interface WorkflowWorkspaceProps {
   onResumeRun: () => void;
   onResumePicker: (nodeId: string, selectedIndices: number[], selectedPaths: string[]) => void;
   onUploadMediaToNode: (nodeId: string, file: File) => void;
+  onBrowseVideoFile: (nodeId: string) => void;
   onOpenGalleryPicker: (nodeId: string) => void;
   onOpenLightbox: (filePath: string, jobId?: string) => void;
   onSaveMediaCopy: (filePath: string) => void;
   onEnsurePreview: (filePath: string, isVideo?: boolean) => void;
+  remoteWorkerConfigured?: boolean;
+  remoteLedger?: RemoteLedgerState | null;
+  remoteHealth?: RemoteHealthSnapshot | null;
+  busyRemoteShutdown?: boolean;
+  onShutdownRemoteWorker?: () => void;
 }
 
 const WorkflowWorkspaceInner: React.FC<WorkflowWorkspaceProps> = ({
@@ -136,10 +158,16 @@ const WorkflowWorkspaceInner: React.FC<WorkflowWorkspaceProps> = ({
   onResumeRun,
   onResumePicker,
   onUploadMediaToNode,
+  onBrowseVideoFile,
   onOpenGalleryPicker,
   onOpenLightbox,
   onSaveMediaCopy,
   onEnsurePreview,
+  remoteWorkerConfigured,
+  remoteLedger,
+  remoteHealth,
+  busyRemoteShutdown,
+  onShutdownRemoteWorker,
 }) => {
   const { t, lang } = useI18n();
   const reactFlow = useReactFlow<RfWorkflowNode, RfWorkflowEdge>();
@@ -487,6 +515,7 @@ const WorkflowWorkspaceInner: React.FC<WorkflowWorkspaceProps> = ({
       activeRun,
       previewCache,
       modelsState,
+      remoteHealth: remoteHealth || remoteLedger?.lastHealth || null,
       isPreset: Boolean(activeWorkflow.isPreset),
       busyRun,
       busyUpload,
@@ -497,6 +526,7 @@ const WorkflowWorkspaceInner: React.FC<WorkflowWorkspaceProps> = ({
       onRunFromNode,
       onResumePicker,
       onUploadMediaToNode,
+      onBrowseVideoFile,
       onOpenGalleryPicker,
       onOpenLightbox,
       onSaveMediaCopy,
@@ -506,6 +536,8 @@ const WorkflowWorkspaceInner: React.FC<WorkflowWorkspaceProps> = ({
       activeRun,
       previewCache,
       modelsState,
+      remoteHealth,
+      remoteLedger?.lastHealth,
       activeWorkflow.isPreset,
       busyRun,
       busyUpload,
@@ -516,6 +548,7 @@ const WorkflowWorkspaceInner: React.FC<WorkflowWorkspaceProps> = ({
       onRunFromNode,
       onResumePicker,
       onUploadMediaToNode,
+      onBrowseVideoFile,
       onOpenGalleryPicker,
       onOpenLightbox,
       onSaveMediaCopy,
@@ -566,6 +599,11 @@ const WorkflowWorkspaceInner: React.FC<WorkflowWorkspaceProps> = ({
           }
         }}
         onToggleMinimap={() => setShowMinimap((v) => !v)}
+        remoteWorkerConfigured={remoteWorkerConfigured}
+        remoteLedger={remoteLedger}
+        remoteHealth={remoteHealth}
+        busyRemoteShutdown={busyRemoteShutdown}
+        onShutdownRemoteWorker={onShutdownRemoteWorker}
       />
 
       <div className="wf-canvas-stage" id="wf-canvas-stage">

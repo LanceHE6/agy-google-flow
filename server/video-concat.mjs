@@ -148,7 +148,7 @@ function normalizeTransitionDuration(val) {
   return Math.max(0.2, Math.min(2.0, Math.round(n * 10) / 10));
 }
 
-async function probeVideoMeta(videoPath, { signal, execFileFn = nodeExecFile, ffmpegBin = "ffmpeg" } = {}) {
+export async function probeVideoMeta(videoPath, { signal, execFileFn = nodeExecFile, ffmpegBin = "ffmpeg" } = {}) {
   try {
     const { stdout } = await execFileAsync(
       "ffprobe",
@@ -253,26 +253,10 @@ export function buildConcatFilterComplex(
   const anyOriginalAudio = !muteOriginalAudio && metas.some((m) => m.hasAudio);
 
   const filters = [];
-  for (let i = 0; i < n; i += 1) {
-    filters.push(
-      `[${i}:v]scale=${targetW}:${targetH}:force_original_aspect_ratio=decrease,pad=${targetW}:${targetH}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,setpts=PTS-STARTPTS,fps=30,format=yuv420p[v${i}]`
-    );
-    if (anyOriginalAudio) {
-      if (metas[i].hasAudio) {
-        filters.push(
-          `[${i}:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,asetpts=PTS-STARTPTS[a${i}]`
-        );
-      } else {
-        const dur = metas[i].duration && metas[i].duration > 0 ? metas[i].duration.toFixed(3) : "5.000";
-        filters.push(
-          `anullsrc=channel_layout=stereo:sample_rate=44100,atrim=0:${dur},asetpts=PTS-STARTPTS[a${i}]`
-        );
-      }
-    }
-  }
-
+  const origAudioLabel = hasBgm && anyOriginalAudio ? "[aorig]" : "[aout]";
   const effTransition = normalizeTransition(transition);
   const canXfade =
+    n >= 2 &&
     effTransition !== "none" &&
     metas.every((m) => typeof m.duration === "number" && Number.isFinite(m.duration) && m.duration > 0.3);
 
@@ -281,46 +265,74 @@ export function buildConcatFilterComplex(
   let totalVideoDuration = metas.every((m) => typeof m.duration === "number" && m.duration > 0)
     ? metas.reduce((acc, m) => acc + m.duration, 0)
     : null;
-  const origAudioLabel = hasBgm && anyOriginalAudio ? "[aorig]" : "[aout]";
 
-  if (!canXfade) {
-    const concatInputs = [];
-    for (let i = 0; i < n; i += 1) {
-      concatInputs.push(`[v${i}]`);
-      if (anyOriginalAudio) concatInputs.push(`[a${i}]`);
-    }
+  if (n === 1) {
     filters.push(
-      `${concatInputs.join("")}concat=n=${n}:v=1:a=${anyOriginalAudio ? 1 : 0}[vout]${anyOriginalAudio ? origAudioLabel : ""}`
+      `[0:v]scale=${targetW}:${targetH}:force_original_aspect_ratio=decrease,pad=${targetW}:${targetH}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,setpts=PTS-STARTPTS,fps=30,format=yuv420p[vout]`
     );
-  } else {
-    // Clamp transition duration so xfade offset never goes negative even on short clips
-    const minDur = Math.min(...metas.map((m) => m.duration));
-    const effDur = Math.max(
-      0.15,
-      Math.min(normalizeTransitionDuration(transitionDuration), Number((minDur * 0.4).toFixed(3)))
-    );
-    effectiveTransition = effTransition;
-    effectiveDuration = effDur;
-
-    let prevV = "[v0]";
-    let prevA = "[a0]";
-    let timelineDur = metas[0].duration;
-
-    for (let i = 1; i < n; i += 1) {
-      const offset = Math.max(0, Number((timelineDur - effDur).toFixed(3)));
-      const nextV = i === n - 1 ? "[vout]" : `[vx${i}]`;
+    if (anyOriginalAudio) {
       filters.push(
-        `${prevV}[v${i}]xfade=transition=${effTransition}:duration=${effDur.toFixed(3)}:offset=${offset.toFixed(3)}${nextV}`
+        `[0:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,asetpts=PTS-STARTPTS${origAudioLabel}`
+      );
+    }
+  } else {
+    for (let i = 0; i < n; i += 1) {
+      filters.push(
+        `[${i}:v]scale=${targetW}:${targetH}:force_original_aspect_ratio=decrease,pad=${targetW}:${targetH}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,setpts=PTS-STARTPTS,fps=30,format=yuv420p[v${i}]`
       );
       if (anyOriginalAudio) {
-        const nextA = i === n - 1 ? origAudioLabel : `[ax${i}]`;
-        filters.push(`${prevA}[a${i}]acrossfade=d=${effDur.toFixed(3)}:c1=tri:c2=tri${nextA}`);
-        prevA = nextA;
+        if (metas[i].hasAudio) {
+          filters.push(
+            `[${i}:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,asetpts=PTS-STARTPTS[a${i}]`
+          );
+        } else {
+          const dur = metas[i].duration && metas[i].duration > 0 ? metas[i].duration.toFixed(3) : "5.000";
+          filters.push(
+            `anullsrc=channel_layout=stereo:sample_rate=44100,atrim=0:${dur},asetpts=PTS-STARTPTS[a${i}]`
+          );
+        }
       }
-      prevV = nextV;
-      timelineDur = Math.max(0.1, timelineDur + metas[i].duration - effDur);
     }
-    totalVideoDuration = Number(timelineDur.toFixed(3));
+
+    if (!canXfade) {
+      const concatInputs = [];
+      for (let i = 0; i < n; i += 1) {
+        concatInputs.push(`[v${i}]`);
+        if (anyOriginalAudio) concatInputs.push(`[a${i}]`);
+      }
+      filters.push(
+        `${concatInputs.join("")}concat=n=${n}:v=1:a=${anyOriginalAudio ? 1 : 0}[vout]${anyOriginalAudio ? origAudioLabel : ""}`
+      );
+    } else {
+      // Clamp transition duration so xfade offset never goes negative even on short clips
+      const minDur = Math.min(...metas.map((m) => m.duration));
+      const effDur = Math.max(
+        0.15,
+        Math.min(normalizeTransitionDuration(transitionDuration), Number((minDur * 0.4).toFixed(3)))
+      );
+      effectiveTransition = effTransition;
+      effectiveDuration = effDur;
+
+      let prevV = "[v0]";
+      let prevA = "[a0]";
+      let timelineDur = metas[0].duration;
+
+      for (let i = 1; i < n; i += 1) {
+        const offset = Math.max(0, Number((timelineDur - effDur).toFixed(3)));
+        const nextV = i === n - 1 ? "[vout]" : `[vx${i}]`;
+        filters.push(
+          `${prevV}[v${i}]xfade=transition=${effTransition}:duration=${effDur.toFixed(3)}:offset=${offset.toFixed(3)}${nextV}`
+        );
+        if (anyOriginalAudio) {
+          const nextA = i === n - 1 ? origAudioLabel : `[ax${i}]`;
+          filters.push(`${prevA}[a${i}]acrossfade=d=${effDur.toFixed(3)}:c1=tri:c2=tri${nextA}`);
+          prevA = nextA;
+        }
+        prevV = nextV;
+        timelineDur = Math.max(0.1, timelineDur + metas[i].duration - effDur);
+      }
+      totalVideoDuration = Number(timelineDur.toFixed(3));
+    }
   }
 
   let audioMap = anyOriginalAudio ? "[aout]" : null;
@@ -394,8 +406,14 @@ export async function concatVideos({
       : execFileFn === nodeExecFile
         ? resolveFfmpegBinary()
         : "ffmpeg";
-  if (!Array.isArray(videoPaths) || videoPaths.length < 2) {
-    throw new FlowStoreError("INVALID_ARGUMENT", "视频拼接节点至少需要 2 个有效的输入视频。");
+  if (!Array.isArray(videoPaths) || videoPaths.length === 0) {
+    throw new FlowStoreError("INVALID_ARGUMENT", "至少需要 1 个有效的输入视频。");
+  }
+  if (videoPaths.length < 2 && !hasBgm && !muteOriginalAudio) {
+    throw new FlowStoreError(
+      "INVALID_ARGUMENT",
+      "未提供背景音乐时，视频拼接节点至少需要 2 个有效的输入视频。"
+    );
   }
   const resolvedInputs = videoPaths.map((p) => {
     const clean = String(p || "").trim();
@@ -554,5 +572,123 @@ export async function concatVideos({
     clipCount: resolvedInputs.length,
     transition: plan.effectiveTransition,
     transitionDuration: plan.effectiveDuration,
+  };
+}
+
+/**
+ * Host-side video pre-compression helper to keep remote GPU uploads compact (and < 95 MiB for Cloudflare Quick Tunnel).
+ */
+export async function precompressVideo({
+  inputPath,
+  outputPath,
+  targetResolution = "480p",
+  maxFps = 24,
+  crf = 23,
+  signal,
+  execFileFn = nodeExecFile,
+  ffmpegBin,
+} = {}) {
+  checkAborted(signal);
+  const cleanIn = String(inputPath || "").trim();
+  if (!cleanIn || cleanIn.includes("\0")) {
+    throw new FlowStoreError("INVALID_ARGUMENT", "预压缩需要有效的输入视频路径 inputPath。");
+  }
+  const resolvedIn = path.resolve(cleanIn);
+  if (!fs.existsSync(resolvedIn)) {
+    throw new FlowStoreError("NOT_FOUND", `找不到要预压缩的视频文件：${resolvedIn}`);
+  }
+  let inStat;
+  try {
+    inStat = fs.statSync(resolvedIn);
+  } catch (err) {
+    throw new FlowStoreError("INVALID_ARGUMENT", `无法读取视频文件信息：${err.message}`);
+  }
+  if (!inStat.isFile() || inStat.size <= 0) {
+    throw new FlowStoreError("INVALID_ARGUMENT", `输入视频不是有效的非空文件：${resolvedIn}`);
+  }
+
+  if (!outputPath || typeof outputPath !== "string" || outputPath.includes("\0")) {
+    throw new FlowStoreError("INVALID_ARGUMENT", "预压缩需要有效的输出路径 outputPath。");
+  }
+  const resolvedOut = path.resolve(outputPath);
+  if (resolvedIn === resolvedOut) {
+    throw new FlowStoreError("INVALID_ARGUMENT", "预压缩输入与输出路径不能相同。");
+  }
+  fs.mkdirSync(path.dirname(resolvedOut), { recursive: true });
+
+  const normRes =
+    targetResolution === "720p" || targetResolution === "original" ? targetResolution : "480p";
+  const effFps = Math.max(12, Math.min(60, Math.round(Number(maxFps) || 24)));
+  const effCrf = Math.max(0, Math.min(51, Math.round(Number(crf ?? 23))));
+
+  const maxShortSide = normRes === "720p" ? 720 : normRes === "480p" ? 480 : null;
+  const vfFilter = maxShortSide
+    ? `scale='if(gt(min(iw,ih),${maxShortSide}),if(lt(iw,ih),${maxShortSide},-2),trunc(iw/2)*2)':'if(gt(min(iw,ih),${maxShortSide}),if(lt(iw,ih),-2,${maxShortSide}),trunc(ih/2)*2)',fps=${effFps}`
+    : `scale=trunc(iw/2)*2:trunc(ih/2)*2,fps=${effFps}`;
+
+  const effectiveFfmpegBin =
+    typeof ffmpegBin === "string" && ffmpegBin.trim()
+      ? ffmpegBin.trim()
+      : execFileFn === nodeExecFile
+        ? resolveFfmpegBinary()
+        : "ffmpeg";
+
+  const args = [
+    "-hide_banner",
+    "-loglevel",
+    "error",
+    "-y",
+    "-i",
+    resolvedIn,
+    "-vf",
+    vfFilter,
+    "-c:v",
+    "libx264",
+    "-preset",
+    "veryfast",
+    "-crf",
+    String(effCrf),
+    "-pix_fmt",
+    "yuv420p",
+    "-c:a",
+    "aac",
+    "-b:a",
+    "128k",
+    "-movflags",
+    "+faststart",
+    resolvedOut,
+  ];
+
+  try {
+    await execFileAsync(effectiveFfmpegBin, args, { signal, timeout: 300000, execFileFn });
+  } catch (err) {
+    try {
+      if (fs.existsSync(resolvedOut)) fs.unlinkSync(resolvedOut);
+    } catch {
+      // ignore
+    }
+    if (err instanceof FlowStoreError) {
+      throw err;
+    }
+    if (isFfmpegMissingError(err)) {
+      throw new FlowStoreError(
+        "FFMPEG_NOT_FOUND",
+        "未检测到内置或系统 ffmpeg，无法执行视频预压缩。请在插件目录运行 `npm install --omit=dev` 安装内置 ffmpeg，或手动安装系统 ffmpeg 后重试。"
+      );
+    }
+    const detail = String(err?.stderr || err?.message || "ffmpeg 执行失败").trim().slice(-300);
+    throw new FlowStoreError("VIDEO_PRECOMPRESS_FAILED", `视频预压缩失败：${detail}`);
+  }
+
+  if (!fs.existsSync(resolvedOut) || fs.statSync(resolvedOut).size === 0) {
+    throw new FlowStoreError("VIDEO_PRECOMPRESS_FAILED", "ffmpeg 未生成有效的预压缩视频文件。");
+  }
+
+  return {
+    outputPath: resolvedOut,
+    originalBytes: inStat.size,
+    compressedBytes: fs.statSync(resolvedOut).size,
+    targetResolution: normRes,
+    maxFps: effFps,
   };
 }

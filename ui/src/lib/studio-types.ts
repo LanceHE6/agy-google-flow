@@ -51,6 +51,29 @@ export interface SyncProgress {
 export type BrowserRunMode = "headless" | "headed";
 export type UpdateChannel = "stable" | "preview";
 
+export interface RemoteHealthSnapshot {
+  ok?: boolean;
+  gpuName?: string;
+  vramTotalGb?: number;
+  vramFreeGb?: number;
+  uptimeSec?: number;
+  idleTimeoutSec?: number;
+  idleRemainingSec?: number;
+  maxSessionSec?: number;
+  capabilities?: string[];
+  activeJobId?: string | null;
+}
+
+export interface RemoteLedgerState {
+  monthKey: string;
+  estimatedCuUsed: number;
+  totalRuntimeSec: number;
+  lastGpuName: string;
+  lastHealth: RemoteHealthSnapshot | null;
+  lastCheckedAt: string | null;
+  lastShutdownAt: string | null;
+}
+
 export interface StudioSettings {
   flowUrl: string;
   proxyServer: string;
@@ -62,6 +85,8 @@ export interface StudioSettings {
   defaultResolution: string;
   defaultCount: number;
   maxCreditsPerJob: number | null;
+  maxCreditsPerRun?: number | null;
+  minCreditsReserve?: number;
   autoTranslatePrompt: boolean;
   language?: UiLanguage;
   browserMode?: BrowserRunMode;
@@ -69,6 +94,14 @@ export interface StudioSettings {
   updateChannel?: UpdateChannel;
   previewBranch?: string;
   outputDir: string;
+  remoteWorkerUrl?: string;
+  remoteWorkerTokenSet?: boolean;
+  remoteWorkerTokenMask?: string;
+  remoteWorkerAllowedGpus?: string[];
+  remoteWorkerMonthlyCuCap?: number;
+  remoteWorkerIdleTimeoutMin?: number;
+  remoteWorkerMaxSessionMin?: number;
+  remoteWorkerReleaseAfterRun?: boolean;
 }
 
 export type JobStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
@@ -195,6 +228,7 @@ export interface StudioState {
   auth: AuthState;
   account: AccountState;
   settings: StudioSettings;
+  remoteLedger?: RemoteLedgerState;
   jobs: Job[];
   models: ModelsState | null;
   pluginInfo?: PluginInfo | null;
@@ -237,6 +271,19 @@ export interface DraftSettingsState {
   jobCooldownSec: string;
   updateChannel: UpdateChannel;
   previewBranch: string;
+  maxCreditsPerRun: string;
+  minCreditsReserve: string;
+  remoteWorkerUrl: string;
+  remoteWorkerToken: string;
+  remoteWorkerTokenDirty: boolean;
+  remoteWorkerTokenCleared?: boolean;
+  remoteWorkerTokenSet: boolean;
+  remoteWorkerTokenMask: string;
+  remoteWorkerAllowedGpus: string;
+  remoteWorkerMonthlyCuCap: string;
+  remoteWorkerIdleTimeoutMin: string;
+  remoteWorkerMaxSessionMin: string;
+  remoteWorkerReleaseAfterRun: boolean;
 }
 
 export interface DirShortcut {
@@ -249,19 +296,28 @@ export interface DirEntry {
   path: string;
 }
 
+export interface DirFileEntry {
+  name: string;
+  path: string;
+  size: number;
+}
+
 export interface DirListing {
   currentPath: string;
   parentPath: string | null;
   shortcuts: DirShortcut[];
   directories: DirEntry[];
+  files?: DirFileEntry[];
 }
 
 export interface DirBrowserState extends DirListing {
   open: boolean;
   loading: boolean;
   autoSave: boolean;
-  mode: "outputDir" | "download";
+  mode: "outputDir" | "download" | "videoFile";
   downloadPaths: string[];
+  selectedFilePath?: string;
+  targetNodeId?: string;
   newFolderName: string;
   error: string;
 }

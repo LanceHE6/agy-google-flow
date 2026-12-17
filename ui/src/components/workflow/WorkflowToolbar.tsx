@@ -1,6 +1,7 @@
 import * as React from "react";
 import {
   Activity,
+  AudioLines,
   Braces,
   CheckCircle2,
   CheckSquare,
@@ -9,17 +10,23 @@ import {
   Clapperboard,
   Clock,
   Copy,
+  Cpu,
   Download,
+  FileVideo,
   Film,
   FolderOpen,
   Images,
+  Layers,
   ListVideo,
   Loader2,
   Map as MapIcon,
   Maximize2,
+  Mic,
   MonitorPlay,
+  Music,
   Play,
   Plus,
+  Power,
   Redo2,
   RotateCcw,
   Save,
@@ -30,11 +37,13 @@ import {
   Type,
   Undo2,
   Upload,
+  UserCheck,
   XCircle,
 } from "lucide-react";
 import { cn } from "../../lib/cn";
 import { useI18n, type I18nKey } from "../../lib/i18n";
 import { ThemedSelect, type ThemedSelectOption } from "../ui/themed-select";
+import type { RemoteHealthSnapshot, RemoteLedgerState } from "../../lib/studio-types";
 import type {
   WorkflowDefinition,
   WorkflowNodeRunStatus,
@@ -71,6 +80,11 @@ export interface WorkflowToolbarProps {
   onFitView: () => void;
   onFocusNode?: (nodeId: string) => void;
   onToggleMinimap: () => void;
+  remoteWorkerConfigured?: boolean;
+  remoteLedger?: RemoteLedgerState | null;
+  remoteHealth?: RemoteHealthSnapshot | null;
+  busyRemoteShutdown?: boolean;
+  onShutdownRemoteWorker?: () => void;
 }
 
 const NODE_PALETTE: Array<{
@@ -82,11 +96,18 @@ const NODE_PALETTE: Array<{
   { type: "template", labelKey: "wfNodeTemplate", Icon: Braces },
   { type: "motion_script", labelKey: "wfNodeMotionScript", Icon: ListVideo },
   { type: "media", labelKey: "wfNodeMedia", Icon: Images },
+  { type: "video_input", labelKey: "wfNodeVideoInput", Icon: FileVideo },
   { type: "image_gen", labelKey: "wfNodeImageGen", Icon: Sparkles },
   { type: "video_gen", labelKey: "wfNodeVideoGen", Icon: Clapperboard },
   { type: "picker", labelKey: "wfNodePicker", Icon: CheckSquare },
   { type: "frame_extract", labelKey: "wfNodeFrameExtract", Icon: Scissors },
   { type: "video_concat", labelKey: "wfNodeVideoConcat", Icon: Film },
+  { type: "bgm_gen", labelKey: "wfNodeBgmGen", Icon: Music },
+  { type: "video_upscale", labelKey: "wfNodeVideoUpscale", Icon: Sparkles },
+  { type: "motion_transfer", labelKey: "wfNodeMotionTransfer", Icon: UserCheck },
+  { type: "sfx_gen", labelKey: "wfNodeSfxGen", Icon: AudioLines },
+  { type: "tts_lipsync", labelKey: "wfNodeTtsLipsync", Icon: Mic },
+  { type: "video_matting", labelKey: "wfNodeVideoMatting", Icon: Layers },
   { type: "output", labelKey: "wfNodeOutput", Icon: MonitorPlay },
 ];
 
@@ -126,6 +147,13 @@ const NODE_TYPE_LABEL_KEY: Record<WorkflowNodeType, I18nKey> = {
   frame_extract: "wfNodeFrameExtract",
   video_concat: "wfNodeVideoConcat",
   output: "wfNodeOutput",
+  bgm_gen: "wfNodeBgmGen",
+  video_upscale: "wfNodeVideoUpscale",
+  video_input: "wfNodeVideoInput",
+  motion_transfer: "wfNodeMotionTransfer",
+  sfx_gen: "wfNodeSfxGen",
+  tts_lipsync: "wfNodeTtsLipsync",
+  video_matting: "wfNodeVideoMatting",
 };
 
 function getNodeStatusMeta(
@@ -180,6 +208,11 @@ export const WorkflowToolbar: React.FC<WorkflowToolbarProps> = ({
   onFitView,
   onFocusNode,
   onToggleMinimap,
+  remoteWorkerConfigured = false,
+  remoteLedger,
+  remoteHealth,
+  busyRemoteShutdown = false,
+  onShutdownRemoteWorker,
 }) => {
   const { t } = useI18n();
   const [paletteOpen, setPaletteOpen] = React.useState(false);
@@ -198,6 +231,11 @@ export const WorkflowToolbar: React.FC<WorkflowToolbarProps> = ({
   }, [paletteOpen]);
 
   const isPreset = Boolean(activeWorkflow.isPreset);
+  const effectiveHealth = remoteHealth || remoteLedger?.lastHealth || null;
+  const showRemoteGpuControl = Boolean(remoteWorkerConfigured || effectiveHealth?.ok);
+  const remoteGpuName =
+    effectiveHealth?.gpuName || remoteLedger?.lastGpuName || "Remote GPU";
+  const remoteBusy = Boolean(effectiveHealth?.activeJobId);
   const isRunning = activeRun?.status === "running" || activeRun?.status === "queued";
   const canResume =
     !isRunning &&
@@ -476,6 +514,45 @@ export const WorkflowToolbar: React.FC<WorkflowToolbarProps> = ({
         </div>
 
         <div className="wf-toolbar-group wf-toolbar-right">
+          {showRemoteGpuControl ? (
+            <div className="wf-gpu-status-wrap" id="wf-remote-gpu-status">
+              <span
+                className={cn(
+                  "wf-gpu-status-pill",
+                  effectiveHealth?.ok ? (remoteBusy ? "is-warn" : "is-online") : ""
+                )}
+                title={
+                  typeof effectiveHealth?.idleRemainingSec === "number"
+                    ? `${remoteGpuName} · ${Math.max(0, Math.round(effectiveHealth.idleRemainingSec / 60))}m`
+                    : remoteGpuName
+                }
+              >
+                <Cpu size={11} strokeWidth={2} aria-hidden="true" />
+                <span>{remoteGpuName}</span>
+                {effectiveHealth?.ok ? (
+                  <span>· {remoteBusy ? t("wfToolbarGpuBusy") : t("wfToolbarGpuIdle")}</span>
+                ) : null}
+              </span>
+              {onShutdownRemoteWorker ? (
+                <button
+                  type="button"
+                  className="btn btn-xs btn-danger"
+                  id="btn-wf-shutdown-gpu"
+                  disabled={busyRemoteShutdown}
+                  title={t("wfToolbarReleaseGpu")}
+                  onClick={onShutdownRemoteWorker}
+                >
+                  <Power size={11} strokeWidth={2} aria-hidden="true" />
+                  <span>
+                    {busyRemoteShutdown
+                      ? t("remoteWorkerShuttingDown")
+                      : t("wfToolbarReleaseGpu")}
+                  </span>
+                </button>
+              ) : null}
+            </div>
+          ) : null}
+
           <label
             htmlFor="wf-import-json-input"
             className="btn btn-xs"

@@ -39,18 +39,23 @@ description: >-
 - `create_job` / `update_job` / `set_auth_status`：保留用于兼容手动或外部任务记录同步。
 
 ### 创意节点画布工作流工具
-- `flow_list_workflows({})`：列出 4 个内置只读预设与全部用户保存的工作流定义。
+- `flow_list_workflows({})`：列出 5 个内置只读预设与全部用户保存的工作流定义。
 - `flow_get_workflow({ id })`：获取指定预设或用户工作流的完整节点、连线与配置。
 - `flow_save_workflow({ id?, name?, description?, nodes?, edges?, duplicateFromId? })`：保存、更新或基于 `duplicateFromId` 复制工作流（自动执行 Zod Schema、端口兼容性与 DAG 无环校验；内置预设只读不可覆盖）。
 - `flow_delete_workflow({ id })`：删除指定用户工作流（内置预设不可删除）。
 - `flow_run_workflow({ workflowId, granularity?, startNodeId?, force?, reuseRunId?, projectId?, wait?, waitTimeoutMs? })`：执行工作流（支持 `full` 整图、`from_node` 从指定节点往下跑、`node` 单节点运行），自动复用跨运行缓存并同步产出到当前 `activeProjectId` 画廊；支持 `wait` / `waitTimeoutMs`（默认 `wait: true`、`50000` ms）。
 - `flow_resume_workflow_run({ runId, nodeId?, selectedIndices?, selectedPaths?, force?, wait?, waitTimeoutMs? })`：恢复处于 `waiting_input` 的选图卡点节点（传入 `selectedIndices` 或 `selectedPaths`），或在 `failed` / `cancelled` 后复用上游已完成缓存从断点继续执行。
-- `flow_get_workflow_run({ runId })`：查询工作流运行状态、各节点 `nodeStates`、缓存命中与输出文件路径。
-- `flow_cancel_workflow_run({ runId })`：取消运行中或等待中的工作流及其关联的底层生成任务。
+- `flow_get_workflow_run({ runId })`：查询工作流运行状态、各节点 `nodeStates`（含远程 GPU 节点 `progress` / `progressMessage`）、缓存命中与输出文件路径。
+- `flow_cancel_workflow_run({ runId })`：取消运行中或等待中的工作流及其关联的底层 Flow 生成任务与 Remote GPU 推理任务（触发 `/v1/jobs/{jobId}/cancel`）。
+
+### Remote GPU Worker 工具（v1.2.0）
+- `flow_check_remote_worker({ url?, token? })`：探测 Remote GPU Worker（`GET /v1/health`），返回 GPU 型号、显存、已启用 `capabilities`、看门狗剩余倒计时、`gpuAllowed` 与月度 CU 预算状态（`remoteLedger`）；支持对未保存草稿 URL/Token 做预检，且绝不在返回值中回传明文 Bearer Token。
+- `flow_shutdown_remote_worker({})`：主动调用 `POST /v1/shutdown` 取消排队/运行中的远程任务并触发 Colab `google.colab.runtime.unassign()` 释放运行时，避免 Compute Units 空转。
 
 ### 面板专用工具（`visibility: ["app"]`）
-- `get_state({})`、`update_settings(...)`、`delete_job({ jobId })`
-- `get_media_preview({ path, includeVideoDataUrl? })`、`save_media_copy({ sourcePath, targetPath? })`（同时支持已记录的工作流产物、上传参考图与 `workflow-frames/` 提取帧）
+- `get_state({})`、`update_settings(...)`（`remoteWorkerToken` 仅写不回传明文，仅返回 `remoteWorkerTokenSet` 与末 4 位 `remoteWorkerTokenMask`）、`delete_job({ jobId })`
+- `get_media_preview({ path, includeVideoDataUrl?, includeAudioDataUrl? })`、`save_media_copy({ sourcePath, targetPath? })`（支持已记录的工作流产物、上传参考图、`workflow-frames/` 提取帧及 `<dataDir>/workflow-remote/` 远程产物）
+- `browse_directories({ path?, includeFiles?, extensions? })`（`includeFiles: true` 时支持为 `video_input` 列出本地视频文件）
 - `export_workflow({ id })`、`import_workflow({ jsonText })`、`list_workflow_runs({ workflowId?, limit? })`
 - `browser_import_cookies({ cookiesText, url? })`、`browser_check_auth({ url? })`、`browser_clear_auth({})`
 
@@ -87,17 +92,33 @@ description: >-
 
 ### 3. 节点画布工作流编排与执行
 1. **查看与切换画布**：
-   - 调用 `flow_list_workflows({})` 查看 4 个内置只读预设与已有自定义工作流：
+   - 调用 `flow_list_workflows({})` 查看 5 个内置只读预设与已有自定义工作流：
      - `preset_t2i_pick_i2v`：文生图 → 选图 → 图生视频
      - `preset_first_last_frames`：首尾帧转场视频
      - `preset_character_multiscene`：角色一致多场景套图（含 `media` + `template` 变量拼接）
      - `preset_continuous_shot`：连续镜头续拍与拼接（`video_gen` → `frame_extract(末帧)` → `video_gen` → `video_concat`）
-   - 需要修改预设时，调用 `flow_save_workflow({ duplicateFromId: "preset_...", name: ... })` 复制为可编辑的自定义工作流；节点支持 `prompt`、`template`、`media`、`image_gen`、`video_gen`、`picker`、`frame_extract`、`video_concat`、`output`（4 种强类型端口：`text`、`image`、`images`、`video`，其中 `images` 连入 `image` 口会自动取第 1 张降级）。
+     - `preset_mmd_motion_bgm`：**MMD / 参考视频动作复刻 + AI 配乐**（`media` + `video_input` → `motion_transfer` + `prompt` → `bgm_gen` → `video_concat` 混音 → `output`）
+   - 需要修改预设时，调用 `flow_save_workflow({ duplicateFromId: "preset_...", name: ... })` 复制为可编辑的自定义工作流。
+   - **端口体系（5 种强类型端口）**：`text`、`image`、`images`、`video`、`audio`（`#ec4899` 玫红色；其中 `images` 连入 `image` 口会自动取第 1 张降级）。
+   - **全部支持节点**：
+     - 本地 / Flow 节点：`prompt`、`template`、`media`、`video_input`（本地视频路径选择 + 本机 `ffmpeg` 预压缩至 `480p`/`720p`/`original`）、`motion_script`、`image_gen`、`video_gen`、`picker`、`frame_extract`、`video_concat`（新增可选 `bgm` (`audio`) 输入端口，支持**单视频 + BGM/音效混音**）、`output`（支持图片/视频/音频 `<audio controls>` 试听与另存）。
+     - Remote GPU 节点：`bgm_gen`（ACE-Step 1.5）、`video_upscale`（Real-ESRGAN + RIFE）、`motion_transfer`（Wan 2.2 Animate-14B / T4 轻量回退）、`sfx_gen`（MMAudio 纯音轨输出）、`tts_lipsync`（CosyVoice/Kokoro + LatentSync）、`video_matting`（SAM2 + MatAnyone / DWPose，输出主视频 + 可选 `mask` 端口）。
    - 调用 `open_studio({ view: "workflow", workflowId })` 可在侧边栏工作台直接打开并聚焦对应画布。
 2. **执行、选图卡点（`picker`）与跨运行断点续跑**：
    - 调用 `flow_run_workflow({ workflowId, granularity?, startNodeId?, wait: true })` 启动执行。
    - 若遇到开启「暂停等待选择」的 `picker` 节点，`flow_run_workflow` 会立即唤醒并返回 `{ ok: true, waitingForInput: true, waitingNodeId, candidates, run }`。将候选图路径/编号展示给用户确认后，调用 `flow_resume_workflow_run({ runId: run.id, selectedIndices: [...] })`（或传 `selectedPaths`）继续执行下游节点。
    - 若返回 `timedOutWhileWaiting: true`，间隔轮询 `flow_get_workflow_run({ runId: run.id })` 直至终态或 `waiting_input`；若后续节点因临时错误或风控中断，已完成的上游节点缓存会保留在 `workflow-runs.json` 中，待问题解决后可直接调用 `flow_resume_workflow_run({ runId: run.id })` 续跑。
    - `frame_extract` 节点优先使用内置 `ffmpeg-static`（或系统 `ffmpeg`）抽帧；若均不可用则自动回退到插件内置 Playwright/Chromium 离屏 `<video>` + `<canvas>` 截帧并落盘 PNG 至 `<dataDir>/workflow-frames/`。
-   - `video_concat` 节点支持动态多路有序 `video` 输入（`clip_1`, `clip_2`, ...）及转场效果（`none` 硬切 / `fade` 交叉淡化 / `fadeblack` 渐黑过渡，时长 `0.2–2.0s`），内置 `ffmpeg-static` 开箱即用，拼接落盘 MP4 至 `<dataDir>/workflow-videos/`。
+   - `video_concat` 节点支持动态多路有序 `video` 输入（`clip_1`, `clip_2`, ...）、可选 `bgm`（`audio`）音轨输入与转场效果（`none` / `fade` / `fadeblack`，时长 `0.2–2.0s`），支持「单段视频 + BGM/静音」混音，拼接落盘 MP4 至 `<dataDir>/workflow-videos/`。
    - 若工作流执行期间遇到 `AUTH_REQUIRED`、`NEEDS_ATTENTION` 或 `CAPTCHA_OR_CHALLENGE`，工作流会立即失败/中止并保留上游缓存，**绝不尝试绕过**，应提示用户手动完成验证后恢复运行。
+
+### 4. Remote GPU Worker（Colab L4/T4）部署与算力/积分熔断
+1. **Colab Notebook 启动流程（`colab/google_flow_worker.ipynb`）**：
+   - 用户在 Google Colab 打开 `colab/google_flow_worker.ipynb`，在 **Cell 1** 选择 Profile（`Phase1_BGM_Upscale`、`Phase2_MotionTransfer`、`Phase3_Audio_Matting` 或 `Custom`；其中 `Phase2_MotionTransfer` 默认同时启用 `motion_transfer` 与 `bgm_gen`，开箱支持 `preset_mmd_motion_bgm`），保持 `USE_GOOGLE_DRIVE_CACHE = True` 与双定时器参数（默认 `IDLE_TIMEOUT_MINUTES = 15`、`MAX_SESSION_MINUTES = 60`）。
+   - **Cell 2** 自动挂载 Google Drive 缓存 HuggingFace / PyTorch 权重、探测 GPU 算力（L4 `sm_89` 启用 FP8 + SageAttention；T4 `sm_75` / `< 20 GB` 自动关闭 FP8/bfloat16/SageAttention v2 并走 `float16 + sdpa` 回退；A100 发出高 CU 消耗警告）、按 Profile 独立装包并注入 `basicsr`/`torchvision` 兼容垫片，然后下载 `cloudflared`。
+   - **Cell 3–4** 启动 FastAPI 服务（256-bit 随机 Bearer Token + 常量时间比对 + 1 MiB 流式上传 + HTTP Range 下载 + 双定时器 `unassign()` 看门狗）并输出临时 `https://....trycloudflare.com` Worker URL 与 Bearer Token。
+   - 将 URL 与 Token 填入侧边栏「设置 → 远程 GPU Worker」，调用 `flow_check_remote_worker` 核验连通性、GPU 型号与 `capabilities`。任务结束后如不再继续使用，可调用 `flow_shutdown_remote_worker`（或开启「运行后自动释放 GPU」）主动释放 Colab 运行时。
+2. **零额外付费与防算力浪费熔断边界**：
+   - **Google Flow 积分保护**：工作流执行前自动预检 `maxCreditsPerRun`（超限返回 `CREDIT_CAP_EXCEEDED`）与 `minCreditsReserve`（默认 `50`，低于水位线返回 `CREDIT_RESERVE_REACHED`）；严禁点击任何付费/升级弹窗（`INSUFFICIENT_CREDITS`）。
+   - **Colab CU 与机型锁**：默认 `allowedGpus = ["T4", "L4"]`（拦截 A100 等高耗卡返回 `GPU_MODEL_BLOCKED`），本地月度 CU 估算账本默认安全上限 `160 / 200 CU`（超限返回 `CU_CAP_EXCEEDED`）。
+   - **Fail-Fast 与零重试**：远程任务提交前先本机预压缩、校验 Cloudflare ~95 MB 单次载荷上限与 Worker `capabilities`；远端失败或 OOM 时**绝不自动重试**；所有下载产物严格落盘在 `<dataDir>/workflow-remote/`；`get_state` / 日志 / 工作流导出中**绝不暴露明文 Token**。

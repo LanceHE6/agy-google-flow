@@ -2,12 +2,13 @@ import type {
   ImageResolution,
   MediaPreviewEntry,
   ModelsState,
+  RemoteHealthSnapshot,
   ThinkingLevel,
   VideoMode,
   VideoResolution,
 } from "./studio-types";
 
-export type PortType = "text" | "image" | "images" | "video";
+export type PortType = "text" | "image" | "images" | "video" | "audio";
 export type HandlePortType = PortType | "media";
 
 export type WorkflowNodeType =
@@ -20,7 +21,14 @@ export type WorkflowNodeType =
   | "picker"
   | "frame_extract"
   | "video_concat"
-  | "output";
+  | "output"
+  | "bgm_gen"
+  | "video_upscale"
+  | "video_input"
+  | "motion_transfer"
+  | "sfx_gen"
+  | "tts_lipsync"
+  | "video_matting";
 
 export type WorkflowRunStatus =
   | "queued"
@@ -134,6 +142,58 @@ export interface OutputNodeConfig {
   label: string;
 }
 
+export interface BgmGenNodeConfig {
+  prompt: string;
+  durationSec: number;
+  instrumental: boolean;
+  tags: string;
+  seed: number | null;
+}
+
+export interface VideoUpscaleNodeConfig {
+  scale: 2 | 4;
+  targetFps: "keep" | "60";
+  denoise: number;
+}
+
+export interface VideoInputNodeConfig {
+  videoPath: string;
+  precompress: boolean;
+  targetResolution: "480p" | "720p" | "original";
+  maxFps: number;
+  placeholderFilename?: string;
+}
+
+export interface MotionTransferNodeConfig {
+  mode: "move" | "mix";
+  resolution: "480p" | "720p";
+  steps: number;
+  precompress: boolean;
+  seed: number | null;
+}
+
+export interface SfxGenNodeConfig {
+  prompt: string;
+  alignment: "frame_sync" | "ambient";
+  durationSec: number | null;
+  seed: number | null;
+}
+
+export interface TtsLipsyncNodeConfig {
+  text: string;
+  voicePreset: string;
+  refAudioPath: string;
+  refAudioPlaceholderFilename?: string;
+  speed: number;
+  seed: number | null;
+}
+
+export interface VideoMattingNodeConfig {
+  mode: "matting" | "pose";
+  backgroundColor: "transparent" | "green" | "black" | "white";
+  refineEdges: boolean;
+}
+
 export type WorkflowNodeConfig =
   | PromptNodeConfig
   | TemplateNodeConfig
@@ -144,7 +204,14 @@ export type WorkflowNodeConfig =
   | PickerNodeConfig
   | FrameExtractNodeConfig
   | VideoConcatNodeConfig
-  | OutputNodeConfig;
+  | OutputNodeConfig
+  | BgmGenNodeConfig
+  | VideoUpscaleNodeConfig
+  | VideoInputNodeConfig
+  | MotionTransferNodeConfig
+  | SfxGenNodeConfig
+  | TtsLipsyncNodeConfig
+  | VideoMattingNodeConfig;
 
 export interface WorkflowNodeData extends Record<string, unknown> {
   label?: string;
@@ -190,6 +257,8 @@ export interface WorkflowNodeRunState {
   confirmedSelection?: ConfirmedSelection;
   jobId?: string;
   outputs?: Record<string, unknown>;
+  progress?: number;
+  progressMessage?: string;
   error?: string;
   errorCode?: string;
   startedAt?: string;
@@ -222,6 +291,7 @@ export interface WorkflowRuntimeContextValue {
   activeRun: WorkflowRun | null;
   previewCache: Record<string, MediaPreviewEntry>;
   modelsState: ModelsState | null;
+  remoteHealth?: RemoteHealthSnapshot | null;
   isPreset: boolean;
   busyRun: boolean;
   busyUpload: boolean;
@@ -232,6 +302,7 @@ export interface WorkflowRuntimeContextValue {
   onRunFromNode: (nodeId: string, granularity: "node" | "from_node") => void;
   onResumePicker: (nodeId: string, selectedIndices: number[], selectedPaths: string[]) => void;
   onUploadMediaToNode: (nodeId: string, file: File) => void;
+  onBrowseVideoFile: (nodeId: string) => void;
   onOpenGalleryPicker: (nodeId: string) => void;
   onOpenLightbox: (filePath: string, jobId?: string) => void;
   onSaveMediaCopy: (filePath: string) => void;

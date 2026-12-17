@@ -13,6 +13,12 @@ import { FlowWorkflowRunner } from "./workflow-runner.mjs";
 import { applyPluginUpdate, checkPluginUpdate, getPluginInfo } from "./updater.mjs";
 import { LocalMediaServer, getOrCreateVideoPosterDataUrl } from "./media-server.mjs";
 import { extractVideoKeyframes } from "./frame-extractor.mjs";
+import {
+  RemoteWorkerClient,
+  isGpuAllowed,
+  redactWorkerSecrets,
+  validateRemoteWorkerUrl,
+} from "./remote-worker.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = path.resolve(__dirname, "..");
@@ -197,7 +203,8 @@ function wrapTool(handler) {
     } catch (err) {
       const code = inferErrorCode(err);
       const rawMessage = err?.message ? String(err.message) : String(err || "Unknown error");
-      const message = sanitizeErrorMessage(rawMessage);
+      const token = store.getRemoteWorkerCredentials().token;
+      const message = redactWorkerSecrets(rawMessage, token);
       return errorEnvelope(code, message);
     }
   };
@@ -446,6 +453,15 @@ server.registerTool(
       defaultResolution: z.string().optional(),
       defaultCount: z.number().int().min(1).max(4).optional(),
       maxCreditsPerJob: z.number().min(0).nullable().optional(),
+      maxCreditsPerRun: z.number().min(0).nullable().optional(),
+      minCreditsReserve: z.number().min(0).optional(),
+      remoteWorkerUrl: z.string().optional(),
+      remoteWorkerToken: z.string().nullable().optional(),
+      remoteWorkerAllowedGpus: z.array(z.string()).optional(),
+      remoteWorkerMonthlyCuCap: z.number().min(1).max(2000).optional(),
+      remoteWorkerIdleTimeoutMin: z.number().int().min(1).max(120).optional(),
+      remoteWorkerMaxSessionMin: z.number().int().min(5).max(240).optional(),
+      remoteWorkerReleaseAfterRun: z.boolean().optional(),
       autoTranslatePrompt: z.boolean().optional(),
       language: z.enum(["zh-CN", "en"]).optional(),
       browserMode: z.enum(["headless", "headed"]).optional(),
@@ -536,10 +552,11 @@ server.registerTool(
     inputSchema: {
       path: z.string().min(1),
       includeVideoDataUrl: z.boolean().optional(),
+      includeAudioDataUrl: z.boolean().optional(),
     },
     _meta: { ui: { visibility: ["app"] } },
   },
-  wrapTool(async ({ path: filePath, includeVideoDataUrl }) => {
+  wrapTool(async ({ path: filePath, includeVideoDataUrl, includeAudioDataUrl }) => {
     const allowPathCheck = (p) => workflowStore.isRecordedWorkflowMedia(p);
     const verified = store.assertRecordedMediaPath(filePath, { allowPathCheck });
     const mimeType = guessMimeType(verified.target);
@@ -555,6 +572,7 @@ server.registerTool(
         const base = store.readRecordedMediaPreview({
           path: filePath,
           includeVideoDataUrl: true,
+          includeAudioDataUrl: Boolean(includeAudioDataUrl),
           allowPathCheck,
         });
         const preview = {
@@ -587,6 +605,7 @@ server.registerTool(
     const base = store.readRecordedMediaPreview({
       path: filePath,
       includeVideoDataUrl: Boolean(includeVideoDataUrl),
+      includeAudioDataUrl: Boolean(includeAudioDataUrl),
       allowPathCheck,
     });
     const preview = {
@@ -1137,10 +1156,12 @@ server.registerTool(
     inputSchema: {
       path: z.string().optional(),
       createFolder: z.string().max(120).optional(),
+      includeFiles: z.boolean().optional(),
+      extensions: z.array(z.string()).optional(),
     },
     _meta: { ui: { visibility: ["app"] } },
   },
-  wrapTool(async ({ path: dirPath, createFolder }) => {
+  wrapTool(async ({ path: dirPath, createFolder, includeFiles, extensions }) => {
     if (typeof dirPath === "string" && dirPath.includes("\0")) {
       throw new FlowStoreError("INVALID_ARGUMENT", "目录路径包含非法空字节。");
     }
@@ -1195,6 +1216,22 @@ server.registerTool(
 
     const winDrives = listWindowsDrives();
 
+    const wantFiles = includeFiles === true;
+    const allowedExtSet = wantFiles
+      ? new Set(
+          (Array.isArray(extensions) && extensions.length > 0
+            ? extensions
+            : [".mp4", ".webm", ".mov", ".m4v", ".mkv", ".avi"]
+          )
+            .map((e) => {
+              const s = String(e || "").trim().toLowerCase();
+              if (!s) return "";
+              return s.startsWith(".") ? s : `.${s}`;
+            })
+            .filter(Boolean)
+        )
+      : null;
+
     if (isWin && dirPath && dirPath.trim() === "__DRIVES__") {
       return {
         content: [{ type: "text", text: "__DRIVES__" }],
@@ -1204,6 +1241,7 @@ server.registerTool(
           parentPath: null,
           shortcuts: buildShortcuts(winDrives),
           directories: winDrives,
+          ...(wantFiles ? { files: [] } : {}),
         },
       };
     }
@@ -1265,27 +1303,49 @@ server.registerTool(
     }
 
     const entries = [];
+    const fileEntries = [];
     try {
       const dirents = fs.readdirSync(target, { withFileTypes: true });
       for (const d of dirents) {
         if (!d.name || d.name.startsWith(".")) continue;
         const full = path.join(target, d.name);
         let isDir = d.isDirectory();
-        if (!isDir && d.isSymbolicLink()) {
+        let isFile = d.isFile();
+        let fileSize = 0;
+        if (d.isSymbolicLink()) {
+          if (isBlockedPath(full)) continue;
           try {
-            isDir = fs.statSync(full).isDirectory();
+            const st = fs.statSync(full);
+            isDir = st.isDirectory();
+            isFile = st.isFile();
+            fileSize = st.size;
           } catch {
             isDir = false;
+            isFile = false;
+          }
+        } else if (wantFiles && isFile) {
+          try {
+            fileSize = fs.statSync(full).size;
+          } catch {
+            isFile = false;
           }
         }
         if (isDir) {
           entries.push({ name: d.name, path: full });
+        } else if (wantFiles && isFile) {
+          const ext = path.extname(d.name).toLowerCase();
+          if (allowedExtSet.has(ext)) {
+            fileEntries.push({ name: d.name, path: full, size: fileSize });
+          }
         }
       }
     } catch {
       // Unreadable directory: return empty list
     }
     entries.sort((a, b) => a.name.localeCompare(b.name, "zh-CN"));
+    if (wantFiles) {
+      fileEntries.sort((a, b) => a.name.localeCompare(b.name, "zh-CN"));
+    }
 
     const shortcuts = buildShortcuts(winDrives);
 
@@ -1297,6 +1357,7 @@ server.registerTool(
         parentPath,
         shortcuts,
         directories: entries.slice(0, 200),
+        ...(wantFiles ? { files: fileEntries.slice(0, 200) } : {}),
       },
     };
   })
@@ -1971,6 +2032,121 @@ server.registerTool(
       structuredContent: {
         ok: true,
         ...res,
+      },
+    };
+  })
+);
+
+// 40. Check Remote GPU Worker health, GPU model lock, and monthly CU budget
+server.registerTool(
+  "flow_check_remote_worker",
+  {
+    title: "Check Remote GPU Worker health",
+    description:
+      "Probe the Remote GPU Worker /v1/health endpoint (using saved settings or unsaved draft URL/token), check GPU model lock and monthly CU budget without returning plaintext secrets.",
+    inputSchema: {
+      url: z.string().optional().describe("Optional draft Remote Worker URL to test before saving"),
+      token: z.string().optional().describe("Optional draft Bearer token to test before saving"),
+    },
+  },
+  wrapTool(async ({ url, token } = {}) => {
+    const creds = store.getRemoteWorkerCredentials();
+    const state = store.getState();
+    const effectiveUrl = validateRemoteWorkerUrl(url !== undefined ? url : creds.url);
+    const hasDraftToken =
+      token !== undefined && token !== null && !String(token).startsWith("••••");
+    const effectiveToken = hasDraftToken ? String(token).trim() : creds.token;
+
+    const client = new RemoteWorkerClient({
+      url: effectiveUrl,
+      token: effectiveToken,
+      proxyServer: state.settings?.proxyServer || "",
+    });
+
+    const health = await client.healthCheck();
+    const allowedGpus = Array.isArray(state.settings?.remoteWorkerAllowedGpus)
+      ? state.settings.remoteWorkerAllowedGpus
+      : ["T4", "L4"];
+    const gpuAllowed = isGpuAllowed(health.gpuName, allowedGpus);
+    const ledgerBefore = store.getRemoteLedger();
+    const monthlyCap = Number(state.settings?.remoteWorkerMonthlyCuCap ?? 160);
+    const cuGuardOk = !Number.isFinite(monthlyCap) || Number(ledgerBefore.estimatedCuUsed || 0) < monthlyCap;
+
+    const isConfiguredUrl = Boolean(creds.url && effectiveUrl === creds.url);
+    const remoteLedger = isConfiguredUrl
+      ? store.updateRemoteHealthSnapshot(health)
+      : ledgerBefore;
+
+    const warnings = [];
+    if (!gpuAllowed) {
+      warnings.push(
+        `GPU 型号「${health.gpuName || "未知"}」不在允许列表 (${allowedGpus.join(", ")}) 中，执行将被阻止。`
+      );
+    }
+    if (!cuGuardOk) {
+      warnings.push(
+        `本月预估 CU 已达上限（${Number(remoteLedger.estimatedCuUsed || 0).toFixed(2)} / ${monthlyCap} CU）。`
+      );
+    }
+    if (health.vramTotalGb > 0 && health.vramTotalGb < 20) {
+      warnings.push(
+        `当前 GPU 显存为 ${health.vramTotalGb} GB（< 20 GB），动作复刻 (motion_transfer) 将自动降级轻量模式。`
+      );
+    }
+
+    const capSummary = health.capabilities.length > 0 ? health.capabilities.join(", ") : "无";
+    return {
+      content: [
+        {
+          type: "text",
+          text: `Remote GPU Worker 已连接：${health.gpuName || "GPU"}（${health.vramFreeGb}/${health.vramTotalGb} GB VRAM），支持能力：${capSummary}，GPU 锁定：${gpuAllowed ? "通过" : "拦截"}，CU 配额：${Number(remoteLedger.estimatedCuUsed || 0).toFixed(2)}/${monthlyCap} CU${warnings.length > 0 ? `\n提示：${warnings.join("；")}` : ""}`,
+        },
+      ],
+      structuredContent: {
+        ok: true,
+        connected: true,
+        gpuAllowed,
+        cuGuardOk,
+        health,
+        remoteLedger,
+        warnings,
+      },
+    };
+  })
+);
+
+// 41. Actively shut down Remote GPU Worker and release Colab runtime
+server.registerTool(
+  "flow_shutdown_remote_worker",
+  {
+    title: "Shutdown Remote GPU Worker",
+    description:
+      "Send POST /v1/shutdown to the configured Remote GPU Worker to immediately release the GPU/Colab runtime and stop CU consumption.",
+    inputSchema: {},
+  },
+  wrapTool(async () => {
+    const creds = store.getRemoteWorkerCredentials();
+    const currentState = store.getState();
+    const client = new RemoteWorkerClient({
+      url: creds.url,
+      token: creds.token,
+      proxyServer: currentState.settings?.proxyServer || "",
+    });
+    await client.shutdown();
+    const remoteLedger = store.markRemoteShutdown();
+    const state = store.getState();
+    return {
+      content: [
+        {
+          type: "text",
+          text: "已向 Remote GPU Worker 发送停机释放指令（POST /v1/shutdown），GPU 运行时即将注销以停止 CU 消耗。",
+        },
+      ],
+      structuredContent: {
+        ok: true,
+        shuttingDown: true,
+        remoteLedger,
+        state,
       },
     };
   })

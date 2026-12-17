@@ -1,10 +1,16 @@
 import * as React from "react";
 import type { NodeProps } from "@xyflow/react";
-import { Download, Eye, Film, MonitorPlay, Play } from "lucide-react";
+import { Download, Eye, Film, MonitorPlay, Music, Play } from "lucide-react";
 import { useI18n } from "../../../lib/i18n";
-import { basenameOf, resolveImagePreviewSrc, resolveVideoPosterSrc } from "../../../lib/studio-utils";
+import {
+  basenameOf,
+  resolveImagePreviewSrc,
+  resolvePlayableAudioSrc,
+  resolveVideoPosterSrc,
+} from "../../../lib/studio-utils";
 import type { OutputNodeConfig } from "../../../lib/workflow-types";
 import {
+  isAudioPath,
   isVideoPath,
   type RfWorkflowNode,
   useWorkflowRuntime,
@@ -18,7 +24,9 @@ export const OutputNode: React.FC<NodeProps<RfWorkflowNode>> = ({ id, data, sele
 
   const nodeState = runtime.activeRun?.nodeStates?.[id];
   const mediaType =
-    nodeState?.outputs?.mediaType === "video" || nodeState?.outputs?.mediaType === "image"
+    nodeState?.outputs?.mediaType === "video" ||
+    nodeState?.outputs?.mediaType === "image" ||
+    nodeState?.outputs?.mediaType === "audio"
       ? nodeState.outputs.mediaType
       : "empty";
   const items = React.useMemo(() => {
@@ -58,7 +66,27 @@ export const OutputNode: React.FC<NodeProps<RfWorkflowNode>> = ({ id, data, sele
 
       {items.length > 0 ? (
         <div className="wf-output-preview nodrag nopan">
-          {mediaType === "video" || isVideoPath(primaryItem) ? (
+          {mediaType === "audio" || isAudioPath(primaryItem) ? (
+            (() => {
+              const entry = runtime.previewCache[primaryItem];
+              const audioSrc = resolvePlayableAudioSrc(entry);
+              return audioSrc ? (
+                <audio
+                  controls
+                  preload="metadata"
+                  className="wf-audio-player"
+                  src={audioSrc}
+                />
+              ) : (
+                <div className="wf-concat-slot-row" title={primaryItem}>
+                  <Music size={12} strokeWidth={2} aria-hidden="true" style={{ flexShrink: 0 }} />
+                  <span className="wf-concat-slot-name">
+                    {t("wfAudioPreviewFallback", { name: basenameOf(primaryItem) })}
+                  </span>
+                </div>
+              );
+            })()
+          ) : mediaType === "video" || isVideoPath(primaryItem) ? (
             (() => {
               const entry = runtime.previewCache[primaryItem];
               const posterSrc = resolveVideoPosterSrc(entry);

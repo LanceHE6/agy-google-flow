@@ -1,0 +1,191 @@
+import * as React from "react";
+import type { NodeProps } from "@xyflow/react";
+import { Film, Play, UserCheck } from "lucide-react";
+import { cn } from "../../../lib/cn";
+import { useI18n } from "../../../lib/i18n";
+import { basenameOf, resolveVideoPosterSrc } from "../../../lib/studio-utils";
+import type { MotionTransferNodeConfig } from "../../../lib/workflow-types";
+import { type RfWorkflowNode, useWorkflowRuntime } from "../../../lib/workflow-utils";
+import { WorkflowNodeShell } from "./WorkflowNodeShell";
+
+export const MotionTransferNode: React.FC<NodeProps<RfWorkflowNode>> = ({
+  id,
+  data,
+  selected,
+}) => {
+  const { t } = useI18n();
+  const runtime = useWorkflowRuntime();
+  const cfg = (data?.config || {}) as Partial<MotionTransferNodeConfig>;
+  const mode: "move" | "mix" = cfg.mode === "mix" ? "mix" : "move";
+  const resolution: "480p" | "720p" = cfg.resolution === "720p" ? "720p" : "480p";
+  const steps = Math.max(4, Math.min(50, Math.round(Number(cfg.steps ?? 20))));
+  const precompress = cfg.precompress !== false;
+  const seedVal = cfg.seed === null || cfg.seed === undefined ? "" : String(cfg.seed);
+
+  const vramTotal = runtime.remoteHealth?.vramTotalGb;
+  const isLowVram = typeof vramTotal === "number" && Number.isFinite(vramTotal) && vramTotal < 20;
+
+  const nodeState = runtime.activeRun?.nodeStates?.[id];
+  const outVideo = typeof nodeState?.outputs?.video === "string" ? nodeState.outputs.video : "";
+
+  React.useEffect(() => {
+    if (outVideo) {
+      runtime.onEnsurePreview(outVideo, false);
+    }
+  }, [outVideo, runtime]);
+
+  const videoPreview = outVideo ? runtime.previewCache[outVideo] : undefined;
+  const videoPosterSrc = resolveVideoPosterSrc(videoPreview);
+
+  return (
+    <WorkflowNodeShell
+      id={id}
+      nodeType="motion_transfer"
+      title={t("wfNodeMotionTransfer")}
+      label={data?.label}
+      selected={selected}
+      icon={<UserCheck size={13} strokeWidth={2} />}
+      inputs={[
+        { id: "character", label: t("wfPortCharacter"), portType: "image" },
+        { id: "drivingVideo", label: t("wfPortDrivingVideo"), portType: "video" },
+      ]}
+      outputs={[{ id: "video", label: t("wfPortVideo"), portType: "video" }]}
+    >
+      <div className="wf-form-grid nodrag nopan">
+        <div className="wf-node-hint-banner">{t("wfMotionL4Hint")}</div>
+        {isLowVram ? (
+          <div className="wf-node-warn-banner" role="status">
+            {t("wfMotionLowVramWarn", { vram: Number(vramTotal).toFixed(1) })}
+          </div>
+        ) : null}
+
+        <div className="wf-field">
+          <label>{t("wfMotionModeLabel")}</label>
+          <div className="wf-seg-row" role="group" aria-label={t("wfMotionModeLabel")}>
+            {(
+              [
+                { id: "move", label: t("wfMotionModeMove") },
+                { id: "mix", label: t("wfMotionModeMix") },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                disabled={runtime.isPreset}
+                className={cn("wf-seg-btn", mode === opt.id && "active")}
+                onClick={() =>
+                  runtime.onUpdateNodeConfig(id, (prev) => ({ ...prev, mode: opt.id }))
+                }
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="wf-field-row-2">
+          <div className="wf-field">
+            <label>{t("wfMotionResolutionLabel")}</label>
+            <div className="wf-seg-row" role="group" aria-label={t("wfMotionResolutionLabel")}>
+              {(["480p", "720p"] as const).map((r) => (
+                <button
+                  key={r}
+                  type="button"
+                  disabled={runtime.isPreset}
+                  className={cn("wf-seg-btn", resolution === r && "active")}
+                  onClick={() =>
+                    runtime.onUpdateNodeConfig(id, (prev) => ({ ...prev, resolution: r }))
+                  }
+                >
+                  {r}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="wf-field">
+            <label>{t("wfSeedLabel")}</label>
+            <input
+              type="number"
+              className="wf-input-sm"
+              value={seedVal}
+              placeholder={t("wfSeedPlaceholder")}
+              disabled={runtime.isPreset}
+              onChange={(e) => {
+                const raw = e.target.value.trim();
+                const parsed = raw === "" ? null : Math.trunc(Number(raw));
+                runtime.onUpdateNodeConfig(id, (prev) => ({
+                  ...prev,
+                  seed: parsed !== null && Number.isFinite(parsed) ? parsed : null,
+                }));
+              }}
+            />
+          </div>
+        </div>
+
+        <div className="wf-field">
+          <div className="row-between">
+            <label>{t("wfMotionStepsLabel")}</label>
+            <span className="wf-mini-label tabular-nums">{steps}</span>
+          </div>
+          <input
+            type="range"
+            className="flow-range-slider"
+            min={4}
+            max={50}
+            step={1}
+            value={steps}
+            disabled={runtime.isPreset}
+            aria-label={t("wfMotionStepsLabel")}
+            onChange={(e) => {
+              const nextSteps = Math.max(4, Math.min(50, Math.round(Number(e.target.value) || 20)));
+              runtime.onUpdateNodeConfig(id, (prev) => ({ ...prev, steps: nextSteps }));
+            }}
+          />
+        </div>
+
+        <label className="wf-checkbox-row">
+          <input
+            type="checkbox"
+            checked={precompress}
+            disabled={runtime.isPreset}
+            onChange={(e) => {
+              const checked = e.target.checked;
+              runtime.onUpdateNodeConfig(id, (prev) => ({ ...prev, precompress: checked }));
+            }}
+          />
+          <span>{t("wfMotionPrecompress")}</span>
+        </label>
+      </div>
+
+      {outVideo ? (
+        <div className="wf-video-preview-box nodrag nopan">
+          {videoPosterSrc ? (
+            <button
+              type="button"
+              className="wf-video-poster-btn"
+              title={outVideo}
+              aria-label={basenameOf(outVideo)}
+              onClick={() => runtime.onOpenLightbox(outVideo)}
+            >
+              <img className="wf-video-poster-img" src={videoPosterSrc} alt={basenameOf(outVideo)} />
+              <span className="wf-video-play-pill" aria-hidden="true">
+                <Play size={14} fill="currentColor" strokeWidth={0} />
+              </span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="btn btn-xs btn-tinted wf-media-filename-btn"
+              title={outVideo}
+              onClick={() => runtime.onOpenLightbox(outVideo)}
+            >
+              <Film size={12} strokeWidth={1.85} aria-hidden="true" />
+              <span className="wf-media-filename-text">{basenameOf(outVideo)}</span>
+            </button>
+          )}
+        </div>
+      ) : null}
+    </WorkflowNodeShell>
+  );
+};

@@ -54,6 +54,8 @@ const EXPECTED_TOOLS = [
   "list_workflow_runs",
   "studio_check_revision",
   "flow_extract_keyframes",
+  "flow_check_remote_worker",
+  "flow_shutdown_remote_worker",
 ];
 
 function makeTempDir(prefix = "flow-mcp-test-") {
@@ -515,7 +517,7 @@ test("MCP stdio server exposes resource + all 24 tools with unified error envelo
   const listWfRes = await client.callTool({ name: "flow_list_workflows", arguments: {} });
   assert.equal(listWfRes.isError, undefined);
   assert.equal(listWfRes.structuredContent.ok, true);
-  assert.equal(listWfRes.structuredContent.presets.length, 4);
+  assert.equal(listWfRes.structuredContent.presets.length, 5);
   assert.equal(listWfRes.structuredContent.workflows.length, 0);
 
   const getPresetRes = await client.callTool({
@@ -796,6 +798,116 @@ test("MCP stdio server exposes resource + all 24 tools with unified error envelo
   });
   assert.equal(symlinkCopyErr.isError, true);
   assert.equal(symlinkCopyErr.structuredContent.code, "ACCESS_DENIED");
+
+  // 17. v1.2.0 Remote GPU Worker MCP tools, masked token invariants, browse_directories includeFiles, and audio preview
+  const rawWorkerToken = "tok_mcp_super_secret_8899";
+  let workerShutdownSeen = false;
+  const remoteWorkerSrv = http.createServer((req, res) => {
+    assert.equal(req.headers.authorization, `Bearer ${rawWorkerToken}`);
+    if (req.method === "GET" && req.url === "/v1/health") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          gpuName: "NVIDIA L4",
+          vramTotalGb: 24,
+          vramFreeGb: 20,
+          uptimeSec: 30,
+          idleTimeoutSec: 900,
+          idleRemainingSec: 870,
+          maxSessionSec: 3600,
+          capabilities: ["motion_transfer", "bgm_gen"],
+          activeJobId: null,
+        })
+      );
+      return;
+    }
+    if (req.method === "POST" && req.url === "/v1/shutdown") {
+      workerShutdownSeen = true;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, shuttingDown: true }));
+      return;
+    }
+    res.writeHead(404);
+    res.end("not found");
+  });
+  await new Promise((resolve) => remoteWorkerSrv.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => remoteWorkerSrv.close(() => resolve())));
+  const workerUrl = `http://127.0.0.1:${remoteWorkerSrv.address().port}`;
+
+  const saveRemoteCfg = await client.callTool({
+    name: "update_settings",
+    arguments: {
+      maxCreditsPerRun: 200,
+      minCreditsReserve: 40,
+      remoteWorkerUrl: workerUrl,
+      remoteWorkerToken: rawWorkerToken,
+      remoteWorkerAllowedGpus: ["T4", "L4"],
+    },
+  });
+  assert.equal(saveRemoteCfg.isError, undefined);
+  assert.equal(saveRemoteCfg.structuredContent.settings.remoteWorkerTokenSet, true);
+  assert.equal(saveRemoteCfg.structuredContent.settings.remoteWorkerTokenMask, "••••8899");
+  assert.equal("remoteWorkerToken" in saveRemoteCfg.structuredContent.settings, false);
+  assert.equal(JSON.stringify(saveRemoteCfg).includes(rawWorkerToken), false);
+
+  const remoteState = await client.callTool({ name: "get_state", arguments: {} });
+  assert.equal("remoteWorkerToken" in remoteState.structuredContent.settings, false);
+  assert.equal(remoteState.structuredContent.settings.remoteWorkerTokenMask, "••••8899");
+  assert.equal(JSON.stringify(remoteState).includes(rawWorkerToken), false);
+
+  const checkRemoteRes = await client.callTool({
+    name: "flow_check_remote_worker",
+    arguments: {},
+  });
+  assert.equal(checkRemoteRes.isError, undefined);
+  assert.equal(checkRemoteRes.structuredContent.ok, true);
+  assert.equal(checkRemoteRes.structuredContent.connected, true);
+  assert.equal(checkRemoteRes.structuredContent.gpuAllowed, true);
+  assert.equal(checkRemoteRes.structuredContent.cuGuardOk, true);
+  assert.equal(checkRemoteRes.structuredContent.health.gpuName, "NVIDIA L4");
+  assert.equal(JSON.stringify(checkRemoteRes).includes(rawWorkerToken), false);
+
+  const shutdownRemoteRes = await client.callTool({
+    name: "flow_shutdown_remote_worker",
+    arguments: {},
+  });
+  assert.equal(shutdownRemoteRes.isError, undefined);
+  assert.equal(shutdownRemoteRes.structuredContent.ok, true);
+  assert.equal(shutdownRemoteRes.structuredContent.shuttingDown, true);
+  assert.equal(workerShutdownSeen, true);
+  assert.equal(JSON.stringify(shutdownRemoteRes).includes(rawWorkerToken), false);
+
+  // browse_directories({ includeFiles: true })
+  const vidBrowseDir = path.join(dataDir, "video_pick_dir");
+  fs.mkdirSync(vidBrowseDir, { recursive: true });
+  fs.writeFileSync(path.join(vidBrowseDir, "b_clip.mp4"), Buffer.from("mp4"));
+  fs.writeFileSync(path.join(vidBrowseDir, "a_clip.mov"), Buffer.from("mov"));
+  fs.writeFileSync(path.join(vidBrowseDir, ".hidden.mp4"), Buffer.from("hidden"));
+  fs.writeFileSync(path.join(vidBrowseDir, "notes.txt"), Buffer.from("txt"));
+  const browseFilesRes = await client.callTool({
+    name: "browse_directories",
+    arguments: { path: vidBrowseDir, includeFiles: true },
+  });
+  assert.equal(browseFilesRes.isError, undefined);
+  assert.deepEqual(
+    browseFilesRes.structuredContent.files.map((f) => f.name),
+    ["a_clip.mov", "b_clip.mp4"]
+  );
+
+  // get_media_preview({ includeAudioDataUrl: true }) on audio inside workflow-remote/
+  const wfRemoteDir = path.join(dataDir, "workflow-remote");
+  fs.mkdirSync(wfRemoteDir, { recursive: true });
+  const remoteWav = path.join(wfRemoteDir, "bgm_sample.wav");
+  fs.writeFileSync(remoteWav, Buffer.from("RIFFfakewavdata"));
+  const audioPreviewRes = await client.callTool({
+    name: "get_media_preview",
+    arguments: { path: remoteWav, includeAudioDataUrl: true },
+  });
+  assert.equal(audioPreviewRes.isError, undefined);
+  assert.equal(audioPreviewRes.structuredContent.previewable, true);
+  assert.match(audioPreviewRes.structuredContent.streamUrl, /^http:\/\/127\.0\.0\.1:\d+\/media\?token=/);
+  assert.ok(audioPreviewRes.structuredContent.dataUrl.startsWith("data:audio/wav;base64,"));
 });
 
 test("MCP update_settings maxCreditsPerJob null & browse_directories security boundaries", async (t) => {

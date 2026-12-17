@@ -1,5 +1,5 @@
 import * as React from "react";
-import type { NodeProps } from "@xyflow/react";
+import { useNodeConnections, type NodeProps } from "@xyflow/react";
 import { ArrowDown, ArrowUp, Download, Eye, Film, Music, Plus, Trash2, Upload, X } from "lucide-react";
 import { useI18n } from "../../../lib/i18n";
 import { basenameOf } from "../../../lib/studio-utils";
@@ -43,6 +43,14 @@ export const VideoConcatNode: React.FC<NodeProps<RfWorkflowNode>> = ({ id, data,
   const bgmFadeOut = Math.max(0, Math.min(5, Math.round(Number(cfg.bgmFadeOut ?? 1.0) * 10) / 10));
   const bgmInputId = `wf-bgm-input-${id}`;
 
+  const bgmConnections = useNodeConnections({
+    id,
+    handleType: "target",
+    handleId: "bgm",
+  });
+  const hasWiredBgm = bgmConnections.length > 0;
+  const hasAnyBgm = Boolean(bgmPath) || hasWiredBgm;
+
   const nodeState = runtime.activeRun?.nodeStates?.[id];
   const outputVideoPath =
     typeof nodeState?.outputs?.video === "string" ? nodeState.outputs.video : "";
@@ -75,11 +83,14 @@ export const VideoConcatNode: React.FC<NodeProps<RfWorkflowNode>> = ({ id, data,
       label={data?.label}
       selected={selected}
       icon={<Film size={13} strokeWidth={2} />}
-      inputs={slots.map((slotId, idx) => ({
-        id: slotId,
-        label: `#${idx + 1} ${slotId}`,
-        portType: "video",
-      }))}
+      inputs={[
+        ...slots.map((slotId, idx) => ({
+          id: slotId,
+          label: `#${idx + 1} ${slotId}`,
+          portType: "video" as const,
+        })),
+        { id: "bgm", label: t("wfPortBgm"), portType: "audio" as const },
+      ]}
       outputs={[{ id: "video", label: t("wfPortVideo"), portType: "video" }]}
     >
       <div className="wf-form-grid nodrag nopan">
@@ -209,90 +220,90 @@ export const VideoConcatNode: React.FC<NodeProps<RfWorkflowNode>> = ({ id, data,
           </div>
 
           {bgmPath ? (
-            <>
-              <div className="wf-concat-slot-row" title={bgmPath}>
-                <Music size={11} strokeWidth={2} aria-hidden="true" style={{ flexShrink: 0 }} />
-                <span className="wf-concat-slot-name">{basenameOf(bgmPath)}</span>
-                <button
-                  type="button"
-                  className="wf-slot-icon-btn is-danger"
-                  title={t("wfConcatBgmClear")}
-                  aria-label={t("wfConcatBgmClear")}
-                  disabled={runtime.isPreset}
-                  onClick={() =>
-                    runtime.onUpdateNodeConfig(id, (prev) => ({ ...prev, bgmPath: "" }))
-                  }
-                >
-                  <X size={11} strokeWidth={2} aria-hidden="true" />
-                </button>
-              </div>
+            <div className="wf-concat-slot-row" title={bgmPath}>
+              <Music size={11} strokeWidth={2} aria-hidden="true" style={{ flexShrink: 0 }} />
+              <span className="wf-concat-slot-name">{basenameOf(bgmPath)}</span>
+              <button
+                type="button"
+                className="wf-slot-icon-btn is-danger"
+                title={t("wfConcatBgmClear")}
+                aria-label={t("wfConcatBgmClear")}
+                disabled={runtime.isPreset}
+                onClick={() =>
+                  runtime.onUpdateNodeConfig(id, (prev) => ({ ...prev, bgmPath: "" }))
+                }
+              >
+                <X size={11} strokeWidth={2} aria-hidden="true" />
+              </button>
+            </div>
+          ) : null}
 
-              <div className="wf-field-row-2">
-                <div className="wf-field">
-                  <div className="row-between">
-                    <label>{t("wfConcatBgmVolume")}</label>
-                    <span className="wf-mini-label tabular-nums">{Math.round(bgmVolume * 100)}%</span>
-                  </div>
-                  <input
-                    type="range"
-                    className="flow-range-slider"
-                    min={0}
-                    max={100}
-                    step={5}
-                    value={Math.round(bgmVolume * 100)}
-                    disabled={runtime.isPreset}
-                    aria-label={t("wfConcatBgmVolume")}
-                    onChange={(e) => {
-                      const nextVol = Math.max(0, Math.min(1, (Number(e.target.value) || 0) / 100));
-                      runtime.onUpdateNodeConfig(id, (prev) => ({
-                        ...prev,
-                        bgmVolume: Math.round(nextVol * 100) / 100,
-                      }));
-                    }}
-                  />
+          {hasAnyBgm ? (
+            <div className="wf-field-row-2">
+              <div className="wf-field">
+                <div className="row-between">
+                  <label>{t("wfConcatBgmVolume")}</label>
+                  <span className="wf-mini-label tabular-nums">{Math.round(bgmVolume * 100)}%</span>
                 </div>
-                <div className="wf-field">
-                  <div className="row-between">
-                    <label>{t("wfConcatBgmFadeOut")}</label>
-                    <span className="wf-mini-label tabular-nums">{bgmFadeOut.toFixed(1)}s</span>
-                  </div>
-                  <input
-                    type="range"
-                    className="flow-range-slider"
-                    min={0}
-                    max={3}
-                    step={0.5}
-                    value={bgmFadeOut}
-                    disabled={runtime.isPreset}
-                    aria-label={t("wfConcatBgmFadeOut")}
-                    onChange={(e) => {
-                      const nextFade = Math.max(0, Math.min(5, Number(e.target.value) || 0));
-                      runtime.onUpdateNodeConfig(id, (prev) => ({
-                        ...prev,
-                        bgmFadeOut: nextFade,
-                      }));
-                    }}
-                  />
-                </div>
-              </div>
-
-              <label className="wf-checkbox-row">
                 <input
-                  type="checkbox"
-                  checked={muteOriginalAudio}
+                  type="range"
+                  className="flow-range-slider"
+                  min={0}
+                  max={100}
+                  step={5}
+                  value={Math.round(bgmVolume * 100)}
                   disabled={runtime.isPreset}
+                  aria-label={t("wfConcatBgmVolume")}
                   onChange={(e) => {
-                    const checked = e.target.checked;
+                    const nextVol = Math.max(0, Math.min(1, (Number(e.target.value) || 0) / 100));
                     runtime.onUpdateNodeConfig(id, (prev) => ({
                       ...prev,
-                      muteOriginalAudio: checked,
+                      bgmVolume: Math.round(nextVol * 100) / 100,
                     }));
                   }}
                 />
-                <span>{t("wfConcatMuteOrig")}</span>
-              </label>
-            </>
+              </div>
+              <div className="wf-field">
+                <div className="row-between">
+                  <label>{t("wfConcatBgmFadeOut")}</label>
+                  <span className="wf-mini-label tabular-nums">{bgmFadeOut.toFixed(1)}s</span>
+                </div>
+                <input
+                  type="range"
+                  className="flow-range-slider"
+                  min={0}
+                  max={3}
+                  step={0.5}
+                  value={bgmFadeOut}
+                  disabled={runtime.isPreset}
+                  aria-label={t("wfConcatBgmFadeOut")}
+                  onChange={(e) => {
+                    const nextFade = Math.max(0, Math.min(5, Number(e.target.value) || 0));
+                    runtime.onUpdateNodeConfig(id, (prev) => ({
+                      ...prev,
+                      bgmFadeOut: nextFade,
+                    }));
+                  }}
+                />
+              </div>
+            </div>
           ) : null}
+
+          <label className="wf-checkbox-row">
+            <input
+              type="checkbox"
+              checked={muteOriginalAudio}
+              disabled={runtime.isPreset}
+              onChange={(e) => {
+                const checked = e.target.checked;
+                runtime.onUpdateNodeConfig(id, (prev) => ({
+                  ...prev,
+                  muteOriginalAudio: checked,
+                }));
+              }}
+            />
+            <span>{t("wfConcatMuteOrig")}</span>
+          </label>
         </div>
       </div>
 
