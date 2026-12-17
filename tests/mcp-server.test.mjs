@@ -1020,8 +1020,10 @@ test("MCP server: mcp_config.json registers colab-mcp and flow_configure_remote_
   assert.equal(mcpConfig.mcpServers.colab.command, "uvx");
   assert.ok(
     Array.isArray(mcpConfig.mcpServers.colab.args) &&
-      mcpConfig.mcpServers.colab.args.some((a) => String(a).includes("colab-mcp"))
+      mcpConfig.mcpServers.colab.args.some((a) => String(a).includes("colab-mcp")) &&
+      mcpConfig.mcpServers.colab.args.some((a) => String(a).includes("colab-mcp-bridge.py"))
   );
+  assert.ok(fs.existsSync(path.join(PLUGIN_ROOT, "server", "colab-mcp-bridge.py")));
 
   const dataDir = makeTempDir("gf-mcp-cfg-worker-");
   const secretToken = "tok_live_secret_9876543210";
@@ -1077,6 +1079,7 @@ test("MCP server: mcp_config.json registers colab-mcp and flow_configure_remote_
       url: workerUrl,
       token: secretToken,
       releaseAfterRun: true,
+      colabNotebookUrl: "https://colab.research.google.com/drive/1abcTestNotebook#scrollTo=x",
       verify: true,
     },
   });
@@ -1087,4 +1090,12 @@ test("MCP server: mcp_config.json registers colab-mcp and flow_configure_remote_
   assert.equal(cfgRes.structuredContent.gpuAllowed, true);
   assert.equal(cfgRes.structuredContent.remoteWorkerTokenSet, true);
   assert.equal(JSON.stringify(cfgRes).includes(secretToken), false, "Must never echo plaintext token");
+
+  // Reject non-Colab notebook URL
+  const badColabRes = await client.callTool({
+    name: "update_settings",
+    arguments: { remoteWorkerColabUrl: "https://evil.example.com/notebook.ipynb" },
+  });
+  assert.equal(badColabRes.isError, true);
+  assert.equal(badColabRes.structuredContent.code, "INVALID_ARGUMENT");
 });

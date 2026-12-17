@@ -462,6 +462,7 @@ server.registerTool(
       remoteWorkerIdleTimeoutMin: z.number().int().min(1).max(120).optional(),
       remoteWorkerMaxSessionMin: z.number().int().min(5).max(240).optional(),
       remoteWorkerReleaseAfterRun: z.boolean().optional(),
+      remoteWorkerColabUrl: z.string().optional(),
       autoTranslatePrompt: z.boolean().optional(),
       language: z.enum(["zh-CN", "en"]).optional(),
       browserMode: z.enum(["headless", "headed"]).optional(),
@@ -2200,13 +2201,17 @@ server.registerTool(
         .boolean()
         .optional()
         .describe("Optional: automatically call POST /v1/shutdown after workflow completion"),
+      colabNotebookUrl: z
+        .string()
+        .optional()
+        .describe("Optional: personal Google Drive Colab notebook URL (https://colab.research.google.com/drive/...)"),
       verify: z
         .boolean()
         .optional()
         .describe("Verify /v1/health immediately after saving (default true)"),
     },
   },
-  wrapTool(async ({ url, token, releaseAfterRun, verify = true } = {}) => {
+  wrapTool(async ({ url, token, releaseAfterRun, colabNotebookUrl, verify = true } = {}) => {
     const cleanUrl = validateRemoteWorkerUrl(url);
     const cleanToken = String(token || "").trim();
     if (!cleanToken || cleanToken.startsWith("••••")) {
@@ -2217,6 +2222,7 @@ server.registerTool(
       remoteWorkerUrl: cleanUrl,
       remoteWorkerToken: cleanToken,
       ...(releaseAfterRun !== undefined ? { remoteWorkerReleaseAfterRun: Boolean(releaseAfterRun) } : {}),
+      ...(colabNotebookUrl !== undefined ? { remoteWorkerColabUrl: colabNotebookUrl } : {}),
     };
     const state = store.updateSettings(patch);
 

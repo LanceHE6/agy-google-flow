@@ -5,7 +5,7 @@
 - 当用户说「打开 Google Flow」「用 Flow 生图 / 生视频」或询问账号、积分与队列状态时，遵循 `google-flow` skill，使用上述直接 MCP 工具并按需调用 `open_studio`（可传 `view: "workflow"` 与 `workflowId` 打开节点画布）打开或刷新侧边栏工作台。
 - **工作流运行、选图卡点与按需拉起 Colab GPU（`waiting_worker`）**：
   - 调用 `flow_run_workflow` 后若返回 `waitingForInput: true`（`picker` 选图卡点），向用户展示 `candidates` 候选图供选择，随后调用 `flow_resume_workflow_run({ runId, selectedIndices })`（或 `selectedPaths`）继续执行下游；
-  - 若返回 `waitingForWorker: true`（上游 Flow 节点已完成，即将进入远程 GPU 节点但 Worker 未上线或已超时回收），**不要提前空跑 Colab**：直接通过插件集成的 `google-flow_colab`（`colab-mcp`）调用 `open_colab_browser_connection` 打开返回的 `colabNotebookUrl`，按 `requiredCapabilities` 只开启本次所需能力并执行 Cell 1–4，读取输出的 Worker URL 与 Bearer Token 后调用 `flow_configure_remote_worker({ url, token, releaseAfterRun: true })`，再调用 `flow_resume_workflow_run({ runId })` 无缝续跑（如未安装 `uv` 或 `colab-mcp` 不可用，则引导用户手动运行 Notebook 后提供 URL/Token）；
+  - 若返回 `waitingForWorker: true`（上游 Flow 节点已完成，即将进入远程 GPU 节点但 Worker 未上线或已超时回收），**不要提前空跑 Colab**：直接通过插件集成的 `google-flow_colab`（增强版 `colab-mcp-bridge.py`）调用 `open_colab_browser_connection({ notebook_url: colabNotebookUrl })` 打开预设 L4 GPU 元数据的 `google_flow_worker.ipynb`（或用户配置的个人 Drive 笔记本），按 `requiredCapabilities` 只开启本次所需能力并执行 Cell 1–4，读取输出的 Worker URL 与 Bearer Token 后调用 `flow_configure_remote_worker({ url, token, releaseAfterRun: true })`，再调用 `flow_resume_workflow_run({ runId })` 无缝续跑（如未安装 `uv` 或 `colab-mcp` 不可用，则引导用户手动运行 Notebook 后提供 URL/Token）；
   - 若返回 `timedOutWhileWaiting: true`，轮询 `flow_get_workflow_run({ runId })` 直至完成、暂停或中止。
 - **对话内直接回显生成结果**：
   - **图片生成完成**：先调用 `open_studio({ focusJobId: job.id })` 同步画廊，再将每张生成的本地图片复制到当前对话的 artifact 目录（`<appDataDir>/brain/<conversation-id>/`），在回复中用 `![生成结果](/绝对路径/文件名)` **直接内联显示到聊天栏**，并附带原始输出文件的 `file://` 可点击链接、使用模型与消耗积分。

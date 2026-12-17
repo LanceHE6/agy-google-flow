@@ -578,6 +578,7 @@ export class FlowStore {
         remoteWorkerIdleTimeoutMin: 15,
         remoteWorkerMaxSessionMin: 60,
         remoteWorkerReleaseAfterRun: false,
+        remoteWorkerColabUrl: "",
         autoTranslatePrompt: true,
         language: "zh-CN",
         browserMode: "headless",
@@ -994,6 +995,34 @@ export class FlowStore {
     }
     if (patch.remoteWorkerReleaseAfterRun !== undefined) {
       next.remoteWorkerReleaseAfterRun = Boolean(patch.remoteWorkerReleaseAfterRun);
+    }
+    if (patch.remoteWorkerColabUrl !== undefined) {
+      const rawColabUrl = String(patch.remoteWorkerColabUrl ?? "").trim();
+      if (!rawColabUrl) {
+        next.remoteWorkerColabUrl = "";
+      } else {
+        let parsed;
+        try {
+          parsed = new URL(rawColabUrl);
+        } catch {
+          throw new FlowStoreError(
+            "INVALID_ARGUMENT",
+            "Colab Notebook URL 格式无效，仅允许 https://colab.research.google.com/... 或 https://colab.google.com/..."
+          );
+        }
+        const host = parsed.hostname.toLowerCase();
+        if (
+          parsed.protocol !== "https:" ||
+          (host !== "colab.research.google.com" && host !== "colab.google.com")
+        ) {
+          throw new FlowStoreError(
+            "INVALID_ARGUMENT",
+            "Colab Notebook URL 仅允许 https://colab.research.google.com/... 或 https://colab.google.com/..."
+          );
+        }
+        parsed.hash = "";
+        next.remoteWorkerColabUrl = parsed.toString();
+      }
     }
     if (patch.autoTranslatePrompt !== undefined) {
       next.autoTranslatePrompt = Boolean(patch.autoTranslatePrompt);

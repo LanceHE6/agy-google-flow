@@ -10,7 +10,10 @@
     "colab": {
       "command": "uvx",
       "args": [
-        "git+https://github.com/googlecolab/colab-mcp"
+        "--with",
+        "git+https://github.com/googlecolab/colab-mcp",
+        "python",
+        "${PLUGIN_ROOT}/server/colab-mcp-bridge.py"
       ]
     }
   }

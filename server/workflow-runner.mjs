@@ -1303,6 +1303,9 @@ export class FlowWorkflowRunner {
           }
         }
       }
+      const configuredColabUrl = String(
+        this.store.getState()?.settings?.remoteWorkerColabUrl || ""
+      ).trim();
       return {
         kind: "waiting_worker",
         outputs: {
@@ -1310,7 +1313,7 @@ export class FlowWorkflowRunner {
           requiredCapabilities: [...requiredSet],
           reasonCode,
           reason: reasonMessage,
-          colabNotebookUrl: DEFAULT_COLAB_NOTEBOOK_URL,
+          colabNotebookUrl: configuredColabUrl || DEFAULT_COLAB_NOTEBOOK_URL,
         },
       };
     };
