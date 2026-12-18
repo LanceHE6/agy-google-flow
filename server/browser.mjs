@@ -2223,21 +2223,26 @@ export class FlowBrowserManager {
         await page.waitForTimeout(1500);
       }
 
-      // If the redesigned Flow homepage has a Projects tab, ensure it is selected
+      // Scroll down slightly so below-the-fold tabs & project cards hydrate on 1280x800 viewports
+      await page.evaluate(() => window.scrollBy(0, 480)).catch(() => {});
+      await page.waitForTimeout(500);
+
+      // If the redesigned Flow homepage has a Projects tab (often paired with Material icon ligatures), ensure it is selected
       const projectsTab = page
-        .locator(
-          '[role="tab"]:has-text("Projects"), button:has-text("Projects"), [role="tab"]:has-text("项目"), button:has-text("项目")'
-        )
+        .locator('[role="tab"], button, [role="button"], a')
+        .filter({ hasText: /\bProjects\b|项目/i })
         .first();
       if (await projectsTab.isVisible().catch(() => false)) {
         const alreadySelected =
           (await projectsTab.getAttribute("aria-selected").catch(() => "")) === "true";
         if (!alreadySelected) {
+          await projectsTab.scrollIntoViewIfNeeded().catch(() => {});
           await projectsTab.click({ timeout: 3000 }).catch(() => {});
-          await page.waitForTimeout(800);
+          await page.waitForTimeout(1000);
         }
       }
 
+      const NEW_PROJECT_RE = /New project|Create project|Create new project|新建项目|创建项目/i;
       const NEW_PROJECT_SELECTOR = [
         'button:has-text("New project")',
         'button:has-text("Create project")',
@@ -2255,10 +2260,8 @@ export class FlowBrowserManager {
         'button[aria-label*="新建项目"]',
       ].join(", ");
 
-      // Fallback locator for redesigned Flow card containers (<div> / custom element with "+ New project" text)
-      const newProjectCardText = page
-        .getByText(/^(?:\+\s*)?(?:New project|Create project|Create new project|新建项目|创建项目)$/i)
-        .first();
+      // Match redesigned Flow "+ New project" card even when prefixed by Material icon ligature text (e.g. "addNew project" / "add New project")
+      const newProjectCardText = page.getByText(NEW_PROJECT_RE).first();
 
       // If Flow auto-opened an existing project page, click the Flow home/projects link to return to dashboard
       if (/\/project\/[0-9a-f-]{16,}/i.test(page.url())) {
@@ -2281,15 +2284,15 @@ export class FlowBrowserManager {
         const currentUrl = page.url();
         const visibleBtns = await page
           .evaluate(() =>
-            Array.from(document.querySelectorAll("button, a, [role='button']"))
-              .map((el) => (el.textContent || el.getAttribute("aria-label") || "").trim())
+            Array.from(document.querySelectorAll("button, a, [role='button'], [role='tab']"))
+              .map((el) => (el.textContent || el.getAttribute("aria-label") || "").replace(/\s+/g, " ").trim())
               .filter(Boolean)
-              .slice(0, 12)
+              .slice(-18)
           )
           .catch(() => []);
         throw new FlowBrowserError(
           "UI_DRIFT",
-          `未在 Flow 首页找到「New project / 新建项目」按钮（当前页: ${currentUrl}${visibleBtns.length ? `；可见按钮: ${visibleBtns.join(" | ")}` : ""}）。`
+          `未在 Flow 首页找到「New project / 新建项目」按钮（当前页: ${currentUrl}${visibleBtns.length ? `；页面操作项: ${visibleBtns.join(" | ")}` : ""}）。`
         );
       });
       await combinedNewProject.scrollIntoViewIfNeeded().catch(() => {});

@@ -662,6 +662,48 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           </div>
 
+          <div className="settings-remote-health" id="settings-remote-health-summary">
+            <div className="settings-remote-health-row">
+              <span className="tabular-nums">
+                {t("remoteWorkerCuUsage", {
+                  used: cuUsed.toFixed(2),
+                  cap: cuCap,
+                  min: totalRuntimeMin,
+                })}
+              </span>
+              <span className="tabular-nums">{cuPct}%</span>
+            </div>
+            <div className="settings-cu-track" aria-hidden="true">
+              <div
+                className={cn(
+                  "settings-cu-fill",
+                  cuPct >= 100 ? "is-err" : cuPct >= 80 ? "is-warn" : ""
+                )}
+                style={{ width: `${cuPct}%` }}
+              />
+            </div>
+            {effectiveRemoteHealth?.ok ? (
+              <div className="muted-text tabular-nums">
+                {t("remoteWorkerGpuInfo", {
+                  gpu: effectiveRemoteHealth.gpuName || "GPU",
+                  free: Number(effectiveRemoteHealth.vramFreeGb ?? 0).toFixed(1),
+                  total: Number(effectiveRemoteHealth.vramTotalGb ?? 0).toFixed(1),
+                  idle: Math.max(
+                    0,
+                    Math.round((Number(effectiveRemoteHealth.idleRemainingSec ?? 0)) / 60)
+                  ),
+                })}
+              </div>
+            ) : null}
+            {typeof effectiveRemoteHealth?.vramTotalGb === "number" &&
+            effectiveRemoteHealth.vramTotalGb < 20 ? (
+              <div className="wf-node-warn-banner">{t("remoteWorkerVramWarn")}</div>
+            ) : null}
+            {remoteTestMeta?.warnings?.length ? (
+              <div className="wf-node-warn-banner">{remoteTestMeta.warnings.join(" ")}</div>
+            ) : null}
+          </div>
+
           <div className="settings-remote-manual-wrap">
             <button
               type="button"
@@ -724,48 +766,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 </div>
               </div>
-            ) : null}
-          </div>
-
-          <div className="settings-remote-health" id="settings-remote-health-summary">
-            <div className="settings-remote-health-row">
-              <span className="tabular-nums">
-                {t("remoteWorkerCuUsage", {
-                  used: cuUsed.toFixed(2),
-                  cap: cuCap,
-                  min: totalRuntimeMin,
-                })}
-              </span>
-              <span className="tabular-nums">{cuPct}%</span>
-            </div>
-            <div className="settings-cu-track" aria-hidden="true">
-              <div
-                className={cn(
-                  "settings-cu-fill",
-                  cuPct >= 100 ? "is-err" : cuPct >= 80 ? "is-warn" : ""
-                )}
-                style={{ width: `${cuPct}%` }}
-              />
-            </div>
-            {effectiveRemoteHealth?.ok ? (
-              <div className="muted-text tabular-nums">
-                {t("remoteWorkerGpuInfo", {
-                  gpu: effectiveRemoteHealth.gpuName || "GPU",
-                  free: Number(effectiveRemoteHealth.vramFreeGb ?? 0).toFixed(1),
-                  total: Number(effectiveRemoteHealth.vramTotalGb ?? 0).toFixed(1),
-                  idle: Math.max(
-                    0,
-                    Math.round((Number(effectiveRemoteHealth.idleRemainingSec ?? 0)) / 60)
-                  ),
-                })}
-              </div>
-            ) : null}
-            {typeof effectiveRemoteHealth?.vramTotalGb === "number" &&
-            effectiveRemoteHealth.vramTotalGb < 20 ? (
-              <div className="wf-node-warn-banner">{t("remoteWorkerVramWarn")}</div>
-            ) : null}
-            {remoteTestMeta?.warnings?.length ? (
-              <div className="wf-node-warn-banner">{remoteTestMeta.warnings.join(" ")}</div>
             ) : null}
           </div>
           </div>
