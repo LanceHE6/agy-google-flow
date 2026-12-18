@@ -2223,6 +2223,21 @@ export class FlowBrowserManager {
         await page.waitForTimeout(1500);
       }
 
+      // If the redesigned Flow homepage has a Projects tab, ensure it is selected
+      const projectsTab = page
+        .locator(
+          '[role="tab"]:has-text("Projects"), button:has-text("Projects"), [role="tab"]:has-text("项目"), button:has-text("项目")'
+        )
+        .first();
+      if (await projectsTab.isVisible().catch(() => false)) {
+        const alreadySelected =
+          (await projectsTab.getAttribute("aria-selected").catch(() => "")) === "true";
+        if (!alreadySelected) {
+          await projectsTab.click({ timeout: 3000 }).catch(() => {});
+          await page.waitForTimeout(800);
+        }
+      }
+
       const NEW_PROJECT_SELECTOR = [
         'button:has-text("New project")',
         'button:has-text("Create project")',
@@ -2240,9 +2255,16 @@ export class FlowBrowserManager {
         'button[aria-label*="新建项目"]',
       ].join(", ");
 
+      // Fallback locator for redesigned Flow card containers (<div> / custom element with "+ New project" text)
+      const newProjectCardText = page
+        .getByText(/^(?:\+\s*)?(?:New project|Create project|Create new project|新建项目|创建项目)$/i)
+        .first();
+
       // If Flow auto-opened an existing project page, click the Flow home/projects link to return to dashboard
       if (/\/project\/[0-9a-f-]{16,}/i.test(page.url())) {
-        const hasDirectBtn = await page.locator(NEW_PROJECT_SELECTOR).first().isVisible().catch(() => false);
+        const hasDirectBtn =
+          (await page.locator(NEW_PROJECT_SELECTOR).first().isVisible().catch(() => false)) ||
+          (await newProjectCardText.isVisible().catch(() => false));
         if (!hasDirectBtn) {
           const homeLink = page
             .locator('a[href="/"], a[href*="/fx/tools/flow"], button[aria-label*="Projects" i], button[aria-label*="Home" i], a[aria-label*="Flow" i]')
@@ -2254,8 +2276,8 @@ export class FlowBrowserManager {
         }
       }
 
-      const newBtn = page.locator(NEW_PROJECT_SELECTOR).first();
-      await newBtn.waitFor({ state: "visible", timeout: 15000 }).catch(async () => {
+      const combinedNewProject = page.locator(NEW_PROJECT_SELECTOR).or(newProjectCardText).first();
+      await combinedNewProject.waitFor({ state: "visible", timeout: 15000 }).catch(async () => {
         const currentUrl = page.url();
         const visibleBtns = await page
           .evaluate(() =>
@@ -2270,7 +2292,8 @@ export class FlowBrowserManager {
           `未在 Flow 首页找到「New project / 新建项目」按钮（当前页: ${currentUrl}${visibleBtns.length ? `；可见按钮: ${visibleBtns.join(" | ")}` : ""}）。`
         );
       });
-      await newBtn.click({ timeout: 5000 });
+      await combinedNewProject.scrollIntoViewIfNeeded().catch(() => {});
+      await combinedNewProject.click({ timeout: 5000 });
 
       await page.waitForURL(/\/project\/[0-9a-f-]{16,}/i, { timeout: 20000 }).catch(() => {
         throw new FlowBrowserError("UI_DRIFT", "点击新建项目后未跳转到新项目页面。");

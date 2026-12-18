@@ -178,6 +178,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [activeTab, setActiveTab] = React.useState<
     "general" | "models" | "budget" | "remote" | "about"
   >("general");
+  const [remoteManualOpen, setRemoteManualOpen] = React.useState(false);
   const [openMenu, setOpenMenu] = React.useState<
     "language" | "browserMode" | "imageModel" | "videoModel" | "updateChannel" | null
   >(null);
@@ -186,6 +187,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     if (!open) {
       setOpenMenu(null);
       setActiveTab("general");
+      setRemoteManualOpen(false);
     }
   }, [open]);
 
@@ -590,50 +592,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           </div>
 
+          <div className="muted-text" style={{ marginTop: 4, marginBottom: 8 }}>
+            {t("remoteWorkerAutoColabHint")}
+          </div>
+
           <div className="param-grid" style={{ marginTop: 4 }}>
-            <div className="field param-span-2">
-              <label htmlFor="cfg-remote-worker-url">{t("remoteWorkerUrlLabel")}</label>
-              <input
-                id="cfg-remote-worker-url"
-                type="text"
-                placeholder={t("remoteWorkerUrlPlaceholder")}
-                value={draftSettings.remoteWorkerUrl}
-                onChange={(e) => onChangeField("remoteWorkerUrl", e.target.value)}
-              />
-            </div>
-
-            <div className="field param-span-2">
-              <label htmlFor="cfg-remote-worker-token">{t("remoteWorkerTokenLabel")}</label>
-              <div className="ref-input-row">
-                <input
-                  id="cfg-remote-worker-token"
-                  type="password"
-                  autoComplete="new-password"
-                  placeholder={tokenPlaceholder}
-                  value={draftSettings.remoteWorkerToken}
-                  onChange={(e) => {
-                    if (onChangeRemoteToken) {
-                      onChangeRemoteToken(e.target.value);
-                    } else {
-                      onChangeField("remoteWorkerToken", e.target.value);
-                      onChangeField("remoteWorkerTokenDirty", true);
-                    }
-                  }}
-                />
-                {tokenIsStored && onClearRemoteToken ? (
-                  <button
-                    className="btn btn-xs btn-danger"
-                    id="btn-clear-remote-token"
-                    type="button"
-                    onClick={onClearRemoteToken}
-                  >
-                    <Trash2 size={11} strokeWidth={1.85} aria-hidden="true" />
-                    <span>{t("remoteWorkerClearToken")}</span>
-                  </button>
-                ) : null}
-              </div>
-            </div>
-
             <div className="field">
               <label htmlFor="cfg-remote-allowed-gpus">{t("remoteWorkerAllowedGpusLabel")}</label>
               <input
@@ -697,6 +660,71 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <span>{t("remoteWorkerReleaseAfterRunLabel")}</span>
               </label>
             </div>
+          </div>
+
+          <div className="settings-remote-manual-wrap">
+            <button
+              type="button"
+              id="btn-toggle-remote-manual"
+              className="settings-remote-manual-toggle"
+              aria-expanded={remoteManualOpen}
+              onClick={() => setRemoteManualOpen((v) => !v)}
+            >
+              <span>{t("remoteWorkerManualToggle")}</span>
+              <ChevronDown
+                size={13}
+                strokeWidth={1.85}
+                className={cn("settings-select-chevron", remoteManualOpen && "is-open")}
+                aria-hidden="true"
+              />
+            </button>
+
+            {remoteManualOpen ? (
+              <div className="param-grid" style={{ marginTop: 8 }}>
+                <div className="field param-span-2">
+                  <label htmlFor="cfg-remote-worker-url">{t("remoteWorkerUrlLabel")}</label>
+                  <input
+                    id="cfg-remote-worker-url"
+                    type="text"
+                    placeholder={t("remoteWorkerUrlPlaceholder")}
+                    value={draftSettings.remoteWorkerUrl}
+                    onChange={(e) => onChangeField("remoteWorkerUrl", e.target.value)}
+                  />
+                </div>
+
+                <div className="field param-span-2">
+                  <label htmlFor="cfg-remote-worker-token">{t("remoteWorkerTokenLabel")}</label>
+                  <div className="ref-input-row">
+                    <input
+                      id="cfg-remote-worker-token"
+                      type="password"
+                      autoComplete="new-password"
+                      placeholder={tokenPlaceholder}
+                      value={draftSettings.remoteWorkerToken}
+                      onChange={(e) => {
+                        if (onChangeRemoteToken) {
+                          onChangeRemoteToken(e.target.value);
+                        } else {
+                          onChangeField("remoteWorkerToken", e.target.value);
+                          onChangeField("remoteWorkerTokenDirty", true);
+                        }
+                      }}
+                    />
+                    {tokenIsStored && onClearRemoteToken ? (
+                      <button
+                        className="btn btn-xs btn-danger"
+                        id="btn-clear-remote-token"
+                        type="button"
+                        onClick={onClearRemoteToken}
+                      >
+                        <Trash2 size={11} strokeWidth={1.85} aria-hidden="true" />
+                        <span>{t("remoteWorkerClearToken")}</span>
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+              </div>
+            ) : null}
           </div>
 
           <div className="settings-remote-health" id="settings-remote-health-summary">

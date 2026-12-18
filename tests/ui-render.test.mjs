@@ -3322,9 +3322,10 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
     assert.equal(await frame.locator("#cfg-max-credits-per-run").inputValue(), "150");
     assert.equal(await frame.locator("#cfg-min-credits-reserve").inputValue(), "50");
 
-    // Switch to Remote GPU tab to inspect masked token placeholder
+    // Switch to Remote GPU tab and expand Advanced manual connection to inspect masked token placeholder
     await frame.locator("#settings-tab-remote").click();
     await frame.locator("#settings-remote-worker-section").waitFor({ state: "visible" });
+    await frame.locator("#btn-toggle-remote-manual").click();
     assert.equal(await frame.locator("#cfg-remote-worker-token").getAttribute("type"), "password");
     assert.equal(await frame.locator("#cfg-remote-worker-token").inputValue(), "");
     assert.match(
@@ -3338,10 +3339,11 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
     await frame.locator("#btn-save-settings").click();
     await frame.locator("#settings-drawer").waitFor({ state: "detached" });
 
-    // Reopen, switch to Remote GPU tab, test pre-save connection with unsaved draft URL + token, check T4 VRAM warning, shutdown & clear token
+    // Reopen, switch to Remote GPU tab, expand manual connection, test pre-save connection with unsaved draft URL + token, check T4 VRAM warning, shutdown & clear token
     await frame.locator("#btn-sidebar-settings").click();
     await frame.locator("#settings-drawer").waitFor({ state: "visible" });
     await frame.locator("#settings-tab-remote").click();
+    await frame.locator("#btn-toggle-remote-manual").click();
     await frame.locator("#cfg-remote-worker-url").fill("https://unsaved-draft.trycloudflare.com");
     await frame.locator("#cfg-remote-worker-token").fill("tok_unsaved_4321");
     await frame.locator("#btn-test-remote-worker").click();

@@ -4979,6 +4979,35 @@
     gap: 6px;
   }
 
+  .settings-remote-manual-wrap {
+    margin-top: 10px;
+    padding-top: 8px;
+    border-top: 1px dashed var(--border);
+  }
+
+  .settings-remote-manual-toggle {
+    appearance: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    width: 100%;
+    padding: 5px 6px;
+    border: 1px solid transparent;
+    border-radius: var(--radius-xs);
+    background: transparent;
+    color: var(--fg-2);
+    font-family: var(--font);
+    font-size: 11.5px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background-color 0.14s ease, color 0.14s ease;
+  }
+
+  .settings-remote-manual-toggle:hover {
+    background: var(--bg-hover);
+    color: var(--fg);
+  }
+
   @media (max-width: 520px) {
     .settings-tab-shell {
       flex-direction: column;
