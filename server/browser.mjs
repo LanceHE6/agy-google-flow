@@ -11,6 +11,12 @@ const DEFAULT_IDLE_TIMEOUT_MS = 5 * 60 * 1000;
 const FALLBACK_USER_AGENT =
   "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36";
 
+export const FLOW_PROJECTS_TAB_RE =
+  /^\s*(?:[a-z0-9_]+\s*)?(?:(?:My\s+)?Projects|我的项目|项目)\s*$/i;
+export const FLOW_NEW_PROJECT_RE =
+  /New project|Create project|Create new project|新建项目|创建项目/i;
+export const FLOW_SKIP_OVERLAY_RE = /^\s*(?:Skip|跳过)\s*$/i;
+
 export function sanitizeErrorMessage(msg = "") {
   let text = String(msg || "");
   const callLogIdx = text.indexOf("Call log:");
@@ -2198,21 +2204,56 @@ export class FlowBrowserManager {
         throw new FlowBrowserError(challenge.code, challenge.message);
       }
 
-      for (const sel of [
-        "flow-g1-promo-dialog button.close-button",
-        "flow-g1-promo-dialog button[aria-label='Close']",
-        "flow-change-log-modal button:has-text('Get started')",
-        "flow-change-log-modal button.close-button",
-        "flow-change-log-modal button[aria-label='Close']",
-        "button:has-text('Got it')",
-        "button:has-text('知道了')",
-      ]) {
-        const overlayBtn = page.locator(sel).first();
-        if (await overlayBtn.isVisible().catch(() => false)) {
-          await overlayBtn.click({ timeout: 1500 }).catch(() => {});
-          await page.waitForTimeout(200);
+      const dismissHomeOverlays = async () => {
+        for (const sel of [
+          "flow-g1-promo-dialog button.close-button",
+          "flow-g1-promo-dialog button[aria-label='Close']",
+          "flow-change-log-modal button:has-text('Get started')",
+          "flow-change-log-modal button.close-button",
+          "flow-change-log-modal button[aria-label='Close']",
+          "button:has-text('Got it')",
+          "button:has-text('知道了')",
+        ]) {
+          const overlayBtn = page.locator(sel).first();
+          if (await overlayBtn.isVisible().catch(() => false)) {
+            await overlayBtn.click({ timeout: 1500 }).catch(() => {});
+            await page.waitForTimeout(200);
+          }
         }
-      }
+        const skipBtn = page
+          .locator('button, [role="button"]')
+          .filter({ hasText: FLOW_SKIP_OVERLAY_RE })
+          .first();
+        if (await skipBtn.isVisible().catch(() => false)) {
+          await skipBtn.click({ timeout: 1500 }).catch(() => {});
+          await page.waitForTimeout(250);
+        }
+      };
+
+      const ensureProjectsTabSelected = async () => {
+        const projectsTab = page
+          .locator('[role="tab"], button, [role="button"], a')
+          .filter({ hasText: FLOW_PROJECTS_TAB_RE })
+          .first();
+        if (await projectsTab.isVisible().catch(() => false)) {
+          const alreadySelected =
+            (await projectsTab.getAttribute("aria-selected").catch(() => "")) === "true";
+          if (!alreadySelected) {
+            await projectsTab.scrollIntoViewIfNeeded().catch(() => {});
+            try {
+              await projectsTab.click({ timeout: 3000 });
+            } catch {
+              await dismissHomeOverlays();
+              await page.keyboard.press("Escape").catch(() => {});
+              await page.waitForTimeout(200);
+              await projectsTab.click({ timeout: 3000 }).catch(() => {});
+            }
+            await page.waitForTimeout(1000);
+          }
+        }
+      };
+
+      await dismissHomeOverlays();
 
       // If Flow redirected to a landing page CTA, enter the workspace first
       const landingCta = page
@@ -2221,28 +2262,14 @@ export class FlowBrowserManager {
       if (await landingCta.isVisible().catch(() => false)) {
         await landingCta.click({ timeout: 4000 }).catch(() => {});
         await page.waitForTimeout(1500);
+        await dismissHomeOverlays();
       }
 
-      // Scroll down slightly so below-the-fold tabs & project cards hydrate on 1280x800 viewports
+      // Switch to Projects tab first (handles Material icon ligatures like "grid_viewProjects"), then scroll to hydrate cards
+      await ensureProjectsTabSelected();
       await page.evaluate(() => window.scrollBy(0, 480)).catch(() => {});
       await page.waitForTimeout(500);
 
-      // If the redesigned Flow homepage has a Projects tab (often paired with Material icon ligatures), ensure it is selected
-      const projectsTab = page
-        .locator('[role="tab"], button, [role="button"], a')
-        .filter({ hasText: /\bProjects\b|项目/i })
-        .first();
-      if (await projectsTab.isVisible().catch(() => false)) {
-        const alreadySelected =
-          (await projectsTab.getAttribute("aria-selected").catch(() => "")) === "true";
-        if (!alreadySelected) {
-          await projectsTab.scrollIntoViewIfNeeded().catch(() => {});
-          await projectsTab.click({ timeout: 3000 }).catch(() => {});
-          await page.waitForTimeout(1000);
-        }
-      }
-
-      const NEW_PROJECT_RE = /New project|Create project|Create new project|新建项目|创建项目/i;
       const NEW_PROJECT_SELECTOR = [
         'button:has-text("New project")',
         'button:has-text("Create project")',
@@ -2261,7 +2288,7 @@ export class FlowBrowserManager {
       ].join(", ");
 
       // Match redesigned Flow "+ New project" card even when prefixed by Material icon ligature text (e.g. "addNew project" / "add New project")
-      const newProjectCardText = page.getByText(NEW_PROJECT_RE).first();
+      const newProjectCardText = page.getByText(FLOW_NEW_PROJECT_RE).first();
 
       // If Flow auto-opened an existing project page, click the Flow home/projects link to return to dashboard
       if (/\/project\/[0-9a-f-]{16,}/i.test(page.url())) {
@@ -2275,6 +2302,10 @@ export class FlowBrowserManager {
           if (await homeLink.isVisible().catch(() => false)) {
             await homeLink.click({ timeout: 4000 }).catch(() => {});
             await page.waitForTimeout(1500);
+            await dismissHomeOverlays();
+            await ensureProjectsTabSelected();
+            await page.evaluate(() => window.scrollBy(0, 480)).catch(() => {});
+            await page.waitForTimeout(500);
           }
         }
       }
@@ -2296,7 +2327,15 @@ export class FlowBrowserManager {
         );
       });
       await combinedNewProject.scrollIntoViewIfNeeded().catch(() => {});
-      await combinedNewProject.click({ timeout: 5000 });
+      try {
+        await combinedNewProject.click({ timeout: 5000 });
+      } catch {
+        await dismissHomeOverlays();
+        await page.keyboard.press("Escape").catch(() => {});
+        await page.waitForTimeout(200);
+        await combinedNewProject.scrollIntoViewIfNeeded().catch(() => {});
+        await combinedNewProject.click({ timeout: 5000 });
+      }
 
       await page.waitForURL(/\/project\/[0-9a-f-]{16,}/i, { timeout: 20000 }).catch(() => {
         throw new FlowBrowserError("UI_DRIFT", "点击新建项目后未跳转到新项目页面。");

@@ -7,6 +7,9 @@ import path from "node:path";
 
 import { FlowStore } from "../server/store.mjs";
 import {
+  FLOW_NEW_PROJECT_RE,
+  FLOW_PROJECTS_TAB_RE,
+  FLOW_SKIP_OVERLAY_RE,
   FlowBrowserError,
   FlowBrowserManager,
   buildChromeLaunchArgs,
@@ -883,4 +886,35 @@ test("pickUploadedAssetCandidate prioritizes active item, then upload RPC match,
     beforeAssetKeys: new Set([endFrameItem.normalizedKey]),
   });
   assert.equal(pickedNone, null, "Must never blindly fall back to historical index 0");
+});
+
+test("Flow home createProject regexes handle Material icon ligatures and Skip overlay accurately", () => {
+  for (const ok of [
+    "grid_viewProjects",
+    "grid_view Projects",
+    "Projects",
+    "My Projects",
+    "folderMy Projects",
+    "项目",
+    "我的项目",
+    "grid_view项目",
+  ]) {
+    assert.equal(FLOW_PROJECTS_TAB_RE.test(ok), true, `FLOW_PROJECTS_TAB_RE should match "${ok}"`);
+  }
+  for (const bad of [
+    "sparkQuick Flows",
+    "New project",
+    "Manage Projects and Settings",
+  ]) {
+    assert.equal(FLOW_PROJECTS_TAB_RE.test(bad), false, `FLOW_PROJECTS_TAB_RE must not match "${bad}"`);
+  }
+
+  for (const ok of ["addNew project", "New project", "新建项目"]) {
+    assert.equal(FLOW_NEW_PROJECT_RE.test(ok), true, `FLOW_NEW_PROJECT_RE should match "${ok}"`);
+  }
+
+  for (const ok of ["Skip", " 跳过 "]) {
+    assert.equal(FLOW_SKIP_OVERLAY_RE.test(ok), true, `FLOW_SKIP_OVERLAY_RE should match "${ok}"`);
+  }
+  assert.equal(FLOW_SKIP_OVERLAY_RE.test("Skip to content"), false);
 });
