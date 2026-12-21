@@ -450,45 +450,111 @@ async function setVideoDuration(page, settingsOverlay, durationSeconds) {
     return true;
   }
 
+  // Helper: read actual Angular-bound duration from visible slider label (e.g. "15s")
+  // or aria-valuenow, instead of trusting a raw JS el.value assignment.
+  const readEffectiveSliderState = async (sliderLocator) =>
+    sliderLocator
+      .evaluate((el) => {
+        const min = Number.isFinite(Number(el.min || el.getAttribute("aria-valuemin")))
+          ? Number(el.min || el.getAttribute("aria-valuemin"))
+          : 3;
+        const max = Number.isFinite(Number(el.max || el.getAttribute("aria-valuemax")))
+          ? Number(el.max || el.getAttribute("aria-valuemax"))
+          : 15;
+        const ariaNowRaw = el.getAttribute("aria-valuenow");
+        const ariaNow =
+          ariaNowRaw !== null && ariaNowRaw !== "" && Number.isFinite(Number(ariaNowRaw))
+            ? Number(ariaNowRaw)
+            : NaN;
+        const inputVal =
+          el.value !== undefined && el.value !== "" && Number.isFinite(Number(el.value))
+            ? Number(el.value)
+            : NaN;
+
+        let labelSec = NaN;
+        const host =
+          el.closest("mat-slider")?.parentElement ||
+          el.parentElement?.parentElement ||
+          el.parentElement;
+        if (host) {
+          const text = String(host.innerText || host.textContent || "");
+          const matches = [...text.matchAll(/\b(\d{1,2})\s*s\b/gi)]
+            .map((m) => Number(m[1]))
+            .filter((n) => Number.isFinite(n) && n >= min && n <= max);
+          if (matches.length === 1) {
+            labelSec = matches[0];
+          } else if (matches.length > 1) {
+            // If min/max ticks are also printed alongside current value, prefer the non-endpoint or last badge
+            const nonEndpoints = matches.filter((n) => n !== min && n !== max);
+            if (nonEndpoints.length === 1) {
+              labelSec = nonEndpoints[0];
+            }
+          }
+        }
+
+        const effective = Number.isFinite(labelSec)
+          ? labelSec
+          : Number.isFinite(ariaNow)
+            ? ariaNow
+            : inputVal;
+        return { min, max, labelSec, ariaNow, inputVal, effective };
+      })
+      .catch(() => null);
+
   // 2. Native range slider (e.g. Omni 1.2: <mat-slider><input type="range"> 3-15s)
   const rangeInput = settingsOverlay.locator("input[type='range'], mat-slider input").first();
   if ((await rangeInput.count().catch(() => 0)) > 0) {
     await rangeInput.scrollIntoViewIfNeeded().catch(() => {});
-    const setResult = await rangeInput
-      .evaluate((el, val) => {
-        const min = Number.isFinite(Number(el.min)) && el.min !== "" ? Number(el.min) : 3;
-        const max = Number.isFinite(Number(el.max)) && el.max !== "" ? Number(el.max) : 15;
-        const clamped = Math.max(min, Math.min(max, val));
-        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
-        if (setter) {
-          setter.call(el, String(clamped));
-        } else {
-          el.value = String(clamped);
-        }
-        el.dispatchEvent(new Event("input", { bubbles: true }));
-        el.dispatchEvent(new Event("change", { bubbles: true }));
-        return { clamped, current: Number(el.value) };
-      }, targetDur)
-      .catch(() => null);
+    const initial = await readEffectiveSliderState(rangeInput);
+    const min = initial?.min ?? 3;
+    const max = initial?.max ?? 15;
+    const clamped = Math.max(min, Math.min(max, targetDur));
 
-    if (setResult && setResult.current === setResult.clamped) {
-      await page.waitForTimeout(150);
+    if (initial && initial.effective === clamped) {
       return true;
     }
 
-    // Keyboard fallback if Angular ControlValueAccessor requires key steps
-    await rangeInput.focus().catch(() => {});
-    for (let step = 0; step < 30; step++) {
-      const cur = await rangeInput.evaluate((el) => Number(el.value)).catch(() => NaN);
-      const target = setResult?.clamped ?? targetDur;
-      if (!Number.isFinite(cur) || cur === target) {
-        await page.waitForTimeout(150);
-        return cur === target;
+    // 2a. Real pointer click on mat-slider / range track so Angular Material updates internal model
+    const matSlider = settingsOverlay.locator("mat-slider").first();
+    const trackTarget = (await matSlider.count().catch(() => 0)) > 0 ? matSlider : rangeInput;
+    const box = await trackTarget.boundingBox().catch(() => null);
+    if (box && box.width > 10 && max > min) {
+      const ratio = (clamped - min) / (max - min);
+      const clickX = box.x + Math.max(2, Math.min(box.width - 2, box.width * ratio));
+      const clickY = box.y + box.height / 2;
+      await page.mouse.click(clickX, clickY).catch(() => {});
+      await page.waitForTimeout(150);
+      const afterClick = await readEffectiveSliderState(rangeInput);
+      if (afterClick && afterClick.effective === clamped) {
+        return true;
       }
-      await page.keyboard.press(cur < target ? "ArrowRight" : "ArrowLeft").catch(() => {});
-      await page.waitForTimeout(40);
     }
-    return true;
+
+    // 2b. Keyboard ArrowRight/ArrowLeft stepping until Angular visible label / aria-valuenow matches clamped
+    await rangeInput.focus().catch(() => {});
+    let stagnantSteps = 0;
+    let prevEffective = NaN;
+    for (let step = 0; step < 30; step++) {
+      const state = await readEffectiveSliderState(rangeInput);
+      const cur = state?.effective ?? NaN;
+      if (!Number.isFinite(cur)) break;
+      if (cur === clamped) {
+        await page.waitForTimeout(150);
+        return true;
+      }
+      if (cur === prevEffective) {
+        stagnantSteps += 1;
+        if (stagnantSteps >= 3) break;
+      } else {
+        stagnantSteps = 0;
+        prevEffective = cur;
+      }
+      await page.keyboard.press(cur < clamped ? "ArrowRight" : "ArrowLeft").catch(() => {});
+      await page.waitForTimeout(60);
+    }
+
+    const finalState = await readEffectiveSliderState(rangeInput);
+    return Boolean(finalState && finalState.effective === clamped);
   }
 
   // 3. ARIA role="slider" fallback without <input type="range">
@@ -497,24 +563,15 @@ async function setVideoDuration(page, settingsOverlay, durationSeconds) {
     await ariaSlider.scrollIntoViewIfNeeded().catch(() => {});
     await ariaSlider.focus().catch(() => {});
     for (let step = 0; step < 30; step++) {
-      const info = await ariaSlider
-        .evaluate((el) => ({
-          min: Number(el.getAttribute("aria-valuemin") ?? 3),
-          max: Number(el.getAttribute("aria-valuemax") ?? 15),
-          now: Number(el.getAttribute("aria-valuenow")),
-        }))
-        .catch(() => null);
-      if (!info || !Number.isFinite(info.now)) break;
-      const clamped = Math.max(
-        Number.isFinite(info.min) ? info.min : 3,
-        Math.min(Number.isFinite(info.max) ? info.max : 15, targetDur)
-      );
-      if (info.now === clamped) {
+      const state = await readEffectiveSliderState(ariaSlider);
+      if (!state || !Number.isFinite(state.effective)) break;
+      const clamped = Math.max(state.min, Math.min(state.max, targetDur));
+      if (state.effective === clamped) {
         await page.waitForTimeout(150);
         return true;
       }
-      await page.keyboard.press(info.now < clamped ? "ArrowRight" : "ArrowLeft").catch(() => {});
-      await page.waitForTimeout(40);
+      await page.keyboard.press(state.effective < clamped ? "ArrowRight" : "ArrowLeft").catch(() => {});
+      await page.waitForTimeout(60);
     }
   }
 
@@ -587,13 +644,15 @@ export function pickUploadedAssetCandidate(
 ) {
   if (!Array.isArray(assets) || assets.length === 0) return null;
 
-  // Priority 1: Explicit active highlight set by Google Flow for the just-uploaded asset
-  const active = assets.find((item) => Boolean(item?.isActive));
-  if (active) {
-    return { ...active, matchReason: "active_class" };
-  }
+  const beforeSet =
+    beforeAssetKeys instanceof Set ? beforeAssetKeys : new Set(beforeAssetKeys || []);
+  const itemKeyOf = (item) => String(item?.normalizedKey || item?.src || "").trim();
+  const isHistorical = (item) => {
+    const key = itemKeyOf(item);
+    return Boolean(key) && beforeSet.size > 0 && beforeSet.has(key);
+  };
 
-  // Priority 2: Exact match against mediaIds or normalized URLs returned by the maseQ upload RPC
+  // Priority 1: Exact match against mediaIds or normalized URLs returned by the maseQ upload RPC
   const idSet = normalizeIdSet(uploadedMediaIds);
   const urlSet = uploadedUrlKeys instanceof Set ? uploadedUrlKeys : new Set(uploadedUrlKeys || []);
   if (idSet.size > 0 || urlSet.size > 0) {
@@ -608,20 +667,25 @@ export function pickUploadedAssetCandidate(
     }
   }
 
-  // Priority 3: Newly appeared asset item not present in the pre-upload drawer snapshot
-  const beforeSet =
-    beforeAssetKeys instanceof Set ? beforeAssetKeys : new Set(beforeAssetKeys || []);
+  // Priority 2: Newly appeared asset item not present in the pre-upload drawer snapshot
   if (beforeSet.size > 0) {
-    const fresh = assets.find((item) => {
-      const key = String(item?.normalizedKey || item?.src || "").trim();
+    const freshItems = assets.filter((item) => {
+      const key = itemKeyOf(item);
       return Boolean(key) && !beforeSet.has(key);
     });
-    if (fresh) {
-      return { ...fresh, matchReason: "new_drawer_item" };
+    if (freshItems.length > 0) {
+      const freshActive = freshItems.find((item) => Boolean(item?.isActive)) || freshItems[0];
+      return { ...freshActive, matchReason: "new_drawer_item" };
     }
   }
 
-  // Never blindly fall back to index 0 (which is often a previously generated end frame)
+  // Priority 3: Active highlight ONLY when it is NOT a historical pre-upload residual item
+  const active = assets.find((item) => Boolean(item?.isActive) && !isHistorical(item));
+  if (active) {
+    return { ...active, matchReason: "active_class" };
+  }
+
+  // Never blindly fall back to index 0 or a stale historical .asset-item-active
   return null;
 }
 
@@ -773,33 +837,26 @@ async function uploadSingleFileViaTrigger(page, triggerLocator, filePath, signal
     }
   }
   if ((await chipLocator.count().catch(() => 0)) <= beforeChipCount) {
-    // Flow's Assets Picker drawer highlights the newly uploaded asset as `button.asset-item.asset-item-active`
-    // and requires clicking it to attach to flow-prompt-box.
-    // IMPORTANT: Never use a comma-combined locator with `.first()`, which picks DOM index 0 (often a historical item).
-    const activeOnlyBtn = page.locator(".cdk-overlay-pane button.asset-item.asset-item-active").first();
-    if (await waitVisible(activeOnlyBtn, 2500)) {
-      await activeOnlyBtn.click({ timeout: 3000 }).catch(() => {});
-      await page.waitForTimeout(500);
-    } else {
-      // Poll briefly for the newly uploaded item to appear in the drawer and match by RPC ID/URL or pre-upload diff
-      let picked = null;
-      const deadline = Date.now() + 3000;
-      while (Date.now() < deadline && !signal?.aborted) {
-        const drawerItems = await snapshotDrawerAssetItems(page);
-        picked = pickUploadedAssetCandidate(drawerItems, {
-          beforeAssetKeys,
-          uploadedMediaIds,
-          uploadedUrlKeys,
-        });
-        if (picked) break;
-        await page.waitForTimeout(300);
-      }
-      if (picked) {
-        const targetBtn = page.locator(".cdk-overlay-pane button.asset-item").nth(picked.index);
-        if (await waitVisible(targetBtn, 1500)) {
-          await targetBtn.click({ timeout: 3000 }).catch(() => {});
-          await page.waitForTimeout(500);
-        }
+    // Poll for the newly uploaded item in the drawer and match strictly via pickUploadedAssetCandidate
+    // (Priority 1: upload RPC mediaId/URL -> Priority 2: pre-upload diff -> Priority 3: non-historical active).
+    // Never blindly click stale `.asset-item-active` from a previous round!
+    let picked = null;
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline && !signal?.aborted) {
+      const drawerItems = await snapshotDrawerAssetItems(page);
+      picked = pickUploadedAssetCandidate(drawerItems, {
+        beforeAssetKeys,
+        uploadedMediaIds,
+        uploadedUrlKeys,
+      });
+      if (picked) break;
+      await page.waitForTimeout(300);
+    }
+    if (picked) {
+      const targetBtn = page.locator(".cdk-overlay-pane button.asset-item").nth(picked.index);
+      if (await waitVisible(targetBtn, 1500)) {
+        await targetBtn.click({ timeout: 3000 }).catch(() => {});
+        await page.waitForTimeout(500);
       }
     }
   }
@@ -826,10 +883,25 @@ async function uploadSingleFileViaTrigger(page, triggerLocator, filePath, signal
   }
 }
 
+async function clearStalePromptAttachments(page) {
+  const removeBtnLocator = page.locator(
+    "flow-prompt-box .attachment-chip button, flow-prompt-box [data-testid*='ingredient' i] button, flow-prompt-box button[aria-label*='Remove' i], flow-prompt-box button[aria-label*='Delete' i]"
+  );
+  for (let i = 0; i < 8; i++) {
+    const btn = removeBtnLocator.first();
+    if (!(await waitVisible(btn, 250))) break;
+    await btn.click({ timeout: 1500 }).catch(() => {});
+    await page.waitForTimeout(150);
+  }
+}
+
 async function uploadReferenceFiles(
   page,
   { mode, videoMode, referenceImagePaths, endFramePath, signal }
 ) {
+  // Clear any residual attachment chips left in flow-prompt-box from a previous run
+  await clearStalePromptAttachments(page);
+
   const isFramesMode =
     mode === "video" &&
     (Boolean(endFramePath) ||

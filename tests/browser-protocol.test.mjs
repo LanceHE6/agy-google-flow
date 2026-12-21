@@ -843,50 +843,48 @@ test("FlowJobRunner enforces configurable jobCooldownSec between consecutive job
   await runner.shutdown();
 });
 
-test("pickUploadedAssetCandidate prioritizes active item, then upload RPC match, then new drawer item, and never blindly clicks historical index 0", () => {
-  const endFrameItem = {
+test("pickUploadedAssetCandidate prioritizes upload RPC match, then new drawer item, and rejects stale historical .asset-item-active", () => {
+  const staleActiveOldItem = {
     index: 0,
-    isActive: false,
-    src: "https://lh3.googleusercontent.com/end-frame-id?sig=1",
-    normalizedKey: "https://lh3.googleusercontent.com/end-frame-id",
+    isActive: true,
+    src: "https://lh3.googleusercontent.com/stale-old-cat?sig=1",
+    normalizedKey: "https://lh3.googleusercontent.com/stale-old-cat",
     mediaIds: ["11111111-1111-4111-8111-111111111111"],
   };
-  const startFrameActiveItem = {
+  const newlyUploadedItem = {
     index: 1,
-    isActive: true,
-    src: "https://lh3.googleusercontent.com/start-frame-id?sig=2",
-    normalizedKey: "https://lh3.googleusercontent.com/start-frame-id",
+    isActive: false,
+    src: "https://lh3.googleusercontent.com/new-ref-id?sig=2",
+    normalizedKey: "https://lh3.googleusercontent.com/new-ref-id",
     mediaIds: ["22222222-2222-4222-8222-222222222222"],
   };
 
-  // 1. Regression: end frame is DOM index 0, newly uploaded start frame is index 1 with .asset-item-active
-  const pickedActive = pickUploadedAssetCandidate([endFrameItem, startFrameActiveItem], {
-    beforeAssetKeys: new Set([endFrameItem.normalizedKey]),
-  });
-  assert.equal(pickedActive?.index, 1, "Must pick .asset-item-active instead of DOM index 0 (end frame)");
-  assert.equal(pickedActive?.matchReason, "active_class");
-
-  // 2. When .asset-item-active is absent, match by maseQ upload RPC mediaId
-  const startFrameInactive = { ...startFrameActiveItem, isActive: false };
-  const pickedByRpc = pickUploadedAssetCandidate([endFrameItem, startFrameInactive], {
-    beforeAssetKeys: new Set([endFrameItem.normalizedKey]),
+  // 1. Regression: stale historical item has .asset-item-active, newly uploaded item matches RPC mediaId
+  const pickedByRpc = pickUploadedAssetCandidate([staleActiveOldItem, newlyUploadedItem], {
+    beforeAssetKeys: new Set([staleActiveOldItem.normalizedKey]),
     uploadedMediaIds: new Set(["22222222-2222-4222-8222-222222222222"]),
   });
-  assert.equal(pickedByRpc?.index, 1);
+  assert.equal(pickedByRpc?.index, 1, "Must pick RPC-matched upload over stale historical .asset-item-active");
   assert.equal(pickedByRpc?.matchReason, "upload_rpc");
 
-  // 3. When neither active nor RPC ID matched, pick newly added item absent from pre-upload drawer snapshot
-  const pickedByDiff = pickUploadedAssetCandidate([endFrameItem, startFrameInactive], {
-    beforeAssetKeys: new Set([endFrameItem.normalizedKey]),
+  // 2. Without RPC ID, pick newly added item absent from pre-upload drawer snapshot even if old item is active
+  const pickedByDiff = pickUploadedAssetCandidate([staleActiveOldItem, newlyUploadedItem], {
+    beforeAssetKeys: new Set([staleActiveOldItem.normalizedKey]),
   });
-  assert.equal(pickedByDiff?.index, 1);
+  assert.equal(pickedByDiff?.index, 1, "Must pick new drawer item over stale historical .asset-item-active");
   assert.equal(pickedByDiff?.matchReason, "new_drawer_item");
 
-  // 4. When drawer only contains historical items, return null instead of mis-clicking index 0
-  const pickedNone = pickUploadedAssetCandidate([endFrameItem], {
-    beforeAssetKeys: new Set([endFrameItem.normalizedKey]),
+  // 3. When drawer only contains historical items (even with stale .asset-item-active), return null
+  const pickedNone = pickUploadedAssetCandidate([staleActiveOldItem], {
+    beforeAssetKeys: new Set([staleActiveOldItem.normalizedKey]),
   });
-  assert.equal(pickedNone, null, "Must never blindly fall back to historical index 0");
+  assert.equal(pickedNone, null, "Must never pick a stale historical .asset-item-active");
+
+  // 4. When beforeAssetKeys is empty (fresh drawer), non-historical active item still works as Priority 3
+  const freshActiveItem = { ...newlyUploadedItem, isActive: true };
+  const pickedActive = pickUploadedAssetCandidate([freshActiveItem], {});
+  assert.equal(pickedActive?.index, 1);
+  assert.equal(pickedActive?.matchReason, "active_class");
 });
 
 test("Flow home createProject regexes handle Material icon ligatures and Skip overlay accurately", () => {
