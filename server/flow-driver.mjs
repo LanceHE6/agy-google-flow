@@ -655,7 +655,12 @@ async function readCreditQuoteFromOverlay(page) {
 
 export function pickUploadedAssetCandidate(
   assets = [],
-  { beforeAssetKeys = null, uploadedMediaIds = null, uploadedUrlKeys = null } = {}
+  {
+    beforeAssetKeys = null,
+    hasPreUploadSnapshot = false,
+    uploadedMediaIds = null,
+    uploadedUrlKeys = null,
+  } = {}
 ) {
   if (!Array.isArray(assets) || assets.length === 0) return null;
 
@@ -682,8 +687,9 @@ export function pickUploadedAssetCandidate(
     }
   }
 
-  // Priority 2: Newly appeared asset item not present in the pre-upload drawer snapshot
-  if (beforeSet.size > 0) {
+  // Priority 2: Newly appeared asset item not present in the pre-upload drawer snapshot.
+  // NOTE: In a brand-new empty project, beforeSet.size === 0 is a valid snapshot when hasPreUploadSnapshot is true!
+  if (hasPreUploadSnapshot || beforeSet.size > 0) {
     const freshItems = assets.filter((item) => {
       const key = itemKeyOf(item);
       return Boolean(key) && !beforeSet.has(key);
@@ -822,6 +828,8 @@ async function uploadSingleFileViaTrigger(page, triggerLocator, filePath, signal
   );
   const beforeAssetKeys = new Set();
   const beforeAssetMediaIds = new Set();
+  let hasPreUploadSnapshot = false;
+  let lastDrawerCount = 0;
   const uploadedMediaIds = new Set();
   const uploadedUrlKeys = new Set();
 
@@ -885,6 +893,7 @@ async function uploadSingleFileViaTrigger(page, triggerLocator, filePath, signal
 
       // Wait for drawer thumbnails to finish rendering before snapshotting historical assets
       const preDrawerItems = await snapshotStableDrawerAssets(page, 1800);
+      hasPreUploadSnapshot = true;
       for (const item of preDrawerItems) {
         const key = item.normalizedKey || item.src;
         if (key) beforeAssetKeys.add(key);
@@ -974,8 +983,10 @@ async function uploadSingleFileViaTrigger(page, triggerLocator, filePath, signal
       const deadline = Date.now() + 6000;
       while (Date.now() < deadline && !signal?.aborted) {
         const drawerItems = await snapshotDrawerAssetItems(page);
+        lastDrawerCount = drawerItems.length;
         picked = pickUploadedAssetCandidate(drawerItems, {
           beforeAssetKeys,
+          hasPreUploadSnapshot,
           uploadedMediaIds,
           uploadedUrlKeys,
         });
@@ -1008,7 +1019,7 @@ async function uploadSingleFileViaTrigger(page, triggerLocator, filePath, signal
     if (!bound && (await chipLocator.count().catch(() => 0)) <= beforeChipCount) {
       throw new FlowBrowserError(
         "REFERENCE_ERROR",
-        `参考图已上传但未能在素材抽屉中匹配并绑定到提示框插槽，已中止提交以防误选旧图: ${path.basename(filePath)}`
+        `参考图已上传但未能在素材抽屉中匹配并绑定到提示框插槽，已中止提交以防误选旧图: ${path.basename(filePath)} (drawer=${lastDrawerCount}, before=${beforeAssetKeys.size}, rpcIds=${uploadedMediaIds.size}, rpcUrls=${uploadedUrlKeys.size})`
       );
     }
 

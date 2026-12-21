@@ -886,6 +886,15 @@ test("pickUploadedAssetCandidate prioritizes upload RPC match, then new drawer i
   const pickedActive = pickUploadedAssetCandidate([freshActiveItem], {});
   assert.equal(pickedActive?.index, 1);
   assert.equal(pickedActive?.matchReason, "active_class");
+
+  // 5. Regression: brand-new empty project (beforeAssetKeys.size === 0 with hasPreUploadSnapshot: true)
+  // must match the newly uploaded non-active item via Priority 2 instead of returning null
+  const pickedInEmptyProject = pickUploadedAssetCandidate([newlyUploadedItem], {
+    beforeAssetKeys: new Set(),
+    hasPreUploadSnapshot: true,
+  });
+  assert.equal(pickedInEmptyProject?.index, 1);
+  assert.equal(pickedInEmptyProject?.matchReason, "new_drawer_item");
 });
 
 test("Flow home createProject regexes handle Material icon ligatures and Skip overlay accurately", () => {
