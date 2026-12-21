@@ -961,4 +961,19 @@ test("verifyBoundPromptImages rejects stale historical drawer images bound into 
   });
   assert.equal(goodDiff.ok, true);
   assert.equal(goodDiff.reason, "non_historical_image");
+
+  // 4. Re-uploading the exact same image (server deduplicates and maseQ returns existing mediaId) -> passes
+  const dedupedPick = pickUploadedAssetCandidate([{ ...oldCat, index: 0 }], {
+    beforeAssetKeys: new Set([oldCat.normalizedKey]),
+    uploadedMediaIds: new Set(["11111111-1111-4111-8111-111111111111"]),
+  });
+  assert.equal(dedupedPick?.index, 0);
+  assert.equal(dedupedPick?.matchReason, "upload_rpc");
+
+  const dedupedVerify = verifyBoundPromptImages([], [oldCat], {
+    beforeAssetKeys: new Set([oldCat.normalizedKey]),
+    uploadedMediaIds: new Set(["11111111-1111-4111-8111-111111111111"]),
+  });
+  assert.equal(dedupedVerify.ok, true);
+  assert.equal(dedupedVerify.reason, "matched_upload_rpc");
 });

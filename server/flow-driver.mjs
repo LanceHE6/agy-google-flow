@@ -830,19 +830,27 @@ async function uploadSingleFileViaTrigger(page, triggerLocator, filePath, signal
       if (res.request().method() !== "POST") return;
       const url = res.url();
       if (!url.includes("batchexecute") && !url.includes("upload")) return;
+      const postData = res.request().postData() || "";
+      const isMaseQ = url.includes("maseQ") || postData.includes("maseQ");
       const text = await res.text().catch(() => "");
       if (!text) return;
       const extracted = extractGenerationMedia(text);
       for (const id of extracted.mediaIds || []) {
         const lower = String(id || "").trim().toLowerCase();
-        if (lower && !beforeAssetMediaIds.has(lower)) uploadedMediaIds.add(lower);
+        if (lower && (isMaseQ || !beforeAssetMediaIds.has(lower))) {
+          uploadedMediaIds.add(lower);
+        }
       }
       for (const u of extracted.urls || extracted.mediaUrls || []) {
         const norm = normalizeMediaUrlForSyncKey(u);
-        if (norm && !beforeAssetKeys.has(norm)) uploadedUrlKeys.add(norm);
+        if (norm && (isMaseQ || !beforeAssetKeys.has(norm))) {
+          uploadedUrlKeys.add(norm);
+        }
       }
       for (const uid of extractNormalizedUuids(text)) {
-        if (uid && !beforeAssetMediaIds.has(uid)) uploadedMediaIds.add(uid);
+        if (uid && (isMaseQ || !beforeAssetMediaIds.has(uid))) {
+          uploadedMediaIds.add(uid);
+        }
       }
     } catch {
       // non-fatal
