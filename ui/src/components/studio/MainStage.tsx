@@ -169,100 +169,100 @@ export const MainStage: React.FC<MainStageProps> = ({
             {galleryTitle} ({galleryCount})
           </h2>
 
-          {activeFilter !== "queue" ? (
-            <div className="row" style={{ gap: 6, flexWrap: "wrap", justifyContent: "flex-end" }}>
-              {multiSelectMode ? (
-                <>
-                  <span className="muted-text tabular-nums" role="status" aria-live="polite">
-                    {t("selectedCount", { n: selectedMediaMap.size })}
-                  </span>
+          <div className="row" style={{ gap: 6, flexWrap: "wrap", justifyContent: "flex-end" }}>
+            {activeFilter !== "queue" && multiSelectMode ? (
+              <>
+                <span className="muted-text tabular-nums" role="status" aria-live="polite">
+                  {t("selectedCount", { n: selectedMediaMap.size })}
+                </span>
+                <button
+                  className="btn btn-xs"
+                  id="btn-select-all-media"
+                  type="button"
+                  disabled={isBusyBatch}
+                  onClick={onSelectAllMedia}
+                >
+                  {t("selectAll")}
+                </button>
+                <button
+                  className="btn btn-xs"
+                  id="btn-clear-selected-media"
+                  type="button"
+                  disabled={isBusyBatch || selectedMediaMap.size === 0}
+                  onClick={onClearSelectedMedia}
+                >
+                  {t("clearSelection")}
+                </button>
+                <button
+                  className="btn btn-xs btn-tinted"
+                  id="btn-batch-download"
+                  type="button"
+                  disabled={isBusyBatch || selectedMediaMap.size === 0}
+                  onClick={onBatchDownload}
+                >
+                  {isDownloading
+                    ? t("batchDownloading")
+                    : t("batchDownload", { n: selectedMediaMap.size })}
+                </button>
+                <button
+                  className="btn btn-xs btn-danger"
+                  id="btn-batch-delete"
+                  type="button"
+                  disabled={isBusyBatch || selectedMediaMap.size === 0}
+                  onClick={onBatchDelete}
+                >
+                  {isDeleting
+                    ? t("batchDeleting")
+                    : t("batchDelete", { n: selectedMediaMap.size })}
+                </button>
+                <button
+                  className="btn btn-xs"
+                  id="btn-toggle-multiselect"
+                  type="button"
+                  disabled={isBusyBatch}
+                  onClick={onToggleMultiselect}
+                >
+                  {t("done")}
+                </button>
+              </>
+            ) : (
+              <>
+                {onToggleHideFailed ? (
                   <button
-                    className="btn btn-xs"
-                    id="btn-select-all-media"
+                    className={hideFailedJobs ? "btn btn-xs btn-tinted" : "btn btn-xs"}
+                    id="btn-filter-hide-failed"
                     type="button"
-                    disabled={isBusyBatch}
-                    onClick={onSelectAllMedia}
+                    aria-pressed={hideFailedJobs}
+                    onClick={onToggleHideFailed}
                   >
-                    {t("selectAll")}
+                    {t("hideFailedJobs")}
                   </button>
+                ) : null}
+                {onToggleHideWorkflowSteps ? (
                   <button
-                    className="btn btn-xs"
-                    id="btn-clear-selected-media"
+                    className={hideWorkflowSteps ? "btn btn-xs btn-tinted" : "btn btn-xs"}
+                    id="btn-filter-hide-wf-steps"
                     type="button"
-                    disabled={isBusyBatch || selectedMediaMap.size === 0}
-                    onClick={onClearSelectedMedia}
+                    aria-pressed={hideWorkflowSteps}
+                    onClick={onToggleHideWorkflowSteps}
                   >
-                    {t("clearSelection")}
+                    {t("hideWorkflowSteps")}
                   </button>
-                  <button
-                    className="btn btn-xs btn-tinted"
-                    id="btn-batch-download"
-                    type="button"
-                    disabled={isBusyBatch || selectedMediaMap.size === 0}
-                    onClick={onBatchDownload}
-                  >
-                    {isDownloading
-                      ? t("batchDownloading")
-                      : t("batchDownload", { n: selectedMediaMap.size })}
-                  </button>
+                ) : null}
+                {onClearFailedJobs && failedOrCancelledCount > 0 ? (
                   <button
                     className="btn btn-xs btn-danger"
-                    id="btn-batch-delete"
+                    id="btn-clear-failed-jobs"
                     type="button"
-                    disabled={isBusyBatch || selectedMediaMap.size === 0}
-                    onClick={onBatchDelete}
+                    disabled={busyClearFailed}
+                    onClick={onClearFailedJobs}
                   >
-                    {isDeleting
-                      ? t("batchDeleting")
-                      : t("batchDelete", { n: selectedMediaMap.size })}
+                    {busyClearFailed
+                      ? t("clearingFailedJobs")
+                      : t("clearFailedJobs", { n: failedOrCancelledCount })}
                   </button>
-                  <button
-                    className="btn btn-xs"
-                    id="btn-toggle-multiselect"
-                    type="button"
-                    disabled={isBusyBatch}
-                    onClick={onToggleMultiselect}
-                  >
-                    {t("done")}
-                  </button>
-                </>
-              ) : (
-                <>
-                  {onToggleHideFailed ? (
-                    <button
-                      className={hideFailedJobs ? "btn btn-xs btn-tinted" : "btn btn-xs"}
-                      id="btn-filter-hide-failed"
-                      type="button"
-                      aria-pressed={hideFailedJobs}
-                      onClick={onToggleHideFailed}
-                    >
-                      {t("hideFailedJobs")}
-                    </button>
-                  ) : null}
-                  {onToggleHideWorkflowSteps ? (
-                    <button
-                      className={hideWorkflowSteps ? "btn btn-xs btn-tinted" : "btn btn-xs"}
-                      id="btn-filter-hide-wf-steps"
-                      type="button"
-                      aria-pressed={hideWorkflowSteps}
-                      onClick={onToggleHideWorkflowSteps}
-                    >
-                      {t("hideWorkflowSteps")}
-                    </button>
-                  ) : null}
-                  {onClearFailedJobs && failedOrCancelledCount > 0 ? (
-                    <button
-                      className="btn btn-xs btn-danger"
-                      id="btn-clear-failed-jobs"
-                      type="button"
-                      disabled={busyClearFailed}
-                      onClick={onClearFailedJobs}
-                    >
-                      {busyClearFailed
-                        ? t("clearingFailedJobs")
-                        : t("clearFailedJobs", { n: failedOrCancelledCount })}
-                    </button>
-                  ) : null}
+                ) : null}
+                {activeFilter !== "queue" ? (
                   <button
                     className="btn btn-xs btn-tinted"
                     id="btn-toggle-multiselect"
@@ -271,10 +271,10 @@ export const MainStage: React.FC<MainStageProps> = ({
                   >
                     {t("multiSelect")}
                   </button>
-                </>
-              )}
-            </div>
-          ) : null}
+                ) : null}
+              </>
+            )}
+          </div>
         </div>
 
         {activeFilter === "queue" ? (
