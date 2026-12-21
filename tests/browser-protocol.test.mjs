@@ -37,6 +37,7 @@ import {
   classifyPublicError,
   inspectBatchExecuteSubmitCandidate,
   pickUploadedAssetCandidate,
+  verifyBoundPromptImages,
 } from "../server/flow-driver.mjs";
 
 function makeTempDir(prefix = "flow-proto-test-") {
@@ -924,4 +925,40 @@ test("classifyPublicError provides actionable guidance for PUBLIC_ERROR_MINOR", 
   assert.equal(res.code, "POLICY_BLOCKED");
   assert.match(res.message, /PUBLIC_ERROR_MINOR/);
   assert.match(res.message, /提示词|动作脚本/);
+});
+
+test("verifyBoundPromptImages rejects stale historical drawer images bound into flow-prompt-box", () => {
+  const oldCat = {
+    src: "https://lh3.googleusercontent.com/old-cat?sig=1",
+    normalizedKey: "https://lh3.googleusercontent.com/old-cat",
+    mediaIds: ["11111111-1111-4111-8111-111111111111"],
+  };
+  const newHero = {
+    src: "https://lh3.googleusercontent.com/new-hero?sig=2",
+    normalizedKey: "https://lh3.googleusercontent.com/new-hero",
+    mediaIds: ["22222222-2222-4222-8222-222222222222"],
+  };
+
+  // 1. Stale historical asset accidentally bound -> must fail with stale_historical_asset
+  const bad = verifyBoundPromptImages([], [oldCat], {
+    beforeAssetKeys: new Set([oldCat.normalizedKey]),
+    uploadedMediaIds: new Set(["22222222-2222-4222-8222-222222222222"]),
+  });
+  assert.equal(bad.ok, false);
+  assert.equal(bad.reason, "stale_historical_asset");
+
+  // 2. Newly uploaded image matched by RPC mediaId -> passes
+  const goodRpc = verifyBoundPromptImages([], [newHero], {
+    beforeAssetKeys: new Set([oldCat.normalizedKey]),
+    uploadedMediaIds: new Set(["22222222-2222-4222-8222-222222222222"]),
+  });
+  assert.equal(goodRpc.ok, true);
+  assert.equal(goodRpc.reason, "matched_upload_rpc");
+
+  // 3. Non-historical new image when RPC ID unavailable -> passes
+  const goodDiff = verifyBoundPromptImages([], [newHero], {
+    beforeAssetKeys: new Set([oldCat.normalizedKey]),
+  });
+  assert.equal(goodDiff.ok, true);
+  assert.equal(goodDiff.reason, "non_historical_image");
 });

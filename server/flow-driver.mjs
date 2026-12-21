@@ -442,12 +442,26 @@ async function closeSettingsOverlay(page) {
 
 async function setVideoDuration(page, settingsOverlay, durationSeconds) {
   const raw = Number(durationSeconds);
-  if (!Number.isFinite(raw) || raw <= 0) return false;
+  if (!Number.isFinite(raw) || raw <= 0) {
+    return { ok: false, actualSec: null, clamped: null, method: "invalid" };
+  }
   const targetDur = Math.max(3, Math.min(15, Math.round(raw)));
 
   // 1. Button / radio selection (e.g. Omni 1.1: 4s, 6s, 8s, 10s)
   if (await clickOverlayItem(settingsOverlay, `${targetDur}s`)) {
-    return true;
+    return { ok: true, actualSec: targetDur, clamped: targetDur, method: "button" };
+  }
+
+  // 1.5 Dropdown menu selection (if Flow renders duration as a mat-select / mat-menu button)
+  if (
+    await selectDropdownOption(
+      page,
+      settingsOverlay,
+      "button[aria-label*='duration' i], button[aria-label*='length' i]",
+      `${targetDur}s`
+    )
+  ) {
+    return { ok: true, actualSec: targetDur, clamped: targetDur, method: "dropdown" };
   }
 
   // Helper: read actual Angular-bound duration from visible slider label (e.g. "15s")
@@ -484,7 +498,6 @@ async function setVideoDuration(page, settingsOverlay, durationSeconds) {
           if (matches.length === 1) {
             labelSec = matches[0];
           } else if (matches.length > 1) {
-            // If min/max ticks are also printed alongside current value, prefer the non-endpoint or last badge
             const nonEndpoints = matches.filter((n) => n !== min && n !== max);
             if (nonEndpoints.length === 1) {
               labelSec = nonEndpoints[0];
@@ -511,7 +524,7 @@ async function setVideoDuration(page, settingsOverlay, durationSeconds) {
     const clamped = Math.max(min, Math.min(max, targetDur));
 
     if (initial && initial.effective === clamped) {
-      return true;
+      return { ok: true, actualSec: clamped, clamped, min, max, method: "slider_already_set" };
     }
 
     // 2a. Real pointer click on mat-slider / range track so Angular Material updates internal model
@@ -523,14 +536,15 @@ async function setVideoDuration(page, settingsOverlay, durationSeconds) {
       const clickX = box.x + Math.max(2, Math.min(box.width - 2, box.width * ratio));
       const clickY = box.y + box.height / 2;
       await page.mouse.click(clickX, clickY).catch(() => {});
-      await page.waitForTimeout(150);
+      await page.waitForTimeout(180);
       const afterClick = await readEffectiveSliderState(rangeInput);
       if (afterClick && afterClick.effective === clamped) {
-        return true;
+        return { ok: true, actualSec: clamped, clamped, min, max, method: "slider_click" };
       }
     }
 
-    // 2b. Keyboard ArrowRight/ArrowLeft stepping until Angular visible label / aria-valuenow matches clamped
+    // 2b. Focus + keyboard ArrowRight/ArrowLeft stepping until Angular visible label / aria-valuenow matches clamped
+    await rangeInput.click({ force: true, timeout: 1500 }).catch(() => {});
     await rangeInput.focus().catch(() => {});
     let stagnantSteps = 0;
     let prevEffective = NaN;
@@ -540,7 +554,7 @@ async function setVideoDuration(page, settingsOverlay, durationSeconds) {
       if (!Number.isFinite(cur)) break;
       if (cur === clamped) {
         await page.waitForTimeout(150);
-        return true;
+        return { ok: true, actualSec: clamped, clamped, min, max, method: "slider_keys" };
       }
       if (cur === prevEffective) {
         stagnantSteps += 1;
@@ -554,7 +568,8 @@ async function setVideoDuration(page, settingsOverlay, durationSeconds) {
     }
 
     const finalState = await readEffectiveSliderState(rangeInput);
-    return Boolean(finalState && finalState.effective === clamped);
+    const actualSec = Number.isFinite(finalState?.effective) ? finalState.effective : null;
+    return { ok: actualSec === clamped, actualSec, clamped, min, max, method: "slider_failed" };
   }
 
   // 3. ARIA role="slider" fallback without <input type="range">
@@ -568,14 +583,14 @@ async function setVideoDuration(page, settingsOverlay, durationSeconds) {
       const clamped = Math.max(state.min, Math.min(state.max, targetDur));
       if (state.effective === clamped) {
         await page.waitForTimeout(150);
-        return true;
+        return { ok: true, actualSec: clamped, clamped, min: state.min, max: state.max, method: "aria_slider" };
       }
       await page.keyboard.press(state.effective < clamped ? "ArrowRight" : "ArrowLeft").catch(() => {});
       await page.waitForTimeout(60);
     }
   }
 
-  return false;
+  return { ok: false, actualSec: null, clamped: targetDur, method: "not_found" };
 }
 
 const BILLING_UPGRADE_CTA_RE =
@@ -689,6 +704,88 @@ export function pickUploadedAssetCandidate(
   return null;
 }
 
+export function verifyBoundPromptImages(
+  beforePromptImgKeys = [],
+  afterPromptImgs = [],
+  { beforeAssetKeys = null, uploadedMediaIds = null, uploadedUrlKeys = null } = {}
+) {
+  const beforePromptSet =
+    beforePromptImgKeys instanceof Set
+      ? beforePromptImgKeys
+      : new Set(beforePromptImgKeys || []);
+  const beforeDrawerSet =
+    beforeAssetKeys instanceof Set ? beforeAssetKeys : new Set(beforeAssetKeys || []);
+  const idSet = normalizeIdSet(uploadedMediaIds);
+  const urlSet = uploadedUrlKeys instanceof Set ? uploadedUrlKeys : new Set(uploadedUrlKeys || []);
+
+  const addedImgs = (afterPromptImgs || []).filter((img) => {
+    const key = String(img?.normalizedKey || img?.src || "").trim();
+    return Boolean(key) && !beforePromptSet.has(key);
+  });
+  if (addedImgs.length === 0) {
+    return { ok: false, reason: "no_new_prompt_image", boundImg: null };
+  }
+
+  for (const img of addedImgs) {
+    const key = String(img?.normalizedKey || img?.src || "").trim();
+    const imgIds = Array.isArray(img?.mediaIds) ? img.mediaIds : [];
+    const matchedRpc =
+      (key && urlSet.has(key)) ||
+      imgIds.some((id) => idSet.has(String(id || "").trim().toLowerCase()));
+    if (matchedRpc) {
+      return { ok: true, reason: "matched_upload_rpc", boundImg: img };
+    }
+  }
+
+  const nonHistorical = addedImgs.find((img) => {
+    const key = String(img?.normalizedKey || img?.src || "").trim();
+    return Boolean(key) && !beforeDrawerSet.has(key);
+  });
+  if (nonHistorical) {
+    return { ok: true, reason: "non_historical_image", boundImg: nonHistorical };
+  }
+
+  return { ok: false, reason: "stale_historical_asset", boundImg: addedImgs[0] };
+}
+
+async function snapshotPromptBoxImages(page) {
+  const raw = await page
+    .evaluate(() => {
+      const imgs = Array.from(document.querySelectorAll("flow-prompt-box img"));
+      return imgs.map((img) => ({
+        src: (img.currentSrc || img.src || img.getAttribute("src") || "").trim(),
+      }));
+    })
+    .catch(() => []);
+  return raw
+    .filter((item) => Boolean(item.src))
+    .map((item) => ({
+      ...item,
+      normalizedKey: normalizeMediaUrlForSyncKey(item.src),
+      mediaIds: extractNormalizedUuids(item.src),
+    }));
+}
+
+async function snapshotStableDrawerAssets(page, maxWaitMs = 1800) {
+  const deadline = Date.now() + maxWaitMs;
+  let lastCount = -1;
+  let stableRounds = 0;
+  let latest = [];
+  while (Date.now() < deadline) {
+    latest = await snapshotDrawerAssetItems(page);
+    const loadedCount = latest.filter((item) => Boolean(item.src)).length;
+    if (loadedCount > 0 && loadedCount === lastCount) {
+      stableRounds += 1;
+      if (stableRounds >= 2) break;
+    } else {
+      stableRounds = 0;
+      lastCount = loadedCount;
+    }
+    await page.waitForTimeout(250);
+  }
+  return latest;
+}
+
 async function snapshotDrawerAssetItems(page) {
   const raw = await page
     .evaluate(() => {
@@ -719,7 +816,39 @@ async function uploadSingleFileViaTrigger(page, triggerLocator, filePath, signal
     "flow-prompt-box img, flow-prompt-box .attachment-chip, flow-prompt-box [data-testid*='ingredient' i]"
   );
   const beforeChipCount = await chipLocator.count().catch(() => 0);
+  const beforePromptImgs = await snapshotPromptBoxImages(page);
+  const beforePromptImgKeys = new Set(
+    beforePromptImgs.map((img) => img.normalizedKey || img.src).filter(Boolean)
+  );
   const beforeAssetKeys = new Set();
+  const beforeAssetMediaIds = new Set();
+  const uploadedMediaIds = new Set();
+  const uploadedUrlKeys = new Set();
+
+  const onAnyUploadResponse = async (res) => {
+    try {
+      if (res.request().method() !== "POST") return;
+      const url = res.url();
+      if (!url.includes("batchexecute") && !url.includes("upload")) return;
+      const text = await res.text().catch(() => "");
+      if (!text) return;
+      const extracted = extractGenerationMedia(text);
+      for (const id of extracted.mediaIds || []) {
+        const lower = String(id || "").trim().toLowerCase();
+        if (lower && !beforeAssetMediaIds.has(lower)) uploadedMediaIds.add(lower);
+      }
+      for (const u of extracted.urls || extracted.mediaUrls || []) {
+        const norm = normalizeMediaUrlForSyncKey(u);
+        if (norm && !beforeAssetKeys.has(norm)) uploadedUrlKeys.add(norm);
+      }
+      for (const uid of extractNormalizedUuids(text)) {
+        if (uid && !beforeAssetMediaIds.has(uid)) uploadedMediaIds.add(uid);
+      }
+    } catch {
+      // non-fatal
+    }
+  };
+  page.on("response", onAnyUploadResponse);
 
   const uploadRpcPromise = page
     .waitForResponse(
@@ -727,159 +856,172 @@ async function uploadSingleFileViaTrigger(page, triggerLocator, filePath, signal
         res.url().includes("batchexecute") &&
         res.request().method() === "POST" &&
         (res.url().includes("maseQ") || (res.request().postData() || "").includes("maseQ")),
-      { timeout: 45000 }
+      { timeout: 15000 }
     )
     .catch(() => null);
 
   const agreeBtnSelector =
     ".cdk-overlay-pane button:has-text('I agree'), .cdk-overlay-pane button:has-text('Agree'), .cdk-overlay-pane button:has-text('Continue')";
 
-  let fileInput = page.locator("input[type='file']").first();
-  if (await waitVisible(triggerLocator, 2000)) {
-    await triggerLocator.click({ timeout: 2500 }).catch(() => {});
-    await page.waitForTimeout(300);
-
-    const preAgreeBtn = page.locator(agreeBtnSelector).first();
-    if (await waitVisible(preAgreeBtn, 500)) {
-      await preAgreeBtn.click({ timeout: 1500 }).catch(() => {});
+  try {
+    let fileInput = page.locator("input[type='file']").first();
+    if (await waitVisible(triggerLocator, 2000)) {
+      await triggerLocator.click({ timeout: 2500 }).catch(() => {});
       await page.waitForTimeout(300);
-    }
 
-    // Snapshot existing drawer assets BEFORE uploading so we never mis-click a historical item (e.g. end frame)
-    const preDrawerItems = await snapshotDrawerAssetItems(page);
-    for (const item of preDrawerItems) {
-      const key = item.normalizedKey || item.src;
-      if (key) beforeAssetKeys.add(key);
-    }
+      const preAgreeBtn = page.locator(agreeBtnSelector).first();
+      if (await waitVisible(preAgreeBtn, 500)) {
+        await preAgreeBtn.click({ timeout: 1500 }).catch(() => {});
+        await page.waitForTimeout(300);
+      }
 
-    const uploadMenuBtn = page
-      .locator(
-        ".cdk-overlay-pane button:has-text('Upload media'), .cdk-overlay-pane button:has-text('Upload'), .cdk-overlay-pane [role='menuitem']:has-text('Upload')"
-      )
-      .first();
-
-    if (await waitVisible(uploadMenuBtn, 2000)) {
-      const [chooser] = await Promise.all([
-        page.waitForEvent("filechooser", { timeout: 5000 }).catch(() => null),
-        uploadMenuBtn.click({ timeout: 2500 }).catch(() => {}),
-      ]);
-      if (chooser) {
-        await chooser.setFiles(filePath);
-      } else {
-        fileInput = page.locator("input[type='file']").first();
-        if ((await fileInput.count().catch(() => 0)) === 0) {
-          throw new FlowBrowserError(
-            "REFERENCE_ERROR",
-            `点击 Upload 后未弹出文件选择器，无法上传: ${filePath}`
-          );
+      // Wait for drawer thumbnails to finish rendering before snapshotting historical assets
+      const preDrawerItems = await snapshotStableDrawerAssets(page, 1800);
+      for (const item of preDrawerItems) {
+        const key = item.normalizedKey || item.src;
+        if (key) beforeAssetKeys.add(key);
+        for (const mid of item.mediaIds || []) {
+          if (mid) beforeAssetMediaIds.add(mid);
         }
+      }
+
+      const uploadMenuBtn = page
+        .locator(
+          ".cdk-overlay-pane button:has-text('Upload media'), .cdk-overlay-pane button:has-text('Upload'), .cdk-overlay-pane [role='menuitem']:has-text('Upload')"
+        )
+        .first();
+
+      if (await waitVisible(uploadMenuBtn, 2000)) {
+        const [chooser] = await Promise.all([
+          page.waitForEvent("filechooser", { timeout: 5000 }).catch(() => null),
+          uploadMenuBtn.click({ timeout: 2500 }).catch(() => {}),
+        ]);
+        if (chooser) {
+          await chooser.setFiles(filePath);
+        } else {
+          fileInput = page.locator("input[type='file']").first();
+          if ((await fileInput.count().catch(() => 0)) === 0) {
+            throw new FlowBrowserError(
+              "REFERENCE_ERROR",
+              `点击 Upload 后未弹出文件选择器，无法上传: ${filePath}`
+            );
+          }
+          await fileInput.setInputFiles(filePath);
+        }
+      } else if ((await fileInput.count().catch(() => 0)) > 0) {
         await fileInput.setInputFiles(filePath);
+      } else {
+        throw new FlowBrowserError(
+          "REFERENCE_ERROR",
+          `未找到参考图上传控件，无法上传文件: ${filePath}`
+        );
       }
     } else if ((await fileInput.count().catch(() => 0)) > 0) {
       await fileInput.setInputFiles(filePath);
     } else {
       throw new FlowBrowserError(
         "REFERENCE_ERROR",
-        `未找到参考图上传控件，无法上传文件: ${filePath}`
+        `未找到参考图添加按钮，无法上传文件: ${filePath}`
       );
     }
-  } else if ((await fileInput.count().catch(() => 0)) > 0) {
-    await fileInput.setInputFiles(filePath);
-  } else {
-    throw new FlowBrowserError(
-      "REFERENCE_ERROR",
-      `未找到参考图添加按钮，无法上传文件: ${filePath}`
-    );
-  }
 
-  // Flow shows "Rights to use this image -> I agree" AFTER selecting a file for the first time
-  const postAgreeBtn = page.locator(agreeBtnSelector).first();
-  if (await waitVisible(postAgreeBtn, 1500)) {
-    await postAgreeBtn.click({ timeout: 2000 }).catch(() => {});
-    await page.waitForTimeout(400);
-  }
+    // Flow shows "Rights to use this image -> I agree" AFTER selecting a file for the first time
+    const postAgreeBtn = page.locator(agreeBtnSelector).first();
+    if (await waitVisible(postAgreeBtn, 1500)) {
+      await postAgreeBtn.click({ timeout: 2000 }).catch(() => {});
+      await page.waitForTimeout(400);
+    }
 
-  const uploadRes = await uploadRpcPromise;
-  if (uploadRes && !uploadRes.ok()) {
-    throw new FlowBrowserError(
-      "REFERENCE_ERROR",
-      `参考图上传 RPC (maseQ) 返回 HTTP ${uploadRes.status()}`
-    );
-  }
-  const uploadedMediaIds = new Set();
-  const uploadedUrlKeys = new Set();
-  if (uploadRes) {
-    const uploadText = await uploadRes.text().catch(() => "");
-    if (uploadText) {
-      const extracted = extractGenerationMedia(uploadText);
-      for (const id of extracted.mediaIds || []) {
-        const lower = String(id || "").trim().toLowerCase();
-        if (lower) uploadedMediaIds.add(lower);
-      }
-      for (const u of extracted.urls || extracted.mediaUrls || []) {
-        const norm = normalizeMediaUrlForSyncKey(u);
-        if (norm) uploadedUrlKeys.add(norm);
-      }
-      for (const uid of extractNormalizedUuids(uploadText)) {
-        uploadedMediaIds.add(uid);
+    const uploadRes = await uploadRpcPromise;
+    if (uploadRes && !uploadRes.ok()) {
+      throw new FlowBrowserError(
+        "REFERENCE_ERROR",
+        `参考图上传 RPC (maseQ) 返回 HTTP ${uploadRes.status()}`
+      );
+    }
+    if (uploadRes) {
+      const uploadText = await uploadRes.text().catch(() => "");
+      if (uploadText) {
+        const extracted = extractGenerationMedia(uploadText);
+        for (const id of extracted.mediaIds || []) {
+          const lower = String(id || "").trim().toLowerCase();
+          if (lower) uploadedMediaIds.add(lower);
+        }
+        for (const u of extracted.urls || extracted.mediaUrls || []) {
+          const norm = normalizeMediaUrlForSyncKey(u);
+          if (norm) uploadedUrlKeys.add(norm);
+        }
+        for (const uid of extractNormalizedUuids(uploadText)) {
+          uploadedMediaIds.add(uid);
+        }
       }
     }
-  }
 
-  await page.waitForTimeout(700);
-  if ((await chipLocator.count().catch(() => 0)) <= beforeChipCount) {
-    const addToPromptBtn = page
-      .locator("button:has-text('Add to prompt'), button[aria-label*='Add to prompt' i]")
-      .first();
-    if (await waitVisible(addToPromptBtn, 1500)) {
-      await addToPromptBtn.click({ timeout: 2000 }).catch(() => {});
-      await page.waitForTimeout(500);
+    await page.waitForTimeout(700);
+    if ((await chipLocator.count().catch(() => 0)) <= beforeChipCount) {
+      // Poll for the newly uploaded item in the drawer and match strictly via pickUploadedAssetCandidate
+      // (Priority 1: upload RPC mediaId/URL -> Priority 2: pre-upload diff -> Priority 3: non-historical active).
+      // Never blindly click stale `.asset-item-active` or pre-selected `Add to prompt` from a previous round!
+      let picked = null;
+      const deadline = Date.now() + 6000;
+      while (Date.now() < deadline && !signal?.aborted) {
+        const drawerItems = await snapshotDrawerAssetItems(page);
+        picked = pickUploadedAssetCandidate(drawerItems, {
+          beforeAssetKeys,
+          uploadedMediaIds,
+          uploadedUrlKeys,
+        });
+        if (picked) break;
+        await page.waitForTimeout(300);
+      }
+      if (picked) {
+        const targetBtn = page.locator(".cdk-overlay-pane button.asset-item").nth(picked.index);
+        if (await waitVisible(targetBtn, 1500)) {
+          await targetBtn.click({ timeout: 3000 }).catch(() => {});
+          await page.waitForTimeout(500);
+        }
+      }
     }
-  }
-  if ((await chipLocator.count().catch(() => 0)) <= beforeChipCount) {
-    // Poll for the newly uploaded item in the drawer and match strictly via pickUploadedAssetCandidate
-    // (Priority 1: upload RPC mediaId/URL -> Priority 2: pre-upload diff -> Priority 3: non-historical active).
-    // Never blindly click stale `.asset-item-active` from a previous round!
-    let picked = null;
-    const deadline = Date.now() + 5000;
-    while (Date.now() < deadline && !signal?.aborted) {
-      const drawerItems = await snapshotDrawerAssetItems(page);
-      picked = pickUploadedAssetCandidate(drawerItems, {
+
+    const bound = await page
+      .waitForFunction(
+        (prevCount) => {
+          const els = document.querySelectorAll(
+            "flow-prompt-box img, flow-prompt-box .attachment-chip, flow-prompt-box [data-testid*='ingredient' i]"
+          );
+          return els.length > prevCount;
+        },
+        beforeChipCount,
+        { timeout: 6000 }
+      )
+      .then(() => true)
+      .catch(() => false);
+
+    if (!bound && (await chipLocator.count().catch(() => 0)) <= beforeChipCount) {
+      throw new FlowBrowserError(
+        "REFERENCE_ERROR",
+        `参考图已上传但未能在素材抽屉中匹配并绑定到提示框插槽，已中止提交以防误选旧图: ${path.basename(filePath)}`
+      );
+    }
+
+    // Verify that the newly bound <img> inside flow-prompt-box is NOT a stale historical drawer asset
+    const afterPromptImgs = await snapshotPromptBoxImages(page);
+    if (afterPromptImgs.length > beforePromptImgs.length) {
+      const check = verifyBoundPromptImages(beforePromptImgKeys, afterPromptImgs, {
         beforeAssetKeys,
         uploadedMediaIds,
         uploadedUrlKeys,
       });
-      if (picked) break;
-      await page.waitForTimeout(300);
-    }
-    if (picked) {
-      const targetBtn = page.locator(".cdk-overlay-pane button.asset-item").nth(picked.index);
-      if (await waitVisible(targetBtn, 1500)) {
-        await targetBtn.click({ timeout: 3000 }).catch(() => {});
-        await page.waitForTimeout(500);
+      if (!check.ok && check.reason === "stale_historical_asset") {
+        await clearStalePromptAttachments(page);
+        throw new FlowBrowserError(
+          "REFERENCE_ERROR",
+          `检测到提示框误绑定了历史素材而非本次上传的参考图，已中止提交以防串图: ${path.basename(filePath)}`
+        );
       }
     }
-  }
-
-  const bound = await page
-    .waitForFunction(
-      (prevCount) => {
-        const els = document.querySelectorAll(
-          "flow-prompt-box img, flow-prompt-box .attachment-chip, flow-prompt-box [data-testid*='ingredient' i]"
-        );
-        return els.length > prevCount;
-      },
-      beforeChipCount,
-      { timeout: 6000 }
-    )
-    .then(() => true)
-    .catch(() => false);
-
-  if (!bound && (await chipLocator.count().catch(() => 0)) <= beforeChipCount) {
-    throw new FlowBrowserError(
-      "REFERENCE_ERROR",
-      `参考图已上传但未能在素材抽屉中匹配并绑定到提示框插槽，已中止提交以防误选旧图: ${path.basename(filePath)}`
-    );
+  } finally {
+    page.off("response", onAnyUploadResponse);
   }
 }
 
@@ -1244,6 +1386,7 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
     }
 
     let estimatedCreditsCost = 0;
+    let initialDurationResult = null;
 
     if (composerMode === "classic") {
       const settingsBtn = page.locator(".settings-trigger-button").first();
@@ -1296,7 +1439,7 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
           }
         }
         if (modelSupportsVideoControls && job.duration) {
-          await setVideoDuration(page, settingsOverlay, job.duration);
+          initialDurationResult = await setVideoDuration(page, settingsOverlay, job.duration);
         }
         if (job.count) {
           await clickOverlayItem(settingsOverlay, `x${job.count}`);
@@ -1461,6 +1604,42 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
         await page.waitForTimeout(800);
       } finally {
         page.off("response", onUploadResponse);
+      }
+
+      // Re-verify video duration AFTER attaching references: Flow's Ingredients/Frames mode
+      // can reset duration back to 10s when prompt attachments change.
+      if (
+        composerMode === "classic" &&
+        job.mode === "video" &&
+        /omni\s*1\./i.test(job.model || "") &&
+        job.duration
+      ) {
+        const settingsBtn = page.locator(".settings-trigger-button").first();
+        if (await waitVisible(settingsBtn, 1500)) {
+          await settingsBtn.click({ timeout: 2500 }).catch(() => {});
+          const settingsOverlay = page
+            .locator(".cdk-overlay-pane:visible")
+            .filter({ has: page.locator("flow-prompt-box-settings, [role='radio']") })
+            .last();
+          if (await waitVisible(settingsOverlay, 3000)) {
+            const postRefDuration = await setVideoDuration(page, settingsOverlay, job.duration);
+            const postQuote = await readCreditQuoteFromOverlay(page);
+            if (postQuote.quote !== null) {
+              estimatedCreditsCost = postQuote.quote;
+            }
+            // Close via trigger button click so Angular commits overlay state cleanly
+            await settingsBtn.click({ timeout: 1500 }).catch(() => {});
+            await page.waitForTimeout(150);
+            await closeSettingsOverlay(page);
+            if (!postRefDuration?.ok && !initialDurationResult?.ok) {
+              updateProgress(
+                "configuring",
+                45,
+                `提示：页面视频时长控件未能确认切换至 ${job.duration}s（实际 ${postRefDuration?.actualSec ?? "未知"}s）`
+              );
+            }
+          }
+        }
       }
     }
 
