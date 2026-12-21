@@ -175,10 +175,22 @@ const WorkflowWorkspaceInner: React.FC<WorkflowWorkspaceProps> = ({
   const [undoStack, setUndoStack] = React.useState<WorkflowGraphSnapshot[]>([]);
   const [redoStack, setRedoStack] = React.useState<WorkflowGraphSnapshot[]>([]);
 
+  const scopedActiveRun = React.useMemo(() => {
+    if (!activeRun) return null;
+    if (
+      activeRun.workflowId &&
+      activeWorkflow.id &&
+      activeRun.workflowId !== activeWorkflow.id
+    ) {
+      return null;
+    }
+    return activeRun;
+  }, [activeRun, activeWorkflow.id]);
+
   const runningNodeIds = React.useMemo(() => {
     const set = new Set<string>();
-    if (activeRun?.nodeStates) {
-      for (const [nid, ns] of Object.entries(activeRun.nodeStates)) {
+    if (scopedActiveRun?.nodeStates) {
+      for (const [nid, ns] of Object.entries(scopedActiveRun.nodeStates)) {
         if (
           ns?.status === "running" ||
           ns?.status === "waiting_input" ||
@@ -189,7 +201,7 @@ const WorkflowWorkspaceInner: React.FC<WorkflowWorkspaceProps> = ({
       }
     }
     return set;
-  }, [activeRun]);
+  }, [scopedActiveRun]);
 
   const [rfNodes, setRfNodes] = React.useState<RfWorkflowNode[]>(() =>
     toReactFlowNodes(activeWorkflow.nodes)
@@ -516,7 +528,7 @@ const WorkflowWorkspaceInner: React.FC<WorkflowWorkspaceProps> = ({
 
   const runtimeValue = React.useMemo<WorkflowRuntimeContextValue>(
     () => ({
-      activeRun,
+      activeRun: scopedActiveRun,
       previewCache,
       modelsState,
       remoteHealth: remoteHealth || remoteLedger?.lastHealth || null,
@@ -537,7 +549,7 @@ const WorkflowWorkspaceInner: React.FC<WorkflowWorkspaceProps> = ({
       onEnsurePreview,
     }),
     [
-      activeRun,
+      scopedActiveRun,
       previewCache,
       modelsState,
       remoteHealth,
@@ -566,7 +578,7 @@ const WorkflowWorkspaceInner: React.FC<WorkflowWorkspaceProps> = ({
         workflows={workflows}
         presets={presets}
         activeWorkflow={activeWorkflow}
-        activeRun={activeRun}
+        activeRun={scopedActiveRun}
         isDirty={isDirty}
         busySave={busySave}
         busyRun={busyRun}

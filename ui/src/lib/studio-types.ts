@@ -139,6 +139,7 @@ export interface Job {
   workflowId?: string;
   workflowRunId?: string;
   nodeId?: string;
+  workflowFinalOutput?: boolean;
   maxCredits?: number | null;
   autoTranslatePrompt?: boolean;
   status: JobStatus;

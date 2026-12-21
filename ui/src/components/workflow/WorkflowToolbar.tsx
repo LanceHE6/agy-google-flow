@@ -311,7 +311,15 @@ export const WorkflowToolbar: React.FC<WorkflowToolbarProps> = ({
 
   const runProgress = React.useMemo(() => {
     if (!activeRun) return null;
+    if (
+      activeRun.workflowId &&
+      activeWorkflow.id &&
+      activeRun.workflowId !== activeWorkflow.id
+    ) {
+      return null;
+    }
     const nodes = activeWorkflow.nodes || [];
+    const edges = activeWorkflow.edges || [];
     const states = activeRun.nodeStates || {};
     const rows = nodes.map((node) => {
       const ns = states[node.id];
@@ -327,24 +335,63 @@ export const WorkflowToolbar: React.FC<WorkflowToolbarProps> = ({
         error: ns?.error || "",
       };
     });
-    const total = rows.length;
-    const doneCount = rows.filter(
+
+    const nodeIdSet = new Set(nodes.map((n) => n.id));
+    let scopedNodeIds: Set<string> | null = null;
+    if (activeRun.granularity === "node") {
+      scopedNodeIds = new Set<string>();
+      if (activeRun.startNodeId && nodeIdSet.has(activeRun.startNodeId)) {
+        scopedNodeIds.add(activeRun.startNodeId);
+      } else {
+        for (const nid of Object.keys(states)) {
+          if (nodeIdSet.has(nid)) scopedNodeIds.add(nid);
+        }
+      }
+    } else if (activeRun.granularity === "from_node") {
+      scopedNodeIds = new Set<string>();
+      if (activeRun.startNodeId && nodeIdSet.has(activeRun.startNodeId)) {
+        const outgoing = new Map<string, string[]>();
+        for (const edge of edges) {
+          if (!outgoing.has(edge.source)) outgoing.set(edge.source, []);
+          outgoing.get(edge.source)!.push(edge.target);
+        }
+        const queue: string[] = [activeRun.startNodeId];
+        scopedNodeIds.add(activeRun.startNodeId);
+        while (queue.length > 0) {
+          const cur = queue.shift()!;
+          for (const next of outgoing.get(cur) || []) {
+            if (nodeIdSet.has(next) && !scopedNodeIds.has(next)) {
+              scopedNodeIds.add(next);
+              queue.push(next);
+            }
+          }
+        }
+      } else {
+        for (const nid of Object.keys(states)) {
+          if (nodeIdSet.has(nid)) scopedNodeIds.add(nid);
+        }
+      }
+    }
+
+    const scopedRows = scopedNodeIds
+      ? rows.filter((r) => scopedNodeIds!.has(r.id))
+      : rows;
+    const total = scopedRows.length;
+    const doneCount = scopedRows.filter(
       (r) => r.status === "completed" || r.status === "skipped"
     ).length;
-    const runningRow = rows.find((r) => r.status === "running") || null;
+    const runningRow = scopedRows.find((r) => r.status === "running") || null;
     const waitingRow =
-      rows.find(
+      scopedRows.find(
         (r) =>
           r.id === activeRun.waitingNodeId ||
           r.status === "waiting_input" ||
           r.status === "waiting_worker"
       ) || null;
-    const failedRow = rows.find((r) => r.status === "failed") || null;
+    const failedRow = scopedRows.find((r) => r.status === "failed") || null;
     let percent = total > 0 ? Math.round((doneCount / total) * 100) : 0;
     if (activeRun.status === "running" && percent === 0 && total > 0) {
       percent = 8;
-    } else if (activeRun.status === "completed") {
-      percent = 100;
     }
     return {
       rows,
@@ -355,7 +402,7 @@ export const WorkflowToolbar: React.FC<WorkflowToolbarProps> = ({
       waitingRow,
       failedRow,
     };
-  }, [activeRun, activeWorkflow.nodes, t]);
+  }, [activeRun, activeWorkflow.id, activeWorkflow.nodes, activeWorkflow.edges, t]);
 
   return (
     <div className="wf-toolbar" id="wf-toolbar" role="toolbar" aria-label={t("wfListTitle")}>

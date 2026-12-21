@@ -2236,10 +2236,10 @@ export class FlowWorkflowRunner {
     } finally {
       if (activeEntry.usedRemoteWorker) {
         const latestAtEnd = this.workflowStore.getRun(runId);
-        const isPaused =
-          latestAtEnd?.status === "waiting_input" || latestAtEnd?.status === "waiting_worker";
+        const canAutoRelease =
+          latestAtEnd?.status === "completed" || latestAtEnd?.status === "cancelled";
         const releaseAfter = Boolean(this.store.getState()?.settings?.remoteWorkerReleaseAfterRun);
-        if (releaseAfter && !isPaused) {
+        if (releaseAfter && canAutoRelease) {
           const releaseClient =
             activeEntry.lastRemoteClient || this._createRemoteWorkerClient().client;
           await Promise.resolve(releaseClient.shutdown()).catch(() => {});

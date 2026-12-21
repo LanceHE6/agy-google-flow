@@ -34,6 +34,7 @@ import {
 } from "../server/browser.mjs";
 import { FlowJobRunner } from "../server/job-runner.mjs";
 import {
+  classifyPublicError,
   inspectBatchExecuteSubmitCandidate,
   pickUploadedAssetCandidate,
 } from "../server/flow-driver.mjs";
@@ -917,4 +918,12 @@ test("Flow home createProject regexes handle Material icon ligatures and Skip ov
     assert.equal(FLOW_SKIP_OVERLAY_RE.test(ok), true, `FLOW_SKIP_OVERLAY_RE should match "${ok}"`);
   }
   assert.equal(FLOW_SKIP_OVERLAY_RE.test("Skip to content"), false);
+});
+
+test("classifyPublicError provides actionable guidance for PUBLIC_ERROR_MINOR", () => {
+  const res = classifyPublicError(["PUBLIC_ERROR_MINOR"]);
+  assert.ok(res);
+  assert.equal(res.code, "POLICY_BLOCKED");
+  assert.match(res.message, /PUBLIC_ERROR_MINOR/);
+  assert.match(res.message, /提示词|动作脚本/);
 });

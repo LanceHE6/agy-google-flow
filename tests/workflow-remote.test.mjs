@@ -750,3 +750,120 @@ test("waiting_worker lazy-start pause, resume after worker connects, and cancel 
   assert.equal(waited3.run.nodeStates.out1.status, "completed");
   assert.equal(waited3.run.nodeStates.out1.outputs.mediaType, "audio");
 });
+
+test("validateWorkflowGraph defers independent Remote GPU nodes behind Flow nodes and pauses on REMOTE_WORKER_TIMEOUT", async (t) => {
+  const wfDef = {
+    id: "wf_defer_remote",
+    name: "Defer Remote Nodes",
+    nodes: [
+      { id: "bgm_prompt", type: "prompt", position: { x: 0, y: 0 }, data: { label: "BGM Prompt", config: { text: "calm piano" } } },
+      { id: "bgm_node", type: "bgm_gen", position: { x: 200, y: 0 }, data: { label: "BGM", config: { prompt: "", duration: 10 } } },
+      { id: "img_prompt", type: "prompt", position: { x: 0, y: 120 }, data: { label: "Img Prompt", config: { text: "cat" } } },
+      { id: "kf_1", type: "image_gen", position: { x: 200, y: 120 }, data: { label: "KF1", config: { prompt: "" } } },
+      { id: "vid_1", type: "video_gen", position: { x: 400, y: 120 }, data: { label: "Vid1", config: { prompt: "" } } },
+      { id: "concat_final", type: "video_concat", position: { x: 600, y: 120 }, data: { label: "Concat", config: { slots: ["video_1"] } } },
+    ],
+    edges: [
+      { id: "e1", source: "bgm_prompt", sourceHandle: "out", target: "bgm_node", targetHandle: "prompt" },
+      { id: "e2", source: "img_prompt", sourceHandle: "out", target: "kf_1", targetHandle: "prompt" },
+      { id: "e3", source: "kf_1", sourceHandle: "images", target: "vid_1", targetHandle: "startFrame" },
+      { id: "e4", source: "vid_1", sourceHandle: "video", target: "concat_final", targetHandle: "video_1" },
+      { id: "e5", source: "bgm_node", sourceHandle: "audio", target: "concat_final", targetHandle: "bgm" },
+    ],
+  };
+
+  const graph = validateWorkflowGraph(wfDef);
+  const bgmIdx = graph.topoOrder.indexOf("bgm_node");
+  const kfIdx = graph.topoOrder.indexOf("kf_1");
+  const vidIdx = graph.topoOrder.indexOf("vid_1");
+  const concatIdx = graph.topoOrder.indexOf("concat_final");
+  assert.ok(kfIdx < bgmIdx, `Expected kf_1 (${kfIdx}) before bgm_node (${bgmIdx})`);
+  assert.ok(vidIdx < bgmIdx, `Expected vid_1 (${vidIdx}) before bgm_node (${bgmIdx})`);
+  assert.ok(bgmIdx < concatIdx, `Expected bgm_node (${bgmIdx}) before concat_final (${concatIdx})`);
+
+  // Also verify REMOTE_WORKER_TIMEOUT during healthCheck transitions cleanly to waiting_worker
+  const dir = makeTempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new FlowStore(dir);
+  const wfStore = new FlowWorkflowStore(dir);
+  const wf = wfStore.saveWorkflow({
+    name: "Timeout Pause Test",
+    nodes: [
+      { id: "p1", type: "prompt", position: { x: 0, y: 0 }, data: { label: "P1", config: { text: "ambient" } } },
+      { id: "bgm1", type: "bgm_gen", position: { x: 200, y: 0 }, data: { label: "BGM", config: { prompt: "", duration: 10 } } },
+    ],
+    edges: [
+      { id: "e1", source: "p1", sourceHandle: "out", target: "bgm1", targetHandle: "prompt" },
+    ],
+  });
+  const runner = new FlowWorkflowRunner({
+    workflowStore: wfStore,
+    store,
+    jobRunner: { enqueue: () => { throw new Error("unexpected"); }, waitForJob: async () => ({}) },
+    remoteWorkerClientFactory: () => ({
+      async healthCheck() {
+        throw new FlowStoreError("REMOTE_WORKER_TIMEOUT", "Remote GPU Worker 请求超时（10s）");
+      },
+    }),
+  });
+  const started = runner.startRun({ workflowId: wf.id });
+  const waited = await runner.waitForRun(started.run.id, 5000);
+  assert.equal(waited.run.status, "waiting_worker");
+  assert.equal(waited.run.waitingNodeId, "bgm1");
+  assert.equal(waited.run.nodeStates.bgm1.outputs.reasonCode, "REMOTE_WORKER_TIMEOUT");
+});
+
+test("VideoUpscaleConfigSchema defaults targetFps to keep and releaseAfterRun does not shutdown Colab on download failure", async (t) => {
+  const { VideoUpscaleConfigSchema } = await import("../server/workflow-schemas.mjs");
+  const parsedCfg = VideoUpscaleConfigSchema.parse({});
+  assert.equal(parsedCfg.targetFps, "keep");
+
+  const dir = makeTempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new FlowStore(dir);
+  store.updateSettings({ remoteWorkerReleaseAfterRun: true });
+  const wfStore = new FlowWorkflowStore(dir);
+  const wf = wfStore.saveWorkflow({
+    name: "Preserve Colab on Download Fail",
+    nodes: [
+      { id: "p1", type: "prompt", position: { x: 0, y: 0 }, data: { label: "P1", config: { text: "ambient" } } },
+      { id: "bgm1", type: "bgm_gen", position: { x: 200, y: 0 }, data: { label: "BGM", config: { prompt: "", duration: 10 } } },
+    ],
+    edges: [
+      { id: "e1", source: "p1", sourceHandle: "out", target: "bgm1", targetHandle: "prompt" },
+    ],
+  });
+
+  let shutdownCalls = 0;
+  const runner = new FlowWorkflowRunner({
+    workflowStore: wfStore,
+    store,
+    jobRunner: { enqueue: () => { throw new Error("unexpected"); }, waitForJob: async () => ({}) },
+    remoteWorkerClientFactory: () => ({
+      async healthCheck() {
+        return { ok: true, gpuName: "NVIDIA L4", capabilities: ["bgm_gen"] };
+      },
+      async submitJob() {
+        return { jobId: "rj_dl_fail_1", status: "queued" };
+      },
+      async pollJobUntilDone() {
+        return { jobId: "rj_dl_fail_1", status: "completed", progress: 100, runtimeSec: 4.0 };
+      },
+      async downloadArtifact() {
+        throw new FlowStoreError("REMOTE_WORKER_TIMEOUT", "下载远程产物空闲超时（60s 无新数据）");
+      },
+      async cancelJob() {
+        return { ok: true, cancelled: true };
+      },
+      async shutdown() {
+        shutdownCalls += 1;
+        return { ok: true, shuttingDown: true };
+      },
+    }),
+  });
+
+  const started = runner.startRun({ workflowId: wf.id });
+  const waited = await runner.waitForRun(started.run.id, 5000);
+  assert.equal(waited.run.status, "failed");
+  assert.equal(shutdownCalls, 0, "Must NOT auto-shutdown Colab when run failed during download");
+});

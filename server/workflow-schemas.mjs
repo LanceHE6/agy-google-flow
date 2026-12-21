@@ -377,12 +377,12 @@ export const BgmGenConfigSchema = z
 export const VideoUpscaleConfigSchema = z
   .object({
     scale: z.union([z.literal(2), z.literal(4)]).default(2),
-    targetFps: z.enum(["keep", "60"]).default("60"),
+    targetFps: z.enum(["keep", "60"]).default("keep"),
     denoise: z.number().min(0).max(1).default(0.3),
   })
   .default({
     scale: 2,
-    targetFps: "60",
+    targetFps: "keep",
     denoise: 0.3,
   });
 
@@ -904,23 +904,42 @@ export function validateWorkflowGraph(workflow) {
     inDegree.set(edge.target, (inDegree.get(edge.target) || 0) + 1);
   }
 
-  // Kahn's algorithm for cycle detection & deterministic topological order
-  const queue = [];
+  // Kahn's algorithm for cycle detection & deterministic topological order.
+  // Defer Remote GPU nodes behind ready local/Flow nodes so all upstream Google Flow
+  // generation finishes before probing or waking a Remote GPU Worker (e.g. Colab).
+  const REMOTE_DEFERRED_NODE_TYPES = new Set([
+    "bgm_gen",
+    "video_upscale",
+    "motion_transfer",
+    "sfx_gen",
+    "tts_lipsync",
+    "video_matting",
+  ]);
+  const normalQueue = [];
+  const remoteQueue = [];
+  const enqueueReady = (nodeId) => {
+    const n = nodeMap.get(nodeId);
+    if (n && REMOTE_DEFERRED_NODE_TYPES.has(n.type)) {
+      remoteQueue.push(nodeId);
+    } else {
+      normalQueue.push(nodeId);
+    }
+  };
   for (const node of nodes) {
     if ((inDegree.get(node.id) || 0) === 0) {
-      queue.push(node.id);
+      enqueueReady(node.id);
     }
   }
 
   const topoOrder = [];
-  while (queue.length > 0) {
-    const id = queue.shift();
+  while (normalQueue.length > 0 || remoteQueue.length > 0) {
+    const id = normalQueue.length > 0 ? normalQueue.shift() : remoteQueue.shift();
     topoOrder.push(id);
     for (const nextId of adj.get(id) || []) {
       const deg = (inDegree.get(nextId) || 0) - 1;
       inDegree.set(nextId, deg);
       if (deg === 0) {
-        queue.push(nextId);
+        enqueueReady(nextId);
       }
     }
   }

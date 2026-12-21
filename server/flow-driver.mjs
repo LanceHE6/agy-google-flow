@@ -178,7 +178,7 @@ async function sleepAbortable(ms, signal) {
   });
 }
 
-function classifyPublicError(errors = [], fallbackMessage = "") {
+export function classifyPublicError(errors = [], fallbackMessage = "") {
   const joined = `${errors.join(" ")} ${fallbackMessage}`;
   if (/PUBLIC_ERROR_UNUSUAL_ACTIVITY/i.test(joined)) {
     return {
@@ -191,6 +191,12 @@ function classifyPublicError(errors = [], fallbackMessage = "") {
     return {
       code: "INSUFFICIENT_CREDITS",
       message: `积分不足，无法继续生成 (${errors.join(", ") || fallbackMessage})。`,
+    };
+  }
+  if (/PUBLIC_ERROR_MINOR/i.test(joined)) {
+    return {
+      code: "POLICY_BLOCKED",
+      message: `请求触发 Google Flow 安全策略拦截 (${errors.join(", ") || "PUBLIC_ERROR_MINOR"})：通常是动漫/年轻形象叠加亲密、贴身或敏感词（如 intimate、sheer 等）导致，请调整提示词或动作脚本表述后再试，避免原样重复提交。`,
     };
   }
   if (/PUBLIC_ERROR_/i.test(joined)) {
@@ -1671,7 +1677,37 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
     let submitSignal = null;
     try {
       submitClicked = true;
-      await startBtn.click({ timeout: 8000 });
+      await dismissOverlays(page);
+      try {
+        await startBtn.click({ timeout: 8000 });
+      } catch (firstClickErr) {
+        if (signal?.aborted) throw firstClickErr;
+        // Mode switch (e.g. video -> image) or reference upload can leave a transient overlay
+        // or briefly re-render/disable the submit button; clear overlays and retry once.
+        await dismissOverlays(page);
+        await page.keyboard.press("Escape").catch(() => {});
+        await page.waitForTimeout(250);
+        const retryBtn = page
+          .locator("button[aria-label='Start generation']:visible, button[aria-label*='Generate' i]:visible")
+          .first();
+        await retryBtn.waitFor({ state: "visible", timeout: 5000 });
+        await retryBtn.scrollIntoViewIfNeeded().catch(() => {});
+        await page
+          .waitForFunction(
+            (el) => el && !el.disabled && el.getAttribute("aria-disabled") !== "true",
+            await retryBtn.elementHandle(),
+            { timeout: 8000 }
+          )
+          .catch(() => {});
+        try {
+          await retryBtn.click({ timeout: 8000 });
+        } catch (retryClickErr) {
+          throw new FlowBrowserError(
+            "GENERATION_FAILED",
+            `点击 Start generation 按钮超时（可能模式切换未完成或被弹窗遮挡）：${retryClickErr?.message || firstClickErr?.message || retryClickErr}`
+          );
+        }
+      }
       if (signal) {
         let onAbort = null;
         const abortRace = new Promise((_, reject) => {

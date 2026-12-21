@@ -1778,4 +1778,130 @@ test("Google Flow Studio Workflow Canvas UI acceptance suite", async (t) => {
     assert.deepEqual(errors, []);
     await context.close();
   });
+
+  // 9. Scoped run progress (node / from_node), workflow switch isolation & external workflowsChanged sync
+  await t.test("Scoped progress for node/from_node runs, workflow switch isolation & flow_get_workflow({ id }) sync", async () => {
+    const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const page = await context.newPage();
+    const errors = await attachErrorListeners(page);
+
+    const wf = makeConnectionTestWorkflow();
+    wf.edges = [
+      { id: "e_1", source: "c_prompt", sourceHandle: "out", target: "c_img", targetHandle: "prompt" },
+      { id: "e_2", source: "c_img", sourceHandle: "images", target: "c_pick", targetHandle: "images" },
+    ];
+    let currentRun = {
+      id: "wfrun_node_only_1",
+      workflowId: wf.id,
+      workflowName: wf.name,
+      projectId: "proj_wf_1",
+      granularity: "node",
+      startNodeId: "c_img",
+      force: false,
+      status: "completed",
+      waitingNodeId: null,
+      error: "",
+      errorCode: null,
+      nodeStates: {
+        c_img: { status: "completed", cached: false, outputs: { images: ["/tmp/flow-outputs/gal_1.png"] } },
+      },
+      createdAt: "2026-12-21T09:30:00.000Z",
+      updatedAt: "2026-12-21T09:30:10.000Z",
+    };
+    let revCounter = { state: 1, workflows: 1, runs: 1 };
+    const getWorkflowCalls = [];
+
+    await page.goto(server.url);
+    await page.exposeFunction("__handleToolCall", async (name, args) => {
+      if (name === "get_state") {
+        return { content: [{ type: "text", text: "ok" }], structuredContent: defaultStatePayload({ jobs: [] }) };
+      }
+      if (name === "flow_list_models") return defaultModelsResponse();
+      if (name === "flow_list_workflows") {
+        return {
+          content: [{ type: "text", text: "ok" }],
+          structuredContent: { ok: true, presets: PRESETS, workflows: [wf] },
+        };
+      }
+      if (name === "flow_get_workflow") {
+        getWorkflowCalls.push(args);
+        if (args?.id === wf.id) {
+          return { content: [{ type: "text", text: "ok" }], structuredContent: { ok: true, workflow: wf } };
+        }
+        return { content: [{ type: "text", text: "err" }], structuredContent: { ok: false, error: "invalid id" }, isError: true };
+      }
+      if (name === "list_workflow_runs") {
+        const runs = args?.workflowId === wf.id && currentRun ? [currentRun] : [];
+        return { content: [{ type: "text", text: "ok" }], structuredContent: { ok: true, runs } };
+      }
+      if (name === "studio_check_revision") {
+        const prevWf = args?.workflowsRevision;
+        const prevRuns = args?.runsRevision;
+        const wfChanged = prevWf !== undefined && prevWf !== revCounter.workflows;
+        const runsChanged = prevRuns !== undefined && prevRuns !== revCounter.runs;
+        return {
+          content: [{ type: "text", text: "ok" }],
+          structuredContent: {
+            ok: true,
+            stateRevision: revCounter.state,
+            workflowsRevision: revCounter.workflows,
+            runsRevision: revCounter.runs,
+            stateChanged: false,
+            workflowsChanged: wfChanged,
+            runsChanged,
+            changed: wfChanged || runsChanged,
+          },
+        };
+      }
+      return { content: [{ type: "text", text: "ok" }], structuredContent: { ok: true } };
+    });
+
+    await page.evaluate(() => window.__mountStudio());
+    const frame = page.frameLocator("#studio-frame");
+
+    await frame.locator("#btn-view-workflow").click();
+    await frame.locator("#workflow-workspace").waitFor({ state: "visible" });
+
+    // 1. Single-node completed run on 6-node workflow must report 1/1 · 100%, not 1/6 · 100%
+    const progressText = frame.locator("#wf-run-progress-bar .wf-run-progress-text");
+    await progressText.waitFor({ state: "visible" });
+    const singleNodeText = (await progressText.textContent())?.trim() || "";
+    assert.match(singleNodeText, /1\/1/, `Expected 1/1 for node granularity, got: ${singleNodeText}`);
+    assert.match(singleNodeText, /100%/, `Expected 100% for completed node run, got: ${singleNodeText}`);
+
+    // 2. from_node run covering c_img -> c_pick (2 nodes) with 1 done must report 1/2 · 50%
+    currentRun = {
+      ...currentRun,
+      id: "wfrun_from_node_1",
+      granularity: "from_node",
+      startNodeId: "c_img",
+      status: "failed",
+      nodeStates: {
+        c_img: { status: "completed" },
+        c_pick: { status: "failed", error: "mock error" },
+      },
+    };
+    revCounter.workflows += 1;
+    revCounter.runs += 1;
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await frame.locator("#wf-run-progress-bar .wf-run-progress-text").getByText(/1\/2/).waitFor({ state: "visible", timeout: 5000 });
+    const fromNodeText = (await progressText.textContent())?.trim() || "";
+    assert.match(fromNodeText, /1\/2/, `Expected 1/2 for from_node granularity, got: ${fromNodeText}`);
+    assert.match(fromNodeText, /50%/, `Expected 50% for 1/2 from_node run, got: ${fromNodeText}`);
+
+    // Verify external workflowsChanged sync called flow_get_workflow with { id }, not { workflowId }
+    assert.ok(
+      getWorkflowCalls.some((c) => c && c.id === wf.id && !("workflowId" in c)),
+      `Expected flow_get_workflow({ id: "${wf.id}" }), got: ${JSON.stringify(getWorkflowCalls)}`
+    );
+
+    // 3. Switching to a 7-node preset with no runs must hide progress bar (never show 0/7 · 100%)
+    await frame.locator("#wf-selector").click();
+    await frame.locator('#wf-selector-menu [data-select-option="preset_first_last_frames"]').click();
+    await frame.locator("#wf-run-progress-bar").waitFor({ state: "detached", timeout: 5000 });
+    assert.equal(await frame.locator("#wf-run-progress-bar").count(), 0);
+
+    assert.deepEqual(errors, []);
+    await context.close();
+  });
 });

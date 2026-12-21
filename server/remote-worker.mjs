@@ -26,7 +26,19 @@ const HEALTH_TIMEOUT_MS = 10000;
 const CANCEL_TIMEOUT_MS = 8000;
 const SHUTDOWN_TIMEOUT_MS = 10000;
 const SUBMIT_TIMEOUT_MS = 300000;
-const ARTIFACT_TIMEOUT_MS = 300000;
+const ARTIFACT_IDLE_TIMEOUT_MS = 60000;
+const ARTIFACT_TOTAL_TIMEOUT_MS = 1800000;
+const ARTIFACT_MAX_RESUME_ATTEMPTS = 3;
+
+function computeFileSha256(filePath) {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash("sha256");
+    const stream = fs.createReadStream(filePath);
+    stream.on("data", (chunk) => hash.update(chunk));
+    stream.on("error", reject);
+    stream.on("end", () => resolve(hash.digest("hex").toLowerCase()));
+  });
+}
 
 export function isLoopbackHost(hostname = "") {
   const clean = String(hostname || "").trim().toLowerCase();
@@ -803,7 +815,7 @@ export class RemoteWorkerClient {
   _mapTransportError(err) {
     if (err instanceof FlowStoreError) return err;
     const safe = redactWorkerSecrets(err?.message || err || "Network error", this.token);
-    return new FlowStoreError("REMOTE_WORKER_ERROR", `Remote GPU Worker 连接失败：${safe}`);
+    return new FlowStoreError("REMOTE_WORKER_NETWORK_ERROR", `Remote GPU Worker 连接失败：${safe}`);
   }
 
   async _requestJson(method, pathnameAndQuery, { body = null, headers = {}, timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS, signal } = {}) {
@@ -927,7 +939,7 @@ export class RemoteWorkerClient {
           req.destroy();
           finishReject(
             new FlowStoreError(
-              "REMOTE_WORKER_ERROR",
+              "REMOTE_WORKER_TIMEOUT",
               `Remote GPU Worker 请求超时（${Math.round(timeoutMs / 1000)}s）`
             )
           );
@@ -1178,7 +1190,18 @@ export class RemoteWorkerClient {
     );
   }
 
-  async downloadArtifact(jobId, destPath, { kind = "primary", expectedSha256 = "", signal } = {}) {
+  async downloadArtifact(
+    jobId,
+    destPath,
+    {
+      kind = "primary",
+      expectedSha256 = "",
+      signal,
+      idleTimeoutMs = ARTIFACT_IDLE_TIMEOUT_MS,
+      totalTimeoutMs = ARTIFACT_TOTAL_TIMEOUT_MS,
+      maxResumeAttempts = ARTIFACT_MAX_RESUME_ATTEMPTS,
+    } = {}
+  ) {
     const query = kind && kind !== "primary" ? `?kind=${encodeURIComponent(kind)}` : "";
     const targetUrl = this._buildEndpointUrl(
       `/v1/jobs/${encodeURIComponent(String(jobId || ""))}/artifact${query}`
@@ -1191,184 +1214,275 @@ export class RemoteWorkerClient {
     fs.mkdirSync(path.dirname(absDest), { recursive: true });
     const tmpPath = `${absDest}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
 
+    const unlinkTmp = () => {
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch {
+        // ignore cleanup failure
+      }
+    };
+
+    const effectiveIdleMs = Math.max(50, Number(idleTimeoutMs) || ARTIFACT_IDLE_TIMEOUT_MS);
+    const effectiveTotalMs = Math.max(effectiveIdleMs, Number(totalTimeoutMs) || ARTIFACT_TOTAL_TIMEOUT_MS);
+    const maxAttempts = Math.max(0, Number.isFinite(Number(maxResumeAttempts)) ? Number(maxResumeAttempts) : ARTIFACT_MAX_RESUME_ATTEMPTS);
+    const deadline = Date.now() + effectiveTotalMs;
     const proxy = this.proxyUrl ? parseProxyUrl(this.proxyUrl) : null;
-    const agent = proxy ? createProxyAgent(proxy, targetUrl, signal) : undefined;
     const transport = targetUrl.protocol === "https:" ? https : http;
 
-    const reqHeaders = {};
-    if (this.token) {
-      reqHeaders.Authorization = `Bearer ${this.token}`;
-    }
+    let observedHeaderSha = "";
+    let observedMimeType = "application/octet-stream";
 
-    return new Promise((resolve, reject) => {
-      let settled = false;
-      let timer = null;
-      let writeStream = null;
-      let req = null;
-
-      const unlinkTmp = () => {
-        try {
-          if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
-        } catch {
-          // ignore cleanup failure
+    const downloadOnce = (offset) =>
+      new Promise((resolve, reject) => {
+        if (signal?.aborted) {
+          reject(new FlowStoreError("CANCELLED", "下载已取消"));
+          return;
         }
-      };
-
-      const cleanup = () => {
-        if (timer) {
-          clearTimeout(timer);
-          timer = null;
+        const remainingTotalMs = deadline - Date.now();
+        if (remainingTotalMs <= 0) {
+          reject(
+            new FlowStoreError(
+              "REMOTE_WORKER_TIMEOUT",
+              `下载远程产物超过总时长上限（${Math.round(effectiveTotalMs / 1000)}s）`
+            )
+          );
+          return;
         }
-        signal?.removeEventListener("abort", onAbort);
-        agent?.destroy();
-      };
 
-      const finishResolve = (val) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        resolve(val);
-      };
-
-      const finishReject = (err) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        if (writeStream) {
-          try {
-            writeStream.destroy();
-          } catch {
-            // ignore
-          }
+        const agent = proxy ? createProxyAgent(proxy, targetUrl, signal) : undefined;
+        const reqHeaders = {};
+        if (this.token) {
+          reqHeaders.Authorization = `Bearer ${this.token}`;
         }
-        unlinkTmp();
-        reject(err);
-      };
+        if (offset > 0) {
+          reqHeaders.Range = `bytes=${offset}-`;
+        }
 
-      const onAbort = () => {
-        req?.destroy();
-        finishReject(new FlowStoreError("CANCELLED", "下载已取消"));
-      };
+        let settled = false;
+        let idleTimer = null;
+        let totalTimer = null;
+        let writeStream = null;
+        let req = null;
 
-      req = transport.request(
-        {
-          protocol: targetUrl.protocol,
-          hostname: unbracketHost(targetUrl.hostname),
-          port: targetUrl.port ? Number(targetUrl.port) : targetUrl.protocol === "https:" ? 443 : 80,
-          path: `${targetUrl.pathname}${targetUrl.search}`,
-          method: "GET",
-          headers: reqHeaders,
-          agent,
-        },
-        (res) => {
-          const status = res.statusCode || 0;
-          if (status >= 300 && status <= 399) {
-            res.resume();
-            finishReject(this._mapHttpError(status, ""));
-            return;
+        const clearTimers = () => {
+          if (idleTimer) {
+            clearTimeout(idleTimer);
+            idleTimer = null;
           }
-          if (status < 200 || status >= 400) {
-            const errChunks = [];
-            res.on("data", (c) => {
-              if (errChunks.reduce((acc, b) => acc + b.length, 0) < 65536) {
-                errChunks.push(c);
-              }
-            });
-            res.on("end", () => {
-              finishReject(this._mapHttpError(status, Buffer.concat(errChunks).toString("utf8")));
-            });
-            res.on("error", (err) => finishReject(this._mapTransportError(err)));
-            return;
+          if (totalTimer) {
+            clearTimeout(totalTimer);
+            totalTimer = null;
           }
+        };
 
-          const hash = crypto.createHash("sha256");
-          let bytes = 0;
-          let resEnded = false;
-          const mimeType = String(res.headers["content-type"] || "application/octet-stream")
-            .split(";")[0]
-            .trim();
-          const headerSha = String(res.headers["x-artifact-sha256"] || "").trim().toLowerCase();
-          const wantSha = String(expectedSha256 || headerSha || "").trim().toLowerCase();
+        const cleanup = () => {
+          clearTimers();
+          signal?.removeEventListener("abort", onAbort);
+          agent?.destroy();
+        };
 
-          writeStream = fs.createWriteStream(tmpPath);
-          writeStream.on("error", (err) => finishReject(this._mapTransportError(err)));
-          res.on("error", (err) => finishReject(this._mapTransportError(err)));
-          res.once("close", () => {
-            if (!resEnded && !settled) {
-              finishReject(
-                new FlowStoreError("REMOTE_WORKER_ERROR", "下载远程产物连接意外关闭")
-              );
+        const finishResolve = (val) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve(val);
+        };
+
+        const finishReject = (err, { resumable = false } = {}) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          if (writeStream) {
+            try {
+              writeStream.destroy();
+            } catch {
+              // ignore
             }
-          });
+          }
+          if (err && typeof err === "object") {
+            err._resumable = Boolean(resumable);
+          }
+          reject(err);
+        };
 
-          res.on("data", (chunk) => {
-            hash.update(chunk);
-            bytes += chunk.length;
-            if (!writeStream.write(chunk)) {
-              res.pause();
+        const resetIdleTimer = () => {
+          if (idleTimer) clearTimeout(idleTimer);
+          idleTimer = setTimeout(() => {
+            req?.destroy();
+            finishReject(
+              new FlowStoreError(
+                "REMOTE_WORKER_TIMEOUT",
+                `下载远程产物空闲超时（${Math.round(effectiveIdleMs / 1000)}s 无新数据）`
+              ),
+              { resumable: true }
+            );
+          }, effectiveIdleMs);
+          if (typeof idleTimer.unref === "function") idleTimer.unref();
+        };
+
+        totalTimer = setTimeout(() => {
+          req?.destroy();
+          finishReject(
+            new FlowStoreError(
+              "REMOTE_WORKER_TIMEOUT",
+              `下载远程产物超过总时长上限（${Math.round(effectiveTotalMs / 1000)}s）`
+            ),
+            { resumable: false }
+          );
+        }, remainingTotalMs);
+        if (typeof totalTimer.unref === "function") totalTimer.unref();
+
+        const onAbort = () => {
+          req?.destroy();
+          finishReject(new FlowStoreError("CANCELLED", "下载已取消"), { resumable: false });
+        };
+
+        req = transport.request(
+          {
+            protocol: targetUrl.protocol,
+            hostname: unbracketHost(targetUrl.hostname),
+            port: targetUrl.port ? Number(targetUrl.port) : targetUrl.protocol === "https:" ? 443 : 80,
+            path: `${targetUrl.pathname}${targetUrl.search}`,
+            method: "GET",
+            headers: reqHeaders,
+            agent,
+          },
+          (res) => {
+            const status = res.statusCode || 0;
+            if (status >= 300 && status <= 399) {
+              res.resume();
+              finishReject(this._mapHttpError(status, ""), { resumable: false });
+              return;
             }
-          });
-          writeStream.on("drain", () => {
-            res.resume();
-          });
-
-          res.on("end", () => {
-            resEnded = true;
-            if (res.complete === false) {
+            if (status === 416 && offset > 0) {
+              res.resume();
+              unlinkTmp();
               finishReject(
-                new FlowStoreError("REMOTE_WORKER_ERROR", "下载远程产物连接意外中断")
+                new FlowStoreError("REMOTE_WORKER_ERROR", "Range 续传偏移无效，将重新下载"),
+                { resumable: true }
               );
               return;
             }
-            writeStream.end(() => {
-              if (settled) {
-                unlinkTmp();
-                return;
-              }
-              const actualSha = hash.digest("hex").toLowerCase();
-              if (wantSha && actualSha !== wantSha) {
+            if (status < 200 || status >= 400) {
+              const errChunks = [];
+              res.on("data", (c) => {
+                resetIdleTimer();
+                if (errChunks.reduce((acc, b) => acc + b.length, 0) < 65536) {
+                  errChunks.push(c);
+                }
+              });
+              res.on("end", () => {
+                finishReject(this._mapHttpError(status, Buffer.concat(errChunks).toString("utf8")), {
+                  resumable: false,
+                });
+              });
+              res.on("error", (err) => finishReject(this._mapTransportError(err), { resumable: true }));
+              return;
+            }
+
+            let resEnded = false;
+            const mimeType = String(res.headers["content-type"] || "application/octet-stream")
+              .split(";")[0]
+              .trim();
+            if (mimeType) observedMimeType = mimeType;
+            const headerSha = String(res.headers["x-artifact-sha256"] || "").trim().toLowerCase();
+            if (headerSha) observedHeaderSha = headerSha;
+
+            const isAppend = status === 206 && offset > 0;
+            writeStream = fs.createWriteStream(tmpPath, { flags: isAppend ? "a" : "w" });
+            writeStream.on("error", (err) =>
+              finishReject(this._mapTransportError(err), { resumable: false })
+            );
+            res.on("error", (err) => finishReject(this._mapTransportError(err), { resumable: true }));
+            res.once("close", () => {
+              if (!resEnded && !settled) {
                 finishReject(
-                  new FlowStoreError(
-                    "REMOTE_ARTIFACT_CORRUPTED",
-                    `远程产物 SHA-256 校验失败（期望 ${wantSha.slice(0, 12)}…，实际 ${actualSha.slice(0, 12)}…）`
-                  )
+                  new FlowStoreError("REMOTE_WORKER_NETWORK_ERROR", "下载远程产物连接意外关闭"),
+                  { resumable: true }
+                );
+              }
+            });
+
+            resetIdleTimer();
+            res.on("data", (chunk) => {
+              resetIdleTimer();
+              if (!writeStream.write(chunk)) {
+                res.pause();
+              }
+            });
+            writeStream.on("drain", () => {
+              res.resume();
+            });
+
+            res.on("end", () => {
+              resEnded = true;
+              if (res.complete === false) {
+                finishReject(
+                  new FlowStoreError("REMOTE_WORKER_NETWORK_ERROR", "下载远程产物连接意外中断"),
+                  { resumable: true }
                 );
                 return;
               }
-              try {
-                fs.renameSync(tmpPath, absDest);
-              } catch (err) {
-                finishReject(this._mapTransportError(err));
-                return;
-              }
-              finishResolve({
-                path: absDest,
-                bytes,
-                sha256: actualSha,
-                mimeType,
+              writeStream.end(() => {
+                if (settled) return;
+                finishResolve({ mimeType: observedMimeType, headerSha: observedHeaderSha });
               });
             });
-          });
-        }
-      );
-
-      timer = setTimeout(() => {
-        req.destroy();
-        finishReject(
-          new FlowStoreError(
-            "REMOTE_WORKER_ERROR",
-            `下载远程产物超时（${Math.round(ARTIFACT_TIMEOUT_MS / 1000)}s）`
-          )
+          }
         );
-      }, ARTIFACT_TIMEOUT_MS);
-      if (typeof timer.unref === "function") {
-        timer.unref();
+
+        resetIdleTimer();
+        signal?.addEventListener("abort", onAbort, { once: true });
+        req.on("error", (err) => finishReject(this._mapTransportError(err), { resumable: true }));
+        req.end();
+      });
+
+    try {
+      for (let attempt = 0; attempt <= maxAttempts; attempt += 1) {
+        let offset = 0;
+        if (attempt > 0 && fs.existsSync(tmpPath)) {
+          try {
+            offset = fs.statSync(tmpPath).size;
+          } catch {
+            offset = 0;
+          }
+        }
+        try {
+          await downloadOnce(offset);
+          break;
+        } catch (err) {
+          const canResume =
+            Boolean(err?._resumable) &&
+            !signal?.aborted &&
+            attempt < maxAttempts &&
+            Date.now() < deadline;
+          if (!canResume) {
+            throw err;
+          }
+          await abortableSleep(Math.min(500 * (attempt + 1), 1500), signal);
+        }
       }
 
-      signal?.addEventListener("abort", onAbort, { once: true });
-      req.on("error", (err) => finishReject(this._mapTransportError(err)));
-      req.end();
-    });
+      const actualSha = await computeFileSha256(tmpPath);
+      const wantSha = String(expectedSha256 || observedHeaderSha || "").trim().toLowerCase();
+      if (wantSha && actualSha !== wantSha) {
+        throw new FlowStoreError(
+          "REMOTE_ARTIFACT_CORRUPTED",
+          `远程产物 SHA-256 校验失败（期望 ${wantSha.slice(0, 12)}…，实际 ${actualSha.slice(0, 12)}…）`
+        );
+      }
+      const bytes = fs.statSync(tmpPath).size;
+      fs.renameSync(tmpPath, absDest);
+      return {
+        path: absDest,
+        bytes,
+        sha256: actualSha,
+        mimeType: observedMimeType,
+      };
+    } catch (err) {
+      unlinkTmp();
+      throw err;
+    }
   }
 
   async pollJobUntilDone(
@@ -1403,7 +1517,9 @@ export class RemoteWorkerClient {
         }
         if (
           err instanceof FlowStoreError &&
-          err.code === "REMOTE_WORKER_ERROR" &&
+          (err.code === "REMOTE_WORKER_ERROR" ||
+            err.code === "REMOTE_WORKER_TIMEOUT" ||
+            err.code === "REMOTE_WORKER_NETWORK_ERROR") &&
           consecutivePollErrors < 3 &&
           !signal?.aborted &&
           Date.now() < deadline

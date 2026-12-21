@@ -224,6 +224,9 @@ export const App: React.FC = () => {
   const [state, setState] = React.useState<StudioState>(DEFAULT_STUDIO_STATE);
   const [activeView, setActiveView] = React.useState<StudioView>("gallery");
   const [activeFilter, setActiveFilter] = React.useState<FilterView>("all");
+  const [hideFailedJobs, setHideFailedJobs] = React.useState(false);
+  const [hideWorkflowSteps, setHideWorkflowSteps] = React.useState(false);
+  const [busyClearFailed, setBusyClearFailed] = React.useState(false);
   const [isNarrow, setIsNarrow] = React.useState<boolean>(() =>
     typeof window !== "undefined" ? window.innerWidth < 768 : false
   );
@@ -342,6 +345,7 @@ export const App: React.FC = () => {
   isWorkflowDirtyRef.current = isWorkflowDirty;
   const activeWorkflowRunRef = React.useRef(activeWorkflowRun);
   activeWorkflowRunRef.current = activeWorkflowRun;
+  const latestRunReqIdRef = React.useRef(0);
 
   const previewCacheRef = React.useRef(previewCache);
   previewCacheRef.current = previewCache;
@@ -514,10 +518,17 @@ export const App: React.FC = () => {
   );
 
   const loadLatestRunForWorkflow = React.useCallback(async (workflowId: string) => {
+    const reqId = ++latestRunReqIdRef.current;
     const app = appRef.current;
     if (!app || !workflowId) {
       setActiveWorkflowRun(null);
       return;
+    }
+    if (
+      activeWorkflowRunRef.current?.workflowId &&
+      activeWorkflowRunRef.current.workflowId !== workflowId
+    ) {
+      setActiveWorkflowRun(null);
     }
     try {
       const res = await callServerTool<{ runs?: WorkflowRun[] }>(
@@ -525,6 +536,10 @@ export const App: React.FC = () => {
         "list_workflow_runs",
         { workflowId, limit: 1 }
       );
+      if (reqId !== latestRunReqIdRef.current) return;
+      if (activeWorkflowRef.current?.id && activeWorkflowRef.current.id !== workflowId) {
+        return;
+      }
       if (res.ok && Array.isArray(res.data?.runs) && res.data.runs.length > 0) {
         setActiveWorkflowRun(res.data.runs[0]);
       } else {
@@ -854,16 +869,35 @@ export const App: React.FC = () => {
     [state.jobs, state.account?.activeProjectId, state.account?.projects]
   );
 
-  // Prune selectedMediaMap whenever projectJobs or activeFilter change (SPEC §6.4)
+  const failedOrCancelledJobs = React.useMemo(
+    () => projectJobs.filter((j) => j.status === "failed" || j.status === "cancelled"),
+    [projectJobs]
+  );
+
+  const galleryVisibleJobs = React.useMemo(
+    () =>
+      projectJobs.filter((job) => {
+        if (hideFailedJobs && (job.status === "failed" || job.status === "cancelled")) {
+          return false;
+        }
+        if (hideWorkflowSteps && job.workflowId && !job.workflowFinalOutput) {
+          return false;
+        }
+        return true;
+      }),
+    [projectJobs, hideFailedJobs, hideWorkflowSteps]
+  );
+
+  // Prune selectedMediaMap whenever galleryVisibleJobs or activeFilter change (SPEC §6.4)
   React.useEffect(() => {
     setSelectedMediaMap((prev) =>
-      pruneSelectedMediaMap(prev, projectJobs, activeFilter)
+      pruneSelectedMediaMap(prev, galleryVisibleJobs, activeFilter)
     );
-  }, [projectJobs, activeFilter]);
+  }, [galleryVisibleJobs, activeFilter]);
 
   const counts = React.useMemo(
-    () => computeFilterCounts(projectJobs),
-    [projectJobs]
+    () => computeFilterCounts(galleryVisibleJobs),
+    [galleryVisibleJobs]
   );
 
   const activeAlert = React.useMemo(
@@ -1405,6 +1439,39 @@ export const App: React.FC = () => {
     },
     [applyIncomingState, refreshState, setBanner]
   );
+
+  const handleClearFailedJobs = React.useCallback(async () => {
+    const app = appRef.current;
+    if (!app || busyClearFailed) return;
+    const targets = failedOrCancelledJobs;
+    if (targets.length === 0) return;
+    setBusyClearFailed(true);
+    let removed = 0;
+    try {
+      for (const job of targets) {
+        const res = await callServerTool<{ state?: Record<string, unknown> }>(app, "delete_job", {
+          jobId: job.id,
+          deleteFiles: true,
+          deleteRemote: false,
+        });
+        if (res.ok) removed += 1;
+      }
+      await refreshState({ silent: true });
+      setBanner(
+        language === "en"
+          ? `Cleared ${removed} failed/cancelled job record(s).`
+          : `已清理 ${removed} 条失败/已取消任务记录。`,
+        "ok"
+      );
+    } catch (err) {
+      setBanner(
+        `清理失败：${err instanceof Error ? err.message : String(err)}`,
+        "err"
+      );
+    } finally {
+      setBusyClearFailed(false);
+    }
+  }, [busyClearFailed, failedOrCancelledJobs, language, refreshState, setBanner]);
 
   const handleRetryJob = React.useCallback(
     async (jobId: string) => {
@@ -2796,8 +2863,8 @@ export const App: React.FC = () => {
   }, [applyIncomingState, dirBrowser, setBanner]);
 
   const navSequence = React.useMemo(
-    () => getGalleryMediaSequence(projectJobs, activeFilter),
-    [projectJobs, activeFilter]
+    () => getGalleryMediaSequence(galleryVisibleJobs, activeFilter),
+    [galleryVisibleJobs, activeFilter]
   );
 
   const lightboxJob = React.useMemo(() => {
@@ -2838,6 +2905,14 @@ export const App: React.FC = () => {
         );
         if (!res.ok || !res.data?.run) return;
         const nextRun = res.data.run;
+        if (
+          nextRun.workflowId &&
+          activeWorkflowRef.current?.id &&
+          nextRun.workflowId !== activeWorkflowRef.current.id
+        ) {
+          stopWorkflowPolling();
+          return;
+        }
         setActiveWorkflowRun(nextRun);
         if (nextRun.status !== "queued" && nextRun.status !== "running") {
           stopWorkflowPolling();
@@ -2941,7 +3016,7 @@ export const App: React.FC = () => {
             const wfRes = await callServerTool<{ workflow?: WorkflowDefinition }>(
               app,
               "flow_get_workflow",
-              { workflowId: curWf.id }
+              { id: curWf.id }
             ).catch(() => null);
             if (!disposed && wfRes?.ok && wfRes.data?.workflow) {
               setActiveWorkflow(wfRes.data.workflow);
@@ -3840,17 +3915,36 @@ export const App: React.FC = () => {
                   value={{ onSendToCanvas: handleSendToCanvas }}
                 >
                   <MainStage
-                    jobs={projectJobs}
+                    jobs={galleryVisibleJobs}
                     focusJobId={state.focusJobId}
                     activeFilter={activeFilter}
                     counts={counts}
                     previewCache={previewCache}
                     multiSelectMode={multiSelectMode}
+                    hideFailedJobs={hideFailedJobs}
+                    hideWorkflowSteps={hideWorkflowSteps}
+                    failedOrCancelledCount={failedOrCancelledJobs.length}
+                    busyClearFailed={busyClearFailed}
                     selectedMediaMap={selectedMediaMap}
                     busyBatchAction={busyBatchAction}
                     deletingMediaMap={deletingMediaMap}
                     retryingJobIds={retryingJobIds}
                     onSelectFilter={handleSelectFilter}
+                    onToggleHideFailed={() => setHideFailedJobs((v) => !v)}
+                    onToggleHideWorkflowSteps={() => setHideWorkflowSteps((v) => !v)}
+                    onClearFailedJobs={() => {
+                      const n = failedOrCancelledJobs.length;
+                      if (n === 0) return;
+                      setConfirmModal({
+                        title: language === "en" ? "Clear failed jobs" : "清理失败/已取消记录",
+                        message:
+                          language === "en"
+                            ? `Remove ${n} failed/cancelled job record(s) from this project?`
+                            : `确定要清理当前项目下 ${n} 条失败或已取消的任务记录吗？`,
+                        confirmText: language === "en" ? `Clear (${n})` : `确认清理 (${n})`,
+                        onConfirm: () => handleClearFailedJobs(),
+                      });
+                    }}
                     onToggleMultiselect={() => {
                       setMultiSelectMode((prev) => {
                         const next = !prev;
@@ -3859,7 +3953,7 @@ export const App: React.FC = () => {
                       });
                     }}
                     onSelectAllMedia={() => {
-                      const seq = getGalleryMediaSequence(projectJobs, activeFilter);
+                      const seq = getGalleryMediaSequence(galleryVisibleJobs, activeFilter);
                       const next = new Map<string, SelectedMediaItem>();
                       for (const item of seq) {
                         next.set(item.path, { path: item.path, jobId: item.jobId });

@@ -398,7 +398,7 @@ export function getDefaultNodeConfig(type: WorkflowNodeType): WorkflowNodeConfig
     case "video_upscale":
       return {
         scale: 2,
-        targetFps: "60",
+        targetFps: "keep",
         denoise: 0.3,
       };
     case "video_input":

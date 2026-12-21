@@ -19,11 +19,18 @@ export interface MainStageProps {
   counts: { all: number; image: number; video: number; queue: number };
   previewCache: Record<string, MediaPreviewEntry>;
   multiSelectMode: boolean;
+  hideFailedJobs?: boolean;
+  hideWorkflowSteps?: boolean;
+  failedOrCancelledCount?: number;
+  busyClearFailed?: boolean;
   selectedMediaMap: Map<string, SelectedMediaItem>;
   busyBatchAction: BatchActionKind;
   deletingMediaMap: Record<string, "local" | "remote">;
   retryingJobIds: Record<string, boolean>;
   onSelectFilter: (filter: FilterView) => void;
+  onToggleHideFailed?: () => void;
+  onToggleHideWorkflowSteps?: () => void;
+  onClearFailedJobs?: () => void;
   onToggleMultiselect: () => void;
   onSelectAllMedia: () => void;
   onClearSelectedMedia: () => void;
@@ -50,11 +57,18 @@ export const MainStage: React.FC<MainStageProps> = ({
   counts,
   previewCache,
   multiSelectMode,
+  hideFailedJobs = false,
+  hideWorkflowSteps = false,
+  failedOrCancelledCount = 0,
+  busyClearFailed = false,
   selectedMediaMap,
   busyBatchAction,
   deletingMediaMap,
   retryingJobIds,
   onSelectFilter,
+  onToggleHideFailed,
+  onToggleHideWorkflowSteps,
+  onClearFailedJobs,
   onToggleMultiselect,
   onSelectAllMedia,
   onClearSelectedMedia,
@@ -156,7 +170,7 @@ export const MainStage: React.FC<MainStageProps> = ({
           </h2>
 
           {activeFilter !== "queue" ? (
-            <div className="row" style={{ gap: 6 }}>
+            <div className="row" style={{ gap: 6, flexWrap: "wrap", justifyContent: "flex-end" }}>
               {multiSelectMode ? (
                 <>
                   <span className="muted-text tabular-nums" role="status" aria-live="polite">
@@ -213,14 +227,51 @@ export const MainStage: React.FC<MainStageProps> = ({
                   </button>
                 </>
               ) : (
-                <button
-                  className="btn btn-xs btn-tinted"
-                  id="btn-toggle-multiselect"
-                  type="button"
-                  onClick={onToggleMultiselect}
-                >
-                  {t("multiSelect")}
-                </button>
+                <>
+                  {onToggleHideFailed ? (
+                    <button
+                      className={hideFailedJobs ? "btn btn-xs btn-tinted" : "btn btn-xs"}
+                      id="btn-filter-hide-failed"
+                      type="button"
+                      aria-pressed={hideFailedJobs}
+                      onClick={onToggleHideFailed}
+                    >
+                      {t("hideFailedJobs")}
+                    </button>
+                  ) : null}
+                  {onToggleHideWorkflowSteps ? (
+                    <button
+                      className={hideWorkflowSteps ? "btn btn-xs btn-tinted" : "btn btn-xs"}
+                      id="btn-filter-hide-wf-steps"
+                      type="button"
+                      aria-pressed={hideWorkflowSteps}
+                      onClick={onToggleHideWorkflowSteps}
+                    >
+                      {t("hideWorkflowSteps")}
+                    </button>
+                  ) : null}
+                  {onClearFailedJobs && failedOrCancelledCount > 0 ? (
+                    <button
+                      className="btn btn-xs btn-danger"
+                      id="btn-clear-failed-jobs"
+                      type="button"
+                      disabled={busyClearFailed}
+                      onClick={onClearFailedJobs}
+                    >
+                      {busyClearFailed
+                        ? t("clearingFailedJobs")
+                        : t("clearFailedJobs", { n: failedOrCancelledCount })}
+                    </button>
+                  ) : null}
+                  <button
+                    className="btn btn-xs btn-tinted"
+                    id="btn-toggle-multiselect"
+                    type="button"
+                    onClick={onToggleMultiselect}
+                  >
+                    {t("multiSelect")}
+                  </button>
+                </>
               )}
             </div>
           ) : null}

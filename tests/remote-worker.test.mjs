@@ -779,3 +779,104 @@ test("RemoteWorkerClient.pollJobUntilDone tolerates transient GET poll errors wh
   );
   assert.equal(getCalls, 4, "Must fail after >3 consecutive getJob poll errors");
 });
+
+test("RemoteWorkerClient maps request timeout to REMOTE_WORKER_TIMEOUT and transport failures to REMOTE_WORKER_NETWORK_ERROR", async (t) => {
+  // 1. Timeout -> REMOTE_WORKER_TIMEOUT
+  const slowWorker = await startHttpServer((_req, _res) => {
+    // intentionally hang without responding
+  });
+  t.after(() => slowWorker.close());
+
+  const slowClient = new RemoteWorkerClient({ url: slowWorker.url, token: "t_timeout" });
+  await assert.rejects(
+    () => slowClient._requestJson("GET", "/v1/health", { timeoutMs: 80 }),
+    (err) => err instanceof FlowStoreError && err.code === "REMOTE_WORKER_TIMEOUT"
+  );
+
+  // 2. Closed port / refused connection -> REMOTE_WORKER_NETWORK_ERROR
+  const closedWorker = await startHttpServer((_req, res) => {
+    res.writeHead(200);
+    res.end("{}");
+  });
+  const deadUrl = closedWorker.url;
+  await closedWorker.close();
+
+  const deadClient = new RemoteWorkerClient({ url: deadUrl, token: "t_net" });
+  await assert.rejects(
+    () => deadClient.healthCheck(),
+    (err) => err instanceof FlowStoreError && err.code === "REMOTE_WORKER_NETWORK_ERROR"
+  );
+});
+
+test("RemoteWorkerClient.downloadArtifact resumes via HTTP Range after mid-stream drop and resets idle timer on data chunks", async (t) => {
+  const dir = makeTempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const payload = Buffer.concat([
+    Buffer.alloc(32 * 1024, 0x61),
+    Buffer.alloc(32 * 1024, 0x62),
+  ]);
+  const expectedSha = crypto.createHash("sha256").update(payload).digest("hex");
+  const seenRanges = [];
+  let attemptCount = 0;
+
+  const worker = await startHttpServer((req, res) => {
+    attemptCount += 1;
+    const range = req.headers.range || "";
+    seenRanges.push(range);
+
+    if (attemptCount === 1) {
+      // First attempt: send half payload then abruptly drop connection
+      res.writeHead(200, {
+        "Content-Type": "video/mp4",
+        "Content-Length": String(payload.length),
+        "X-Artifact-Sha256": expectedSha,
+      });
+      res.write(payload.subarray(0, 32 * 1024));
+      setTimeout(() => req.socket.destroy(), 30);
+      return;
+    }
+
+    // Second attempt: honor Range header and stream remaining bytes slowly (resetting idleTimer)
+    const m = /^bytes=(\d+)-$/.exec(range);
+    const start = m ? Number(m[1]) : 0;
+    const rest = payload.subarray(start);
+    res.writeHead(206, {
+      "Content-Type": "video/mp4",
+      "Content-Length": String(rest.length),
+      "Content-Range": `bytes ${start}-${payload.length - 1}/${payload.length}`,
+      "X-Artifact-Sha256": expectedSha,
+    });
+    // Send in 4 chunks spaced 60ms apart (total 240ms > idleTimeoutMs=150ms, must NOT time out!)
+    const chunkSize = Math.ceil(rest.length / 4);
+    let idx = 0;
+    const sendNext = () => {
+      const slice = rest.subarray(idx, idx + chunkSize);
+      if (slice.length === 0) {
+        res.end();
+        return;
+      }
+      res.write(slice);
+      idx += slice.length;
+      setTimeout(sendNext, 60);
+    };
+    sendNext();
+  });
+  t.after(() => worker.close());
+
+  const client = new RemoteWorkerClient({ url: worker.url, token: "t_range" });
+  const dest = path.join(dir, "resumed.mp4");
+  const result = await client.downloadArtifact("job_range_1", dest, {
+    expectedSha256: expectedSha,
+    idleTimeoutMs: 150,
+    totalTimeoutMs: 5000,
+    maxResumeAttempts: 3,
+  });
+
+  assert.equal(attemptCount, 2, "Should resume once via HTTP Range");
+  assert.equal(seenRanges[0], "");
+  assert.equal(seenRanges[1], `bytes=${32 * 1024}-`);
+  assert.equal(result.bytes, payload.length);
+  assert.equal(result.sha256, expectedSha);
+  assert.deepEqual(fs.readFileSync(dest), payload);
+});

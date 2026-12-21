@@ -13,7 +13,7 @@ export const VideoUpscaleNode: React.FC<NodeProps<RfWorkflowNode>> = ({ id, data
   const runtime = useWorkflowRuntime();
   const cfg = (data?.config || {}) as Partial<VideoUpscaleNodeConfig>;
   const scale: 2 | 4 = cfg.scale === 4 ? 4 : 2;
-  const targetFps: "keep" | "60" = cfg.targetFps === "keep" ? "keep" : "60";
+  const targetFps: "keep" | "60" = cfg.targetFps === "60" ? "60" : "keep";
   const denoise = Math.max(0, Math.min(1, Number(cfg.denoise ?? 0.3)));
 
   const nodeState = runtime.activeRun?.nodeStates?.[id];
@@ -55,6 +55,11 @@ export const VideoUpscaleNode: React.FC<NodeProps<RfWorkflowNode>> = ({ id, data
               </button>
             ))}
           </div>
+          {targetFps === "60" ? (
+            <div className="wf-mini-label" style={{ color: "var(--warn, #d97706)", marginTop: 4 }}>
+              {t("wfUpscaleFps60Warn")}
+            </div>
+          ) : null}
         </div>
 
         <div className="wf-field">
@@ -79,6 +84,11 @@ export const VideoUpscaleNode: React.FC<NodeProps<RfWorkflowNode>> = ({ id, data
               </button>
             ))}
           </div>
+          {targetFps === "60" ? (
+            <div className="wf-mini-label" style={{ color: "var(--warn, #d97706)", marginTop: 4 }}>
+              {t("wfUpscaleFps60Warn")}
+            </div>
+          ) : null}
         </div>
 
         <div className="wf-field">
