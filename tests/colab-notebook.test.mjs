@@ -160,10 +160,11 @@ test("colab/google_flow_worker.ipynb implements all 6 taskTypes, profiles (Phase
       codeText.includes("_resize_crop_to_fill") &&
       codeText.includes("_extract_pose_video") &&
       codeText.includes("_extract_face_video") &&
+      codeText.includes("_to_pil_rgb") &&
       codeText.includes("_append_with_overlap_blend") &&
       codeText.includes("prev_segment_conditioning_frames") &&
       codeText.includes('params.get("prompt")'),
-    "Wan 2.2 motion_transfer must support adaptive crop-to-fill aspect ratio, pose/face preprocessing, cross-segment overlap blending, and custom prompt passthrough"
+    "Wan 2.2 motion_transfer must support adaptive crop-to-fill aspect ratio, pose/face preprocessing, float32->PIL normalization, cross-segment overlap blending, and custom prompt passthrough"
   );
   assert.equal(
     codeText.includes("use_stream=True"),
