@@ -40,10 +40,21 @@ test("colab/google_flow_worker.ipynb is valid nbformat 4 JSON and all Python cod
     "print(f'AST_OK:{len(cells)}')",
   ].join("\n");
 
-  const stdout = execFileSync("python3", ["-c", checkScript], {
-    input: JSON.stringify(pySources),
-    encoding: "utf8",
-  });
+  let stdout = "";
+  let lastErr = null;
+  for (const pyBin of ["python3", "python"]) {
+    try {
+      stdout = execFileSync(pyBin, ["-c", checkScript], {
+        input: JSON.stringify(pySources),
+        encoding: "utf8",
+      });
+      lastErr = null;
+      break;
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  if (lastErr) throw lastErr;
   assert.match(stdout.trim(), /^AST_OK:\d+$/);
 });
 
@@ -165,6 +176,20 @@ test("colab/google_flow_worker.ipynb implements all 6 taskTypes, profiles (Phase
       codeText.includes("prev_segment_conditioning_frames") &&
       codeText.includes('params.get("prompt")'),
     "Wan 2.2 motion_transfer must support adaptive crop-to-fill aspect ratio, pose/face preprocessing, float32->PIL normalization, cross-segment overlap blending, and custom prompt passthrough"
+  );
+  assert.ok(
+    codeText.includes("lbpcascade_animeface.xml") &&
+      codeText.includes("hand_and_face") &&
+      codeText.includes("[PREPROCESS_QUALITY_GATE]") &&
+      codeText.includes("minFaceHitRatio") &&
+      codeText.includes("allowLowQualityFallback"),
+    "motion_transfer must support anime face detection, hand_and_face pose extraction, and PREPROCESS_QUALITY_GATE fail-fast before loading Wan 2.2 14B"
+  );
+  const preprocessCallIdx = codeText.indexOf("all_face_frames, face_stats = _extract_face_video(");
+  const wanLoadCallIdx = codeText.indexOf("use_fp8_quant = _can_use_torchao_fp8()");
+  assert.ok(
+    preprocessCallIdx > 0 && wanLoadCallIdx > preprocessCallIdx,
+    "pose/face preprocessing and quality gate must execute BEFORE loading Wan 2.2 14B weights"
   );
   assert.equal(
     codeText.includes("use_stream=True"),
