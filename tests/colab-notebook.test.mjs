@@ -101,6 +101,26 @@ test("colab/google_flow_worker.ipynb implements all 6 taskTypes, profiles (Phase
     codeText.includes("enable_sequential_cpu_offload"),
     "motion_transfer must support enable_sequential_cpu_offload for L4 22GB VRAM"
   );
+  assert.ok(
+    codeText.includes("MAX_SESSION_MINUTES = 180") && codeText.includes("busy_grace_sec"),
+    "Watchdog must default MAX_SESSION_MINUTES to 180 and defer unassign while jobs are busy"
+  );
+  assert.ok(
+    codeText.includes("ENV_DEP_MANIFEST") && codeText.includes("dep_hash"),
+    "EnvCache key must hash the full dependency manifest"
+  );
+  assert.ok(
+    codeText.includes('offload_type="block_level"') && codeText.includes("use_stream=True"),
+    "Wan 2.2 L4 path must prefer block_level group_offload with CUDA stream prefetch"
+  );
+  assert.ok(
+    codeText.includes("motion_segments") && codeText.includes("_load_cached_seg_frames"),
+    "Wan 2.2 chunked inference must persist and reuse per-segment checkpoints"
+  );
+  assert.ok(
+    codeText.includes("总进度"),
+    "Wan 2.2 progress callback must emit overall progress alongside seg/step"
+  );
 
   // Constant-time auth & strong random token
   assert.ok(codeText.includes("hmac.compare_digest"), "Must verify Bearer token with hmac.compare_digest");

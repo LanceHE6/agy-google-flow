@@ -333,6 +333,11 @@ export const WorkflowToolbar: React.FC<WorkflowToolbarProps> = ({
         status: ns?.status || ("pending" as WorkflowNodeRunStatus),
         cached: Boolean(ns?.cached),
         error: ns?.error || "",
+        progressPercent:
+          typeof ns?.progressPercent === "number" && Number.isFinite(ns.progressPercent)
+            ? Math.max(0, Math.min(100, Math.round(ns.progressPercent)))
+            : null,
+        progressMessage: typeof ns?.progressMessage === "string" ? ns.progressMessage.trim() : "",
       };
     });
 
@@ -389,7 +394,9 @@ export const WorkflowToolbar: React.FC<WorkflowToolbarProps> = ({
           r.status === "waiting_worker"
       ) || null;
     const failedRow = scopedRows.find((r) => r.status === "failed") || null;
-    let percent = total > 0 ? Math.round((doneCount / total) * 100) : 0;
+    const runningFraction =
+      runningRow && runningRow.progressPercent !== null ? runningRow.progressPercent / 100 : 0;
+    let percent = total > 0 ? Math.round(((doneCount + runningFraction) / total) * 100) : 0;
     if (activeRun.status === "running" && percent === 0 && total > 0) {
       percent = 8;
     }
@@ -834,8 +841,16 @@ export const WorkflowToolbar: React.FC<WorkflowToolbarProps> = ({
               {runProgress.percent}%
             </span>
             {runProgress.runningRow ? (
-              <span className="wf-run-progress-current">
+              <span
+                className="wf-run-progress-current"
+                title={runProgress.runningRow.progressMessage || runProgress.runningRow.title}
+              >
                 {t("wfRunCurrentNode", { name: runProgress.runningRow.title })}
+                {runProgress.runningRow.progressMessage
+                  ? ` · ${runProgress.runningRow.progressMessage}`
+                  : runProgress.runningRow.progressPercent !== null
+                    ? ` (${runProgress.runningRow.progressPercent}%)`
+                    : ""}
               </span>
             ) : runProgress.waitingRow ? (
               <span className="wf-run-progress-current is-warn">
@@ -905,12 +920,24 @@ export const WorkflowToolbar: React.FC<WorkflowToolbarProps> = ({
                       )}
                     </span>
                     <span className="wf-run-node-title">{row.title}</span>
+                    {row.status === "running" && row.progressMessage ? (
+                      <span
+                        className="wf-run-progress-current"
+                        title={row.progressMessage}
+                      >
+                        {row.progressMessage}
+                      </span>
+                    ) : null}
                     {row.error ? (
                       <span className="wf-run-node-err" title={row.error}>
                         {row.error}
                       </span>
                     ) : null}
-                    <span className={cn("badge", meta.cls)}>{meta.label}</span>
+                    <span className={cn("badge", meta.cls)}>
+                      {row.status === "running" && row.progressPercent !== null
+                        ? `${row.progressPercent}%`
+                        : meta.label}
+                    </span>
                   </button>
                 );
               })}

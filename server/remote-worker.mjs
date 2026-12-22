@@ -1487,11 +1487,19 @@ export class RemoteWorkerClient {
 
   async pollJobUntilDone(
     jobId,
-    { signal, onProgress, pollIntervalMs = 2000, maxWaitMs = 3600000 } = {}
+    {
+      signal,
+      onProgress,
+      pollIntervalMs = 2000,
+      maxWaitMs = 7200000,
+      maxNetworkRetries = 12,
+    } = {}
   ) {
-    const deadline = Date.now() + Math.max(1000, Number(maxWaitMs || 3600000));
+    const deadline = Date.now() + Math.max(1000, Number(maxWaitMs || 7200000));
     const interval = Math.max(50, Number(pollIntervalMs || 2000));
-    let consecutivePollErrors = 0;
+    const netRetryLimit = Math.max(3, Number(maxNetworkRetries || 12));
+    let consecutiveHttpErrors = 0;
+    let consecutiveNetworkErrors = 0;
 
     while (true) {
       if (signal?.aborted) {
@@ -1502,7 +1510,8 @@ export class RemoteWorkerClient {
       let data;
       try {
         data = await this.getJob(jobId, { signal });
-        consecutivePollErrors = 0;
+        consecutiveHttpErrors = 0;
+        consecutiveNetworkErrors = 0;
       } catch (err) {
         if (err instanceof FlowStoreError && err.code === "CANCELLED") {
           await this.cancelJob(jobId).catch(() => {});
@@ -1515,18 +1524,24 @@ export class RemoteWorkerClient {
         ) {
           throw err;
         }
-        if (
+        const isNetworkTransient =
           err instanceof FlowStoreError &&
-          (err.code === "REMOTE_WORKER_ERROR" ||
-            err.code === "REMOTE_WORKER_TIMEOUT" ||
-            err.code === "REMOTE_WORKER_NETWORK_ERROR") &&
-          consecutivePollErrors < 3 &&
-          !signal?.aborted &&
-          Date.now() < deadline
-        ) {
-          consecutivePollErrors += 1;
+          (err.code === "REMOTE_WORKER_TIMEOUT" || err.code === "REMOTE_WORKER_NETWORK_ERROR");
+        const isHttpTransient = err instanceof FlowStoreError && err.code === "REMOTE_WORKER_ERROR";
+        const canRetryNetwork = isNetworkTransient && consecutiveNetworkErrors < netRetryLimit;
+        const canRetryHttp = isHttpTransient && consecutiveHttpErrors < 3;
+        if ((canRetryNetwork || canRetryHttp) && !signal?.aborted && Date.now() < deadline) {
+          let sleepMs = interval;
+          if (isNetworkTransient) {
+            consecutiveNetworkErrors += 1;
+            if (interval >= 500) {
+              sleepMs = Math.min(15000, interval * Math.min(4, consecutiveNetworkErrors));
+            }
+          } else {
+            consecutiveHttpErrors += 1;
+          }
           try {
-            await abortableSleep(interval, signal);
+            await abortableSleep(sleepMs, signal);
           } catch (sleepErr) {
             if (sleepErr instanceof FlowStoreError && sleepErr.code === "CANCELLED") {
               await this.cancelJob(jobId).catch(() => {});

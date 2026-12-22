@@ -778,6 +778,24 @@ test("RemoteWorkerClient.pollJobUntilDone tolerates transient GET poll errors wh
     (err) => err instanceof FlowStoreError && err.code === "REMOTE_WORKER_ERROR"
   );
   assert.equal(getCalls, 4, "Must fail after >3 consecutive getJob poll errors");
+
+  // 6. Tolerates >3 transient REMOTE_WORKER_NETWORK_ERROR (e.g. TLS socket reset) up to maxNetworkRetries
+  let netCalls = 0;
+  const origGetJob = client.getJob.bind(client);
+  client.getJob = async (id, opts) => {
+    netCalls += 1;
+    if (netCalls <= 5) {
+      throw new FlowStoreError("REMOTE_WORKER_NETWORK_ERROR", "TLS socket reset");
+    }
+    return { jobId: id, status: "completed", progress: 100, message: "ok", runtimeSec: 12 };
+  };
+  try {
+    const netOk = await client.pollJobUntilDone("job_net", { pollIntervalMs: 50 });
+    assert.equal(netOk.status, "completed");
+    assert.equal(netCalls, 6, "Must recover after 5 transient network errors");
+  } finally {
+    client.getJob = origGetJob;
+  }
 });
 
 test("RemoteWorkerClient maps request timeout to REMOTE_WORKER_TIMEOUT and transport failures to REMOTE_WORKER_NETWORK_ERROR", async (t) => {
