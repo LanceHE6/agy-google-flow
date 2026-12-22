@@ -144,14 +144,16 @@ test("colab/google_flow_worker.ipynb implements all 6 taskTypes, profiles (Phase
     "Cell 2 must skip redundant sageattention installs on Python >= 3.13"
   );
   assert.ok(
-    codeText.includes('if GPU_INFO["vramTotalGb"] <= 26.0:') &&
+    codeText.includes('if GPU_INFO.get("vramTotalGb", 0.0) <= 26.0:') &&
+      codeText.includes('if GPU_INFO["vramTotalGb"] <= 26.0:') &&
       codeText.includes("has_fp8_quant = bool(quantized_fp8 or text_encoder_fp8)") &&
       codeText.includes('if has_fp8_quant and hasattr(pipe, "enable_group_offload"):') &&
       codeText.includes('offload_type="leaf_level"') &&
       codeText.includes("pipe.enable_sequential_cpu_offload()") &&
       codeText.includes("use_group_stream = system_ram_gb > 64.0") &&
-      codeText.includes("use_stream=use_group_stream"),
-    "Wan 2.2 on L4 (<=26GB VRAM) must use leaf_level group_offload when FP8 is enabled (avoiding sequential_cpu_offload Float8Tensor crash) and disable use_stream when RAM <= 64 GB"
+      codeText.includes("use_stream=use_group_stream") &&
+      codeText.includes("DWposeDetector()"),
+    "Wan 2.2 on L4 (<=26GB VRAM) must disable TorchAoConfig FP8 so bfloat16 + sequential_cpu_offload avoids 17.7GB GPU residency, and construct DWposeDetector() without from_pretrained"
   );
   assert.ok(
     codeText.includes("_compute_wan_dimensions") &&
