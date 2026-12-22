@@ -133,12 +133,35 @@ test("colab/google_flow_worker.ipynb implements all 6 taskTypes, profiles (Phase
     "Wan 2.2 loader must quantize transformer/text_encoder on load with low_cpu_mem_usage=True"
   );
   assert.ok(
+    codeText.includes("PIP_TARGET_DIR") &&
+      codeText.includes('"--target"') &&
+      !codeText.includes('"-m", "venv"'),
+    "EnvCache must use pip --target overlay instead of venv (Colab Python 3.13 lacks ensurepip)"
+  );
+  assert.ok(
+    codeText.includes("sys.version_info >= (3, 13)") &&
+      codeText.includes("no wheel for Python"),
+    "Cell 2 must skip redundant sageattention installs on Python >= 3.13"
+  );
+  assert.ok(
     codeText.includes('if GPU_INFO["vramTotalGb"] <= 26.0:') &&
-      codeText.includes("pipe.enable_sequential_cpu_offload()") &&
+      codeText.includes("has_fp8_quant = bool(quantized_fp8 or text_encoder_fp8)") &&
+      codeText.includes('if has_fp8_quant and hasattr(pipe, "enable_group_offload"):') &&
       codeText.includes('offload_type="leaf_level"') &&
+      codeText.includes("pipe.enable_sequential_cpu_offload()") &&
       codeText.includes("use_group_stream = system_ram_gb > 64.0") &&
       codeText.includes("use_stream=use_group_stream"),
-    "Wan 2.2 on L4 (<=26GB VRAM) must use sequential_cpu_offload (with leaf_level fallback and use_stream=False when RAM <= 64 GB)"
+    "Wan 2.2 on L4 (<=26GB VRAM) must use leaf_level group_offload when FP8 is enabled (avoiding sequential_cpu_offload Float8Tensor crash) and disable use_stream when RAM <= 64 GB"
+  );
+  assert.ok(
+    codeText.includes("_compute_wan_dimensions") &&
+      codeText.includes("_resize_crop_to_fill") &&
+      codeText.includes("_extract_pose_video") &&
+      codeText.includes("_extract_face_video") &&
+      codeText.includes("_append_with_overlap_blend") &&
+      codeText.includes("prev_segment_conditioning_frames") &&
+      codeText.includes('params.get("prompt")'),
+    "Wan 2.2 motion_transfer must support adaptive crop-to-fill aspect ratio, pose/face preprocessing, cross-segment overlap blending, and custom prompt passthrough"
   );
   assert.equal(
     codeText.includes("use_stream=True"),

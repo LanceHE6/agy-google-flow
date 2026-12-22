@@ -388,6 +388,7 @@ export const VideoUpscaleConfigSchema = z
 
 export const MotionTransferConfigSchema = z
   .object({
+    prompt: z.string().default(""),
     mode: z.enum(["move", "mix"]).default("move"),
     resolution: z.enum(["480p", "720p"]).default("480p"),
     steps: z.number().int().min(4).max(50).default(20),
@@ -395,6 +396,7 @@ export const MotionTransferConfigSchema = z
     seed: z.number().int().nullable().default(null),
   })
   .default({
+    prompt: "",
     mode: "move",
     resolution: "480p",
     steps: 20,

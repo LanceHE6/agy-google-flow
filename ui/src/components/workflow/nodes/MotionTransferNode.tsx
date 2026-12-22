@@ -17,6 +17,7 @@ export const MotionTransferNode: React.FC<NodeProps<RfWorkflowNode>> = ({
   const runtime = useWorkflowRuntime();
   const cfg = (data?.config || {}) as Partial<MotionTransferNodeConfig>;
   const mode: "move" | "mix" = cfg.mode === "mix" ? "mix" : "move";
+  const promptVal = typeof cfg.prompt === "string" ? cfg.prompt : "";
   const resolution: "480p" | "720p" = cfg.resolution === "720p" ? "720p" : "480p";
   const steps = Math.max(4, Math.min(50, Math.round(Number(cfg.steps ?? 20))));
   const precompress = cfg.precompress !== false;
@@ -140,6 +141,21 @@ export const MotionTransferNode: React.FC<NodeProps<RfWorkflowNode>> = ({
             onChange={(e) => {
               const nextSteps = Math.max(4, Math.min(50, Math.round(Number(e.target.value) || 20)));
               runtime.onUpdateNodeConfig(id, (prev) => ({ ...prev, steps: nextSteps }));
+            }}
+          />
+        </div>
+
+        <div className="wf-field">
+          <label>{t("wfMotionPromptLabel")}</label>
+          <textarea
+            className="wf-textarea-sm"
+            rows={2}
+            value={promptVal}
+            placeholder={t("wfMotionPromptPlaceholder")}
+            disabled={runtime.isPreset}
+            onChange={(e) => {
+              const nextPrompt = e.target.value;
+              runtime.onUpdateNodeConfig(id, (prev) => ({ ...prev, prompt: nextPrompt }));
             }}
           />
         </div>

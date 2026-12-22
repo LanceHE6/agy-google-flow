@@ -167,6 +167,7 @@ export interface VideoInputNodeConfig {
 }
 
 export interface MotionTransferNodeConfig {
+  prompt?: string;
   mode: "move" | "mix";
   resolution: "480p" | "720p";
   steps: number;

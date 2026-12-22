@@ -1226,6 +1226,7 @@ export class FlowWorkflowRunner {
       files.referenceImage = charPath;
       files.drivingVideo = effectiveDrivingPath;
       params = {
+        prompt: String(cfg.prompt || "").trim(),
         mode: cfg.mode || "move",
         resolution: targetRes,
         steps: cfg.steps ?? 20,
