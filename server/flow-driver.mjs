@@ -657,7 +657,11 @@ export function pickUploadedAssetCandidate(
   assets = [],
   {
     beforeAssetKeys = null,
+    beforeActiveKeys = null,
+    beforeFirstKey = "",
     hasPreUploadSnapshot = false,
+    uploadSucceeded = false,
+    allowDedupFallback = false,
     uploadedMediaIds = null,
     uploadedUrlKeys = null,
   } = {}
@@ -666,6 +670,8 @@ export function pickUploadedAssetCandidate(
 
   const beforeSet =
     beforeAssetKeys instanceof Set ? beforeAssetKeys : new Set(beforeAssetKeys || []);
+  const beforeActiveSet =
+    beforeActiveKeys instanceof Set ? beforeActiveKeys : new Set(beforeActiveKeys || []);
   const itemKeyOf = (item) => String(item?.normalizedKey || item?.src || "").trim();
   const isHistorical = (item) => {
     const key = itemKeyOf(item);
@@ -706,6 +712,44 @@ export function pickUploadedAssetCandidate(
     return { ...active, matchReason: "active_class" };
   }
 
+  // Priority 4: Same-project deduplicated re-upload that Flow newly highlighted after upload
+  // (was NOT active in pre-upload snapshot, so cannot be a stale residual .asset-item-active).
+  if (uploadSucceeded && hasPreUploadSnapshot && beforeSet.size > 0) {
+    const newlyActivated = assets.find((item) => {
+      if (!item?.isActive) return false;
+      const key = itemKeyOf(item);
+      return Boolean(key) && beforeSet.has(key) && !beforeActiveSet.has(key);
+    });
+    if (newlyActivated) {
+      return { ...newlyActivated, matchReason: "newly_activated_dedup" };
+    }
+
+    // Priority 5: Server-deduplicated re-upload promoted to index 0 (top of drawer)
+    const prevFirst = String(beforeFirstKey || "").trim();
+    const curFirst = itemKeyOf(assets[0]);
+    if (assets.length > 1 && prevFirst && curFirst && curFirst !== prevFirst && beforeSet.has(curFirst)) {
+      return { ...assets[0], matchReason: "dedup_promoted_top" };
+    }
+  }
+
+  // Priority 6: Post-wait deduplicated re-upload fallback ONLY when upload succeeded and the drawer
+  // count stayed identical to pre-upload (no new card added for an identical image).
+  if (
+    allowDedupFallback &&
+    uploadSucceeded &&
+    hasPreUploadSnapshot &&
+    beforeSet.size > 0 &&
+    assets.length === beforeSet.size
+  ) {
+    if (assets.length === 1) {
+      return { ...assets[0], matchReason: "dedup_single_item" };
+    }
+    const dedupActive = assets.find((item) => Boolean(item?.isActive));
+    if (dedupActive) {
+      return { ...dedupActive, matchReason: "dedup_active_fallback" };
+    }
+  }
+
   // Never blindly fall back to index 0 or a stale historical .asset-item-active
   return null;
 }
@@ -713,7 +757,12 @@ export function pickUploadedAssetCandidate(
 export function verifyBoundPromptImages(
   beforePromptImgKeys = [],
   afterPromptImgs = [],
-  { beforeAssetKeys = null, uploadedMediaIds = null, uploadedUrlKeys = null } = {}
+  {
+    beforeAssetKeys = null,
+    uploadedMediaIds = null,
+    uploadedUrlKeys = null,
+    expectedAssetKey = "",
+  } = {}
 ) {
   const beforePromptSet =
     beforePromptImgKeys instanceof Set
@@ -740,6 +789,17 @@ export function verifyBoundPromptImages(
       imgIds.some((id) => idSet.has(String(id || "").trim().toLowerCase()));
     if (matchedRpc) {
       return { ok: true, reason: "matched_upload_rpc", boundImg: img };
+    }
+  }
+
+  const expectedKey = String(expectedAssetKey || "").trim();
+  if (expectedKey) {
+    const matchedExpected = addedImgs.find((img) => {
+      const key = String(img?.normalizedKey || img?.src || "").trim();
+      return Boolean(key) && key === expectedKey;
+    });
+    if (matchedExpected) {
+      return { ok: true, reason: "matched_picked_asset", boundImg: matchedExpected };
     }
   }
 
@@ -815,21 +875,190 @@ async function snapshotDrawerAssetItems(page) {
   }));
 }
 
+export const PROMPT_CHIP_SELECTOR = [
+  "flow-prompt-box img",
+  "flow-prompt-box .attachment-chip",
+  "flow-prompt-box [data-testid*='ingredient' i]",
+  "flow-prompt-box [data-testid*='frame-chip' i]",
+  "flow-prompt-box .frame-chip:not(.empty-chip)",
+  "flow-prompt-box .filled-chip",
+  "flow-prompt-box [style*='background-image' i][style*='url(' i]",
+].join(", ");
+
+const ADD_TO_PROMPT_SELECTOR =
+  ".cdk-overlay-pane button:has-text('Add to prompt'), .cdk-overlay-pane button[aria-label*='Add to prompt' i]";
+
+export function formatReferenceBindDiagnostic({
+  lastDrawerCount = 0,
+  beforeAssetCount = 0,
+  rpcIdCount = 0,
+  rpcUrlCount = 0,
+  picked = null,
+  beforeChipCount = 0,
+  afterChipCount = 0,
+  bindMethod = "",
+  beforeEmptyChipCount = 0,
+  afterEmptyChipCount = 0,
+} = {}) {
+  const pickedInfo = picked
+    ? `${picked.index}:${picked.matchReason || "unknown"}`
+    : "none";
+  const parts = [
+    `drawer=${lastDrawerCount}`,
+    `before=${beforeAssetCount}`,
+    `rpcIds=${rpcIdCount}`,
+    `rpcUrls=${rpcUrlCount}`,
+    `picked=${pickedInfo}`,
+    `beforeChips=${beforeChipCount}`,
+    `afterChips=${afterChipCount}`,
+  ];
+  if (bindMethod) {
+    parts.push(`bind=${bindMethod}`);
+  }
+  if (beforeEmptyChipCount > 0 || afterEmptyChipCount > 0) {
+    parts.push(`emptyChips=${beforeEmptyChipCount}->${afterEmptyChipCount}`);
+  }
+  return parts.join(", ");
+}
+
+export async function bindPickedAssetToPrompt(
+  page,
+  { picked, chipLocator, beforeChipCount = 0, settleMs = 500 } = {}
+) {
+  if (!picked || typeof picked.index !== "number" || picked.index < 0) {
+    return { attempted: false, method: "none", bound: false };
+  }
+
+  const targetBtn = page.locator(".cdk-overlay-pane button.asset-item").nth(picked.index);
+  if (!(await waitVisible(targetBtn, 1500))) {
+    return { attempted: false, method: "target_not_visible", bound: false };
+  }
+
+  const isBoundNow = async () => (await chipLocator.count().catch(() => 0)) > beforeChipCount;
+  const waitSettle = async () => {
+    if (settleMs > 0) {
+      await page.waitForTimeout(settleMs);
+    }
+  };
+
+  const tryClickAddToPrompt = async (timeoutMs = 1500) => {
+    const addToPromptBtn = page.locator(ADD_TO_PROMPT_SELECTOR).first();
+    if (!(await waitVisible(addToPromptBtn, timeoutMs))) {
+      return false;
+    }
+    const disabled = await addToPromptBtn.isDisabled().catch(() => false);
+    const ariaDisabled = await addToPromptBtn
+      .getAttribute("aria-disabled")
+      .then((val) => val === "true")
+      .catch(() => false);
+    if (disabled || ariaDisabled) {
+      return false;
+    }
+    const clicked = await addToPromptBtn
+      .click({ timeout: 2500 })
+      .then(() => true)
+      .catch(() => false);
+    if (!clicked) {
+      return false;
+    }
+    await waitSettle();
+    return true;
+  };
+
+  // Step 1: Click the exact matched asset-item chosen by pickUploadedAssetCandidate.
+  let targetClicked = await targetBtn
+    .click({ timeout: 3000 })
+    .then(() => true)
+    .catch(() => false);
+
+  if (!targetClicked) {
+    // Playwright click failed (e.g. intercepted/animation); try a native DOM click BEFORE
+    // touching Add to prompt so we never confirm a stale pre-selected asset.
+    targetClicked = await targetBtn
+      .evaluate((el) => el.click())
+      .then(() => true)
+      .catch(() => false);
+    if (!targetClicked) {
+      return { attempted: true, method: "target_click_failed", bound: await isBoundNow() };
+    }
+    await waitSettle();
+    if (await isBoundNow()) {
+      return { attempted: true, method: "target_dom_click", bound: true };
+    }
+    const addClicked = await tryClickAddToPrompt(1500);
+    return {
+      attempted: true,
+      method: addClicked ? "target_dom_click+add_to_prompt" : "target_dom_click",
+      bound: await isBoundNow(),
+    };
+  }
+
+  await waitSettle();
+  if (await isBoundNow()) {
+    return { attempted: true, method: "target_click", bound: true };
+  }
+
+  // Step 2: In Flow drawers (incl. Frames Start/End), clicking button.asset-item often only
+  // selects/highlights the item and requires clicking "Add to prompt" to bind into flow-prompt-box.
+  // Safe here because we explicitly clicked `picked`'s targetBtn above.
+  const addClickedAfterSelect = await tryClickAddToPrompt(1500);
+  if (await isBoundNow()) {
+    return { attempted: true, method: "target_click+add_to_prompt", bound: true };
+  }
+
+  // Step 3: If still unbound and the drawer stayed open, fall back to a native DOM click on targetBtn
+  // (covers dropped pointer clicks, double-click confirmation, or toggling back an already-active item).
+  let usedDomFallback = false;
+  let addClickedAfterDom = false;
+  if (await waitVisible(targetBtn, 500)) {
+    usedDomFallback = await targetBtn
+      .evaluate((el) => el.click())
+      .then(() => true)
+      .catch(() => false);
+    if (usedDomFallback) {
+      await waitSettle();
+      if (await isBoundNow()) {
+        const methods = ["target_click"];
+        if (addClickedAfterSelect) methods.push("add_to_prompt");
+        methods.push("target_dom_click");
+        return { attempted: true, method: methods.join("+"), bound: true };
+      }
+      if (!addClickedAfterSelect) {
+        addClickedAfterDom = await tryClickAddToPrompt(800);
+      }
+    }
+  }
+
+  const methods = ["target_click"];
+  if (addClickedAfterSelect) methods.push("add_to_prompt");
+  if (usedDomFallback) methods.push("target_dom_click");
+  if (addClickedAfterDom) methods.push("add_to_prompt");
+  return {
+    attempted: true,
+    method: methods.join("+"),
+    bound: await isBoundNow(),
+  };
+}
+
 async function uploadSingleFileViaTrigger(page, triggerLocator, filePath, signal) {
   assertNotAborted(signal);
 
-  const chipLocator = page.locator(
-    "flow-prompt-box img, flow-prompt-box .attachment-chip, flow-prompt-box [data-testid*='ingredient' i]"
-  );
+  const chipLocator = page.locator(PROMPT_CHIP_SELECTOR);
+  const emptyChipLocator = page.locator("flow-prompt-box .empty-chip");
   const beforeChipCount = await chipLocator.count().catch(() => 0);
+  const beforeEmptyChipCount = await emptyChipLocator.count().catch(() => 0);
   const beforePromptImgs = await snapshotPromptBoxImages(page);
   const beforePromptImgKeys = new Set(
     beforePromptImgs.map((img) => img.normalizedKey || img.src).filter(Boolean)
   );
   const beforeAssetKeys = new Set();
   const beforeAssetMediaIds = new Set();
+  const beforeActiveKeys = new Set();
+  let beforeFirstKey = "";
   let hasPreUploadSnapshot = false;
   let lastDrawerCount = 0;
+  let picked = null;
+  let bindResult = null;
   const uploadedMediaIds = new Set();
   const uploadedUrlKeys = new Set();
 
@@ -894,9 +1123,13 @@ async function uploadSingleFileViaTrigger(page, triggerLocator, filePath, signal
       // Wait for drawer thumbnails to finish rendering before snapshotting historical assets
       const preDrawerItems = await snapshotStableDrawerAssets(page, 1800);
       hasPreUploadSnapshot = true;
+      beforeFirstKey = String(preDrawerItems[0]?.normalizedKey || preDrawerItems[0]?.src || "").trim();
       for (const item of preDrawerItems) {
         const key = item.normalizedKey || item.src;
-        if (key) beforeAssetKeys.add(key);
+        if (key) {
+          beforeAssetKeys.add(key);
+          if (item.isActive) beforeActiveKeys.add(key);
+        }
         for (const mid of item.mediaIds || []) {
           if (mid) beforeAssetMediaIds.add(mid);
         }
@@ -974,52 +1207,90 @@ async function uploadSingleFileViaTrigger(page, triggerLocator, filePath, signal
       }
     }
 
+    const uploadSucceeded =
+      Boolean(uploadRes && uploadRes.ok()) ||
+      uploadedMediaIds.size > 0 ||
+      uploadedUrlKeys.size > 0;
+
     await page.waitForTimeout(700);
     if ((await chipLocator.count().catch(() => 0)) <= beforeChipCount) {
       // Poll for the newly uploaded item in the drawer and match strictly via pickUploadedAssetCandidate
-      // (Priority 1: upload RPC mediaId/URL -> Priority 2: pre-upload diff -> Priority 3: non-historical active).
-      // Never blindly click stale `.asset-item-active` or pre-selected `Add to prompt` from a previous round!
-      let picked = null;
-      const deadline = Date.now() + 6000;
+      // (Priority 1: upload RPC mediaId/URL -> Priority 2: pre-upload diff -> Priority 3: non-historical active
+      //  -> Priority 4/5: newly-activated/promoted dedup -> Priority 6: post-wait unchanged dedup fallback).
+      // Never blindly click stale `.asset-item-active` or pre-selected `Add to prompt` BEFORE selecting `picked`!
+      const pollStart = Date.now();
+      const deadline = pollStart + 6000;
       while (Date.now() < deadline && !signal?.aborted) {
         const drawerItems = await snapshotDrawerAssetItems(page);
         lastDrawerCount = drawerItems.length;
         picked = pickUploadedAssetCandidate(drawerItems, {
           beforeAssetKeys,
+          beforeActiveKeys,
+          beforeFirstKey,
           hasPreUploadSnapshot,
+          uploadSucceeded,
+          allowDedupFallback: false,
           uploadedMediaIds,
           uploadedUrlKeys,
         });
         if (picked) break;
+        if (
+          uploadSucceeded &&
+          hasPreUploadSnapshot &&
+          beforeAssetKeys.size > 0 &&
+          drawerItems.length === beforeAssetKeys.size &&
+          Date.now() - pollStart >= 2500
+        ) {
+          picked = pickUploadedAssetCandidate(drawerItems, {
+            beforeAssetKeys,
+            beforeActiveKeys,
+            beforeFirstKey,
+            hasPreUploadSnapshot,
+            uploadSucceeded,
+            allowDedupFallback: true,
+            uploadedMediaIds,
+            uploadedUrlKeys,
+          });
+          if (picked) break;
+        }
         await page.waitForTimeout(300);
       }
       if (picked) {
-        const targetBtn = page.locator(".cdk-overlay-pane button.asset-item").nth(picked.index);
-        if (await waitVisible(targetBtn, 1500)) {
-          await targetBtn.click({ timeout: 3000 }).catch(() => {});
-          await page.waitForTimeout(500);
-        }
+        bindResult = await bindPickedAssetToPrompt(page, {
+          picked,
+          chipLocator,
+          beforeChipCount,
+        });
       }
     }
 
     const bound = await page
       .waitForFunction(
-        (prevCount) => {
-          const els = document.querySelectorAll(
-            "flow-prompt-box img, flow-prompt-box .attachment-chip, flow-prompt-box [data-testid*='ingredient' i]"
-          );
-          return els.length > prevCount;
-        },
-        beforeChipCount,
+        ({ selector, prevCount }) => document.querySelectorAll(selector).length > prevCount,
+        { selector: PROMPT_CHIP_SELECTOR, prevCount: beforeChipCount },
         { timeout: 6000 }
       )
       .then(() => true)
       .catch(() => false);
 
-    if (!bound && (await chipLocator.count().catch(() => 0)) <= beforeChipCount) {
+    const afterChipCount = await chipLocator.count().catch(() => 0);
+    if (!bound && afterChipCount <= beforeChipCount) {
+      const afterEmptyChipCount = await emptyChipLocator.count().catch(() => 0);
+      const diag = formatReferenceBindDiagnostic({
+        lastDrawerCount,
+        beforeAssetCount: beforeAssetKeys.size,
+        rpcIdCount: uploadedMediaIds.size,
+        rpcUrlCount: uploadedUrlKeys.size,
+        picked,
+        beforeChipCount,
+        afterChipCount,
+        bindMethod: bindResult?.method || "",
+        beforeEmptyChipCount,
+        afterEmptyChipCount,
+      });
       throw new FlowBrowserError(
         "REFERENCE_ERROR",
-        `参考图已上传但未能在素材抽屉中匹配并绑定到提示框插槽，已中止提交以防误选旧图: ${path.basename(filePath)} (drawer=${lastDrawerCount}, before=${beforeAssetKeys.size}, rpcIds=${uploadedMediaIds.size}, rpcUrls=${uploadedUrlKeys.size})`
+        `参考图已上传但未能在素材抽屉中匹配并绑定到提示框插槽，已中止提交以防误选旧图: ${path.basename(filePath)} (${diag})`
       );
     }
 
@@ -1030,6 +1301,7 @@ async function uploadSingleFileViaTrigger(page, triggerLocator, filePath, signal
         beforeAssetKeys,
         uploadedMediaIds,
         uploadedUrlKeys,
+        expectedAssetKey: picked?.normalizedKey || picked?.src || "",
       });
       if (!check.ok && check.reason === "stale_historical_asset") {
         await clearStalePromptAttachments(page);
@@ -1099,9 +1371,7 @@ async function uploadReferenceFiles(
   }
 
   const chipCount = await page
-    .locator(
-      "flow-prompt-box img, flow-prompt-box .attachment-chip, flow-prompt-box [data-testid*='ingredient' i]"
-    )
+    .locator(PROMPT_CHIP_SELECTOR)
     .count()
     .catch(() => 0);
   if (chipCount === 0) {

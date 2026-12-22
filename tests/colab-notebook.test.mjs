@@ -81,6 +81,26 @@ test("colab/google_flow_worker.ipynb implements all 6 taskTypes, profiles (Phase
     phase2LineMatch[0].includes("motion_transfer") && phase2LineMatch[0].includes("bgm_gen"),
     "Phase2_MotionTransfer must enable both motion_transfer and bgm_gen"
   );
+  assert.ok(
+    codeText.includes('"ftfy"'),
+    "motion_transfer dependencies must include ftfy for WanPipeline text preprocessing"
+  );
+  assert.ok(
+    codeText.includes('"torchao>=0.15.0"'),
+    "motion_transfer dependencies must require torchao>=0.15.0 for diffusers compatibility"
+  );
+  assert.ok(
+    codeText.includes('"sageattention>=2.1.1"'),
+    "motion_transfer dependencies must require sageattention>=2.1.1"
+  );
+  assert.ok(
+    codeText.includes("PYTORCH_CUDA_ALLOC_CONF") && codeText.includes("expandable_segments:True"),
+    "Colab notebook must set PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"
+  );
+  assert.ok(
+    codeText.includes("enable_sequential_cpu_offload"),
+    "motion_transfer must support enable_sequential_cpu_offload for L4 22GB VRAM"
+  );
 
   // Constant-time auth & strong random token
   assert.ok(codeText.includes("hmac.compare_digest"), "Must verify Bearer token with hmac.compare_digest");

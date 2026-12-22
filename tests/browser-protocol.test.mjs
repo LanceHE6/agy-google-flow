@@ -34,7 +34,10 @@ import {
 } from "../server/browser.mjs";
 import { FlowJobRunner } from "../server/job-runner.mjs";
 import {
+  PROMPT_CHIP_SELECTOR,
+  bindPickedAssetToPrompt,
   classifyPublicError,
+  formatReferenceBindDiagnostic,
   inspectBatchExecuteSubmitCandidate,
   pickUploadedAssetCandidate,
   verifyBoundPromptImages,
@@ -985,4 +988,400 @@ test("verifyBoundPromptImages rejects stale historical drawer images bound into 
   });
   assert.equal(dedupedVerify.ok, true);
   assert.equal(dedupedVerify.reason, "matched_upload_rpc");
+});
+
+function createFakeLocator({
+  visible = true,
+  disabled = false,
+  ariaDisabled = null,
+  onClick = () => {},
+  onEvaluateClick = () => {},
+} = {}) {
+  const loc = {
+    first() {
+      return loc;
+    },
+    nth() {
+      return loc;
+    },
+    async waitFor() {
+      if (!visible) throw new Error("not visible");
+    },
+    async isDisabled() {
+      return typeof disabled === "function" ? disabled() : disabled;
+    },
+    async getAttribute(name) {
+      if (name === "aria-disabled") {
+        return typeof ariaDisabled === "function" ? ariaDisabled() : ariaDisabled;
+      }
+      return null;
+    },
+    async click() {
+      await onClick();
+    },
+    async evaluate(fn) {
+      await fn({ click: () => onEvaluateClick() });
+    },
+  };
+  return loc;
+}
+
+test("bindPickedAssetToPrompt handles direct bind, Add to prompt confirmation, DOM click fallback, and toggle recovery", async () => {
+  const picked = { index: 1, matchReason: "new_drawer_item" };
+
+  // 1. Direct bind on first click -> does not click Add to prompt or DOM evaluate
+  {
+    let chips = 0;
+    const events = [];
+    const page = {
+      async waitForTimeout() {},
+      locator(sel) {
+        if (sel.includes("button.asset-item")) {
+          return createFakeLocator({
+            onClick: () => {
+              events.push("target_click");
+              chips = 1;
+            },
+            onEvaluateClick: () => events.push("target_dom_click"),
+          });
+        }
+        return createFakeLocator({
+          onClick: () => events.push("add_to_prompt"),
+        });
+      },
+    };
+    const chipLocator = { async count() { return chips; } };
+    const res = await bindPickedAssetToPrompt(page, { picked, chipLocator, beforeChipCount: 0, settleMs: 0 });
+    assert.deepEqual(res, { attempted: true, method: "target_click", bound: true });
+    assert.deepEqual(events, ["target_click"]);
+  }
+
+  // 2. First click only selects/highlights -> clicks visible Add to prompt button to bind
+  {
+    let chips = 0;
+    let selected = false;
+    const events = [];
+    const page = {
+      async waitForTimeout() {},
+      locator(sel) {
+        if (sel.includes("button.asset-item")) {
+          return createFakeLocator({
+            onClick: () => {
+              events.push("target_click");
+              selected = true;
+            },
+            onEvaluateClick: () => events.push("target_dom_click"),
+          });
+        }
+        return createFakeLocator({
+          visible: true,
+          disabled: () => !selected,
+          onClick: () => {
+            events.push("add_to_prompt");
+            if (selected) chips = 1;
+          },
+        });
+      },
+    };
+    const chipLocator = { async count() { return chips; } };
+    const res = await bindPickedAssetToPrompt(page, { picked, chipLocator, beforeChipCount: 0, settleMs: 0 });
+    assert.deepEqual(res, { attempted: true, method: "target_click+add_to_prompt", bound: true });
+    assert.deepEqual(events, ["target_click", "add_to_prompt"]);
+  }
+
+  // 3. Playwright click intercepted -> falls back to DOM click BEFORE clicking Add to prompt
+  {
+    let chips = 0;
+    const events = [];
+    const page = {
+      async waitForTimeout() {},
+      locator(sel) {
+        if (sel.includes("button.asset-item")) {
+          return createFakeLocator({
+            onClick: () => {
+              events.push("target_click_throw");
+              throw new Error("intercepted");
+            },
+            onEvaluateClick: () => {
+              events.push("target_dom_click");
+            },
+          });
+        }
+        return createFakeLocator({
+          onClick: () => {
+            events.push("add_to_prompt");
+            chips = 1;
+          },
+        });
+      },
+    };
+    const chipLocator = { async count() { return chips; } };
+    const res = await bindPickedAssetToPrompt(page, { picked, chipLocator, beforeChipCount: 0, settleMs: 0 });
+    assert.deepEqual(res, { attempted: true, method: "target_dom_click+add_to_prompt", bound: true });
+    assert.deepEqual(events, ["target_click_throw", "target_dom_click", "add_to_prompt"]);
+  }
+
+  // 4. Both target clicks fail -> must NOT click Add to prompt (prevents binding stale pre-selected asset)
+  {
+    const events = [];
+    const page = {
+      async waitForTimeout() {},
+      locator(sel) {
+        if (sel.includes("button.asset-item")) {
+          return createFakeLocator({
+            onClick: () => {
+              events.push("target_click_throw");
+              throw new Error("intercepted");
+            },
+            onEvaluateClick: () => {
+              events.push("target_dom_click_throw");
+              throw new Error("detached");
+            },
+          });
+        }
+        return createFakeLocator({
+          onClick: () => events.push("add_to_prompt"),
+        });
+      },
+    };
+    const chipLocator = { async count() { return 0; } };
+    const res = await bindPickedAssetToPrompt(page, { picked, chipLocator, beforeChipCount: 0, settleMs: 0 });
+    assert.deepEqual(res, { attempted: true, method: "target_click_failed", bound: false });
+    assert.deepEqual(events, ["target_click_throw", "target_dom_click_throw"]);
+  }
+
+  // 5. Already-active item gets toggled off by first click (Add to prompt disabled) -> DOM click re-selects and binds
+  {
+    let chips = 0;
+    let active = true;
+    const events = [];
+    const page = {
+      async waitForTimeout() {},
+      locator(sel) {
+        if (sel.includes("button.asset-item")) {
+          return createFakeLocator({
+            onClick: () => {
+              events.push("target_click");
+              active = !active;
+            },
+            onEvaluateClick: () => {
+              events.push("target_dom_click");
+              active = !active;
+            },
+          });
+        }
+        return createFakeLocator({
+          disabled: () => !active,
+          onClick: () => {
+            events.push("add_to_prompt");
+            if (active) chips = 1;
+          },
+        });
+      },
+    };
+    const chipLocator = { async count() { return chips; } };
+    const res = await bindPickedAssetToPrompt(page, { picked, chipLocator, beforeChipCount: 0, settleMs: 0 });
+    assert.deepEqual(res, {
+      attempted: true,
+      method: "target_click+target_dom_click+add_to_prompt",
+      bound: true,
+    });
+    assert.deepEqual(events, ["target_click", "target_dom_click", "add_to_prompt"]);
+  }
+
+  // 6. No Add to prompt button; second click via DOM evaluate binds
+  {
+    let chips = 0;
+    const events = [];
+    const page = {
+      async waitForTimeout() {},
+      locator(sel) {
+        if (sel.includes("button.asset-item")) {
+          return createFakeLocator({
+            onClick: () => events.push("target_click"),
+            onEvaluateClick: () => {
+              events.push("target_dom_click");
+              chips = 1;
+            },
+          });
+        }
+        return createFakeLocator({ visible: false });
+      },
+    };
+    const chipLocator = { async count() { return chips; } };
+    const res = await bindPickedAssetToPrompt(page, { picked, chipLocator, beforeChipCount: 0, settleMs: 0 });
+    assert.deepEqual(res, { attempted: true, method: "target_click+target_dom_click", bound: true });
+    assert.deepEqual(events, ["target_click", "target_dom_click"]);
+  }
+
+  // 7. aria-disabled Add to prompt is skipped, and null picked never touches Add to prompt
+  {
+    const events = [];
+    const page = {
+      async waitForTimeout() {},
+      locator(sel) {
+        if (sel.includes("button.asset-item")) {
+          return createFakeLocator({
+            onClick: () => events.push("target_click"),
+            onEvaluateClick: () => events.push("target_dom_click"),
+          });
+        }
+        return createFakeLocator({
+          ariaDisabled: "true",
+          onClick: () => events.push("add_to_prompt"),
+        });
+      },
+    };
+    const chipLocator = { async count() { return 0; } };
+    const resDisabled = await bindPickedAssetToPrompt(page, { picked, chipLocator, beforeChipCount: 0, settleMs: 0 });
+    assert.equal(resDisabled.bound, false);
+    assert.deepEqual(events, ["target_click", "target_dom_click"]);
+
+    const resNull = await bindPickedAssetToPrompt(page, { picked: null, chipLocator, beforeChipCount: 0, settleMs: 0 });
+    assert.deepEqual(resNull, { attempted: false, method: "none", bound: false });
+  }
+});
+
+test("formatReferenceBindDiagnostic includes picked, chip counts, bind method, and empty-chip changes", () => {
+  const withPicked = formatReferenceBindDiagnostic({
+    lastDrawerCount: 2,
+    beforeAssetCount: 1,
+    rpcIdCount: 56,
+    rpcUrlCount: 0,
+    picked: { index: 1, matchReason: "new_drawer_item" },
+    beforeChipCount: 0,
+    afterChipCount: 0,
+    bindMethod: "target_click+add_to_prompt",
+    beforeEmptyChipCount: 2,
+    afterEmptyChipCount: 1,
+  });
+  assert.equal(
+    withPicked,
+    "drawer=2, before=1, rpcIds=56, rpcUrls=0, picked=1:new_drawer_item, beforeChips=0, afterChips=0, bind=target_click+add_to_prompt, emptyChips=2->1"
+  );
+
+  const withoutPicked = formatReferenceBindDiagnostic({
+    lastDrawerCount: 2,
+    beforeAssetCount: 1,
+    rpcIdCount: 0,
+    rpcUrlCount: 0,
+    picked: null,
+    beforeChipCount: 0,
+    afterChipCount: 0,
+  });
+  assert.equal(
+    withoutPicked,
+    "drawer=2, before=1, rpcIds=0, rpcUrls=0, picked=none, beforeChips=0, afterChips=0"
+  );
+
+  assert.match(PROMPT_CHIP_SELECTOR, /flow-prompt-box img/);
+  assert.match(PROMPT_CHIP_SELECTOR, /\.attachment-chip/);
+  assert.match(PROMPT_CHIP_SELECTOR, /ingredient/);
+  assert.match(PROMPT_CHIP_SELECTOR, /\.frame-chip:not\(\.empty-chip\)/);
+  assert.match(PROMPT_CHIP_SELECTOR, /\.filled-chip/);
+  assert.match(PROMPT_CHIP_SELECTOR, /background-image/);
+});
+
+test("pickUploadedAssetCandidate and verifyBoundPromptImages handle same-project deduplicated re-uploads safely", () => {
+  const oldCat = {
+    index: 0,
+    isActive: true,
+    src: "https://lh3.googleusercontent.com/old-cat?sig=1",
+    normalizedKey: "https://lh3.googleusercontent.com/old-cat",
+    mediaIds: [],
+  };
+  const sameDog = {
+    index: 1,
+    isActive: false,
+    src: "https://lh3.googleusercontent.com/same-dog?sig=2",
+    normalizedKey: "https://lh3.googleusercontent.com/same-dog",
+    mediaIds: [],
+  };
+
+  // 1. Re-uploading an inactive existing asset that Flow newly highlights as active -> newly_activated_dedup
+  const newlyActivated = pickUploadedAssetCandidate(
+    [{ ...oldCat, isActive: false }, { ...sameDog, isActive: true }],
+    {
+      beforeAssetKeys: new Set([oldCat.normalizedKey, sameDog.normalizedKey]),
+      beforeActiveKeys: new Set([oldCat.normalizedKey]),
+      beforeFirstKey: oldCat.normalizedKey,
+      hasPreUploadSnapshot: true,
+      uploadSucceeded: true,
+    }
+  );
+  assert.equal(newlyActivated?.index, 1);
+  assert.equal(newlyActivated?.matchReason, "newly_activated_dedup");
+
+  // 2. Re-uploading an existing asset that Flow promotes to index 0 -> dedup_promoted_top
+  const promoted = pickUploadedAssetCandidate(
+    [{ ...sameDog, index: 0, isActive: false }, { ...oldCat, index: 1, isActive: false }],
+    {
+      beforeAssetKeys: new Set([oldCat.normalizedKey, sameDog.normalizedKey]),
+      beforeActiveKeys: new Set([oldCat.normalizedKey]),
+      beforeFirstKey: oldCat.normalizedKey,
+      hasPreUploadSnapshot: true,
+      uploadSucceeded: true,
+    }
+  );
+  assert.equal(promoted?.index, 0);
+  assert.equal(promoted?.matchReason, "dedup_promoted_top");
+
+  // 3. Re-uploading sole asset in a 1-item drawer: blocked before allowDedupFallback, allowed after wait
+  const blockedEarly = pickUploadedAssetCandidate([oldCat], {
+    beforeAssetKeys: new Set([oldCat.normalizedKey]),
+    beforeActiveKeys: new Set([oldCat.normalizedKey]),
+    beforeFirstKey: oldCat.normalizedKey,
+    hasPreUploadSnapshot: true,
+    uploadSucceeded: true,
+    allowDedupFallback: false,
+  });
+  assert.equal(blockedEarly, null, "Must wait before dedup fallback so a genuinely new card has time to render");
+
+  const singleDedup = pickUploadedAssetCandidate([oldCat], {
+    beforeAssetKeys: new Set([oldCat.normalizedKey]),
+    beforeActiveKeys: new Set([oldCat.normalizedKey]),
+    beforeFirstKey: oldCat.normalizedKey,
+    hasPreUploadSnapshot: true,
+    uploadSucceeded: true,
+    allowDedupFallback: true,
+  });
+  assert.equal(singleDedup?.index, 0);
+  assert.equal(singleDedup?.matchReason, "dedup_single_item");
+
+  // 4. Re-uploading already-active item in multi-item drawer after wait -> dedup_active_fallback (only when uploadSucceeded)
+  const activeDedup = pickUploadedAssetCandidate([oldCat, sameDog], {
+    beforeAssetKeys: new Set([oldCat.normalizedKey, sameDog.normalizedKey]),
+    beforeActiveKeys: new Set([oldCat.normalizedKey]),
+    beforeFirstKey: oldCat.normalizedKey,
+    hasPreUploadSnapshot: true,
+    uploadSucceeded: true,
+    allowDedupFallback: true,
+  });
+  assert.equal(activeDedup?.index, 0);
+  assert.equal(activeDedup?.matchReason, "dedup_active_fallback");
+
+  const activeDedupNoUpload = pickUploadedAssetCandidate([oldCat, sameDog], {
+    beforeAssetKeys: new Set([oldCat.normalizedKey, sameDog.normalizedKey]),
+    beforeActiveKeys: new Set([oldCat.normalizedKey]),
+    beforeFirstKey: oldCat.normalizedKey,
+    hasPreUploadSnapshot: true,
+    uploadSucceeded: false,
+    allowDedupFallback: true,
+  });
+  assert.equal(activeDedupNoUpload, null, "Never fall back to stale active item when upload did not succeed");
+
+  // 5. verifyBoundPromptImages accepts deduplicated picked asset via expectedAssetKey, still rejects other stale asset
+  const okPicked = verifyBoundPromptImages([], [sameDog], {
+    beforeAssetKeys: new Set([oldCat.normalizedKey, sameDog.normalizedKey]),
+    expectedAssetKey: sameDog.normalizedKey,
+  });
+  assert.equal(okPicked.ok, true);
+  assert.equal(okPicked.reason, "matched_picked_asset");
+
+  const wrongHistorical = verifyBoundPromptImages([], [oldCat], {
+    beforeAssetKeys: new Set([oldCat.normalizedKey, sameDog.normalizedKey]),
+    expectedAssetKey: sameDog.normalizedKey,
+  });
+  assert.equal(wrongHistorical.ok, false);
+  assert.equal(wrongHistorical.reason, "stale_historical_asset");
 });
