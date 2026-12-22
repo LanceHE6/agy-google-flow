@@ -133,11 +133,12 @@ test("colab/google_flow_worker.ipynb implements all 6 taskTypes, profiles (Phase
     "Wan 2.2 loader must quantize transformer/text_encoder on load with low_cpu_mem_usage=True"
   );
   assert.ok(
-    codeText.includes('if quantized_fp8 and GPU_INFO["vramTotalGb"] > 26.0:') &&
-      codeText.includes('offload_type="block_level"') &&
+    codeText.includes('if GPU_INFO["vramTotalGb"] <= 26.0:') &&
+      codeText.includes("pipe.enable_sequential_cpu_offload()") &&
+      codeText.includes('offload_type="leaf_level"') &&
       codeText.includes("use_group_stream = system_ram_gb > 64.0") &&
       codeText.includes("use_stream=use_group_stream"),
-    "Wan 2.2 on L4 (<=26GB VRAM) must use block_level group_offload with use_stream=False when RAM <= 64 GB"
+    "Wan 2.2 on L4 (<=26GB VRAM) must use sequential_cpu_offload (with leaf_level fallback and use_stream=False when RAM <= 64 GB)"
   );
   assert.equal(
     codeText.includes("use_stream=True"),
