@@ -1,15 +1,20 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import WebSocket from "ws";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 
 import {
   ColabWebSocketBridge,
+  GET_ASYNC_CELL_TASK_TOOL_NAME,
   OPEN_COLAB_TOOL_NAME,
+  RUN_CELL_ASYNC_TOOL_NAME,
   createColabMcpServer,
   resolveColabNotebookUrl,
 } from "../server/colab-mcp-server.mjs";
@@ -189,4 +194,208 @@ test("Pure Node.js colab-mcp-server.mjs boots over stdio in <2s and exposes open
     arguments: { notebook_url: "https://evil.example.com/bad.ipynb" },
   });
   assert.equal(badRes.isError, true);
+});
+
+test("run_code_cell_async supports fast inline completion, --wait CLI wakeups, watchOutputPattern for Cell 4, 401 auth, and disconnect fail-fast", async (t) => {
+  const { server, bridge } = createColabMcpServer({
+    host: "127.0.0.1",
+    openBrowser: () => {},
+  });
+  const port = await bridge.start();
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const mcpClient = new Client({ name: "async-cell-test", version: "1.0.0" });
+
+  t.after(async () => {
+    await mcpClient.close().catch(() => {});
+    await server.close().catch(() => {});
+    await bridge.close().catch(() => {});
+  });
+
+  await server.connect(serverTransport);
+  await mcpClient.connect(clientTransport);
+
+  const mockColabWs = new WebSocket(
+    `ws://127.0.0.1:${port}/?access_token=${encodeURIComponent(bridge.token)}`,
+    ["mcp"],
+    { headers: { Origin: "https://colab.research.google.com" } }
+  );
+  t.after(() => {
+    try {
+      mockColabWs.close();
+    } catch {
+      // ignore
+    }
+  });
+
+  let cell4OutputText = "Starting uvicorn...";
+  mockColabWs.on("message", (raw) => {
+    const msg = JSON.parse(raw.toString("utf8"));
+    if (msg.method === "initialize") {
+      mockColabWs.send(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            protocolVersion: msg.params?.protocolVersion || "2024-11-05",
+            capabilities: { tools: {} },
+            serverInfo: { name: "mock-colab-frontend", version: "1.0.0" },
+          },
+        })
+      );
+    } else if (msg.method === "tools/list") {
+      mockColabWs.send(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            tools: [
+              { name: "run_code_cell", inputSchema: { type: "object", properties: { cellId: { type: "string" } } } },
+              { name: "get_cells", inputSchema: { type: "object", properties: { includeOutputs: { type: "boolean" } } } },
+            ],
+          },
+        })
+      );
+    } else if (msg.method === "tools/call" && msg.params?.name === "run_code_cell") {
+      const cellId = msg.params?.arguments?.cellId;
+      if (cellId === "cell-fast") {
+        setTimeout(() => {
+          mockColabWs.send(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: { content: [{ type: "text", text: "fast ok" }] },
+            })
+          );
+        }, 30);
+      } else if (cellId === "cell-slow") {
+        setTimeout(() => {
+          mockColabWs.send(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: { content: [{ type: "text", text: "slow done" }] },
+            })
+          );
+        }, 260);
+      } else if (cellId === "cell-4-launch-tunnel") {
+        // Non-terminating server cell: never replies to run_code_cell, emits URL/Token via get_cells
+        setTimeout(() => {
+          cell4OutputText = "Worker URL : https://demo-abc.trycloudflare.com\nBearer Token : tok_secret_123";
+        }, 220);
+      }
+      // cell-hang intentionally never replies
+    } else if (msg.method === "tools/call" && msg.params?.name === "get_cells") {
+      mockColabWs.send(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify([
+                  {
+                    id: "cell-4-launch-tunnel",
+                    outputs: [{ text: cell4OutputText }],
+                  },
+                ]),
+              },
+            ],
+          },
+        })
+      );
+    }
+  });
+
+  assert.equal(await bridge.waitForConnection(5000), true);
+
+  // Connected tools include run_code_cell_async and get_async_cell_task
+  const { tools } = await mcpClient.listTools();
+  const toolNames = tools.map((item) => item.name);
+  assert.ok(toolNames.includes(RUN_CELL_ASYNC_TOOL_NAME));
+  assert.ok(toolNames.includes(GET_ASYNC_CELL_TASK_TOOL_NAME));
+
+  // 1. Fast cell completes inline within initialWaitMs
+  const fastRes = await mcpClient.callTool({
+    name: RUN_CELL_ASYNC_TOOL_NAME,
+    arguments: { cellId: "cell-fast", initialWaitMs: 500 },
+  });
+  const fastData = JSON.parse(fastRes.content[0].text);
+  assert.equal(fastData.status, "completed");
+  assert.equal(fastData.output, "fast ok");
+  assert.equal(fastData.waitCommand, undefined);
+
+  // 2. Slow cell returns running + waitUrl, rejects bad token (401), and wakes --wait CLI immediately on finish
+  const slowRes = await mcpClient.callTool({
+    name: RUN_CELL_ASYNC_TOOL_NAME,
+    arguments: { cellId: "cell-slow", initialWaitMs: 40 },
+  });
+  const slowData = JSON.parse(slowRes.content[0].text);
+  assert.equal(slowData.status, "running");
+  assert.ok(slowData.waitUrl && slowData.waitCommand);
+
+  const badStatus = await new Promise((resolve, reject) => {
+    const badUrl = slowData.waitUrl.replace(/token=[^&]+/, "token=wrong_token");
+    http.get(badUrl, (res) => {
+      res.resume();
+      resolve(res.statusCode);
+    }).on("error", reject);
+  });
+  assert.equal(badStatus, 401);
+
+  const slowCliOut = await new Promise((resolve, reject) => {
+    execFile(process.execPath, [COLAB_SERVER_PATH, "--wait", slowData.waitUrl], (err, stdout, stderr) => {
+      if (err) reject(new Error(`--wait failed: ${err.message} stderr=${stderr}`));
+      else resolve(JSON.parse(stdout));
+    });
+  });
+  assert.equal(slowCliOut.status, "completed");
+  assert.equal(slowCliOut.output, "slow done");
+
+  const queried = await mcpClient.callTool({
+    name: GET_ASYNC_CELL_TASK_TOOL_NAME,
+    arguments: { taskId: slowData.taskId },
+  });
+  assert.equal(JSON.parse(queried.content[0].text).status, "completed");
+
+  // 3. Non-terminating Cell 4 triggers early matched wakeup via watchOutputPattern
+  const c4Res = await mcpClient.callTool({
+    name: RUN_CELL_ASYNC_TOOL_NAME,
+    arguments: {
+      cellId: "cell-4-launch-tunnel",
+      watchOutputPattern: "trycloudflare\\.com[\\s\\S]*Bearer Token",
+      initialWaitMs: 40,
+      pollIntervalMs: 200,
+    },
+  });
+  const c4Data = JSON.parse(c4Res.content[0].text);
+  assert.equal(c4Data.status, "running");
+
+  const c4CliOut = await new Promise((resolve, reject) => {
+    execFile(process.execPath, [COLAB_SERVER_PATH, "--wait", c4Data.waitUrl], (err, stdout, stderr) => {
+      if (err) reject(new Error(`--wait cell4 failed: ${err.message} stderr=${stderr}`));
+      else resolve(JSON.parse(stdout));
+    });
+  });
+  assert.equal(c4CliOut.status, "matched");
+  assert.ok(c4CliOut.output.includes("https://demo-abc.trycloudflare.com"));
+
+  // 4. Closing Colab WebSocket immediately fails & wakes pending --wait CLI
+  const hangRes = await mcpClient.callTool({
+    name: RUN_CELL_ASYNC_TOOL_NAME,
+    arguments: { cellId: "cell-hang", initialWaitMs: 20 },
+  });
+  const hangData = JSON.parse(hangRes.content[0].text);
+  assert.equal(hangData.status, "running");
+
+  const hangWaitPromise = new Promise((resolve) => {
+    execFile(process.execPath, [COLAB_SERVER_PATH, "--wait", hangData.waitUrl], (err, stdout) => {
+      resolve({ exitCode: err?.code ?? 0, data: JSON.parse(stdout) });
+    });
+  });
+  setTimeout(() => mockColabWs.close(), 100);
+  const hangOutcome = await hangWaitPromise;
+  assert.equal(hangOutcome.exitCode, 1);
+  assert.equal(hangOutcome.data.status, "failed");
+  assert.match(hangOutcome.data.error, /connection closed/i);
 });
