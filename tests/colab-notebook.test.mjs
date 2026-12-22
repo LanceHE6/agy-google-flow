@@ -110,8 +110,38 @@ test("colab/google_flow_worker.ipynb implements all 6 taskTypes, profiles (Phase
     "EnvCache key must hash the full dependency manifest"
   );
   assert.ok(
-    codeText.includes('offload_type="block_level"') && codeText.includes("use_stream=True"),
-    "Wan 2.2 L4 path must prefer block_level group_offload with CUDA stream prefetch"
+    codeText.includes("probe_system_ram_gb") && codeText.includes('"systemRamGb"'),
+    "Notebook must probe system RAM so group_offload can disable use_stream on <=64GB hosts"
+  );
+  assert.ok(
+    codeText.includes('"useFp8"') &&
+      codeText.includes('"useSageAttention"') &&
+      codeText.includes("_can_use_torchao_fp8"),
+    "torchao FP8 quantization must be decoupled from SageAttention installation status"
+  );
+  assert.equal(
+    /if not ok_sage:[\s\S]{0,200}GPU_INFO\["useFp8Sage"\]\s*=\s*False/.test(codeText),
+    false,
+    "SageAttention install failure must not disable FP8 via useFp8Sage"
+  );
+  assert.ok(
+    codeText.includes("PipelineQuantizationConfig") &&
+      codeText.includes("TorchAoConfig") &&
+      codeText.includes("Float8WeightOnlyConfig") &&
+      codeText.includes("float8wo") &&
+      codeText.includes("low_cpu_mem_usage=True"),
+    "Wan 2.2 loader must quantize transformer/text_encoder on load with low_cpu_mem_usage=True"
+  );
+  assert.ok(
+    codeText.includes('offload_type="block_level"') &&
+      codeText.includes("use_group_stream = system_ram_gb > 64.0") &&
+      codeText.includes("use_stream=use_group_stream"),
+    "Wan 2.2 fallback group_offload must disable use_stream when system RAM <= 64 GB"
+  );
+  assert.equal(
+    codeText.includes("use_stream=True"),
+    false,
+    "Wan 2.2 must never hardcode use_stream=True (causes pinned CPU RAM OOM on Colab L4)"
   );
   assert.ok(
     codeText.includes("motion_segments") && codeText.includes("_load_cached_seg_frames"),
