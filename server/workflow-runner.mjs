@@ -1229,7 +1229,7 @@ export class FlowWorkflowRunner {
         prompt: String(cfg.prompt || "").trim(),
         mode: cfg.mode || "move",
         resolution: targetRes,
-        steps: cfg.steps ?? 20,
+        steps: cfg.steps ?? 6,
         seed: cfg.seed ?? null,
       };
     } else if (taskType === "sfx_gen") {

@@ -19,7 +19,7 @@ export const MotionTransferNode: React.FC<NodeProps<RfWorkflowNode>> = ({
   const mode: "move" | "mix" = cfg.mode === "mix" ? "mix" : "move";
   const promptVal = typeof cfg.prompt === "string" ? cfg.prompt : "";
   const resolution: "480p" | "720p" = cfg.resolution === "720p" ? "720p" : "480p";
-  const steps = Math.max(4, Math.min(50, Math.round(Number(cfg.steps ?? 20))));
+  const steps = Math.max(4, Math.min(50, Math.round(Number(cfg.steps ?? 6))));
   const precompress = cfg.precompress !== false;
   const seedVal = cfg.seed === null || cfg.seed === undefined ? "" : String(cfg.seed);
 
@@ -139,7 +139,7 @@ export const MotionTransferNode: React.FC<NodeProps<RfWorkflowNode>> = ({
             disabled={runtime.isPreset}
             aria-label={t("wfMotionStepsLabel")}
             onChange={(e) => {
-              const nextSteps = Math.max(4, Math.min(50, Math.round(Number(e.target.value) || 20)));
+              const nextSteps = Math.max(4, Math.min(50, Math.round(Number(e.target.value) || 6)));
               runtime.onUpdateNodeConfig(id, (prev) => ({ ...prev, steps: nextSteps }));
             }}
           />

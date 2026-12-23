@@ -143,8 +143,26 @@ test("colab/google_flow_worker.ipynb implements all 6 taskTypes, profiles (Phase
       codeText.includes("bridge.stop()") &&
       codeText.includes("bridge.free_vram") &&
       codeText.includes("/interrupt") &&
-      codeText.includes("execution_error"),
-    "ComfyUIBridge must propagate PYTHONPATH, support /free + unload stop, WS execution_error, and /interrupt cancel fallback"
+      codeText.includes("execution_error") &&
+      codeText.includes("execution_interrupted") &&
+      codeText.includes('job.get("cancel_event")') &&
+      !codeText.includes("cancelRequested") &&
+      codeText.includes("import socket") &&
+      codeText.includes("_prune_conflicting_target_packages") &&
+      codeText.includes('"torchsde"'),
+    "ComfyUIBridge & Cell 2 must propagate PYTHONPATH, use cancel_event with 10s stop fallback, include torchsde, and prune conflicting torch/nvidia overlay packages"
+  );
+  assert.equal(
+    /if _pkg_name in \([^)]*"torchsde"[^)]*\):/.test(codeText),
+    false,
+    "Cell 2 must not filter out torchsde from ComfyUI requirements"
+  );
+  assert.ok(
+    codeText.includes('"force_size": "Custom"') &&
+      codeText.includes('"pix_fmt": "yuv420p"') &&
+      codeText.includes('"colormatch": "mkl" if aligned_frames > 77 else "disabled"') &&
+      codeText.includes('det_root = LOCAL_CACHE_ROOT / "onnx_detection"'),
+    "ComfyUI workflow must set VHS force_size/pix_fmt, multi-window mkl colormatch, and keep 2.5GB ONNX weights on local NVMe"
   );
   assert.ok(
     codeText.includes("Wan2_2-Animate-14B_fp8_e4m3fn_scaled_KJ.safetensors") &&
@@ -232,4 +250,19 @@ test("colab/google_flow_worker.ipynb implements all 6 taskTypes, profiles (Phase
     codeText.includes("cloudflared") && codeText.includes("trycloudflare.com"),
     "Must launch cloudflared quick tunnel"
   );
+});
+
+test("motion_transfer default steps=6 is consistent across schema, presets, runner, and UI", () => {
+  const root = path.resolve(__dirname, "..");
+  const schemaSrc = fs.readFileSync(path.join(root, "server/workflow-schemas.mjs"), "utf8");
+  const presetSrc = fs.readFileSync(path.join(root, "server/workflow-presets.mjs"), "utf8");
+  const runnerSrc = fs.readFileSync(path.join(root, "server/workflow-runner.mjs"), "utf8");
+  const utilsSrc = fs.readFileSync(path.join(root, "ui/src/lib/workflow-utils.ts"), "utf8");
+  const nodeUiSrc = fs.readFileSync(path.join(root, "ui/src/components/workflow/nodes/MotionTransferNode.tsx"), "utf8");
+
+  assert.match(schemaSrc, /MotionTransferConfigSchema[\s\S]{0,400}steps:[\s\S]{0,120}\.default\(6\)/);
+  assert.match(presetSrc, /type:\s*"motion_transfer"[\s\S]{0,300}steps:\s*6/);
+  assert.match(runnerSrc, /steps:\s*cfg\.steps\s*\?\?\s*6/);
+  assert.match(utilsSrc, /case "motion_transfer":[\s\S]{0,200}steps:\s*6/);
+  assert.match(nodeUiSrc, /cfg\.steps\s*\?\?\s*6/);
 });

@@ -410,9 +410,10 @@ export function getDefaultNodeConfig(type: WorkflowNodeType): WorkflowNodeConfig
       };
     case "motion_transfer":
       return {
+        prompt: "",
         mode: "move",
         resolution: "480p",
-        steps: 20,
+        steps: 6,
         precompress: true,
         seed: null,
       };
