@@ -270,3 +270,32 @@ test("motion_transfer default steps=6 is consistent across schema, presets, runn
   assert.match(utilsSrc, /case "motion_transfer":[\s\S]{0,200}steps:\s*6/);
   assert.match(nodeUiSrc, /cfg\.steps\s*\?\?\s*6/);
 });
+
+test("motion_transfer supports pluggable engines (wan22_animate + steadydancer) across schema, runner, UI, and Colab notebook", () => {
+  const root = path.resolve(__dirname, "..");
+  const schemaSrc = fs.readFileSync(path.join(root, "server/workflow-schemas.mjs"), "utf8");
+  const runnerSrc = fs.readFileSync(path.join(root, "server/workflow-runner.mjs"), "utf8");
+  const nodeUiSrc = fs.readFileSync(path.join(root, "ui/src/components/workflow/nodes/MotionTransferNode.tsx"), "utf8");
+  const nb = JSON.parse(fs.readFileSync(NOTEBOOK_PATH, "utf8"));
+  const nbSrc = nb.cells
+    .filter((c) => c.cell_type === "code")
+    .map((c) => (Array.isArray(c.source) ? c.source.join("") : String(c.source || "")))
+    .join("\n");
+
+  assert.match(schemaSrc, /engine:\s*z\.enum\(\["wan22_animate",\s*"steadydancer"\]\)\.default\("wan22_animate"\)/);
+  assert.match(schemaSrc, /poseStrengthSpatial:/);
+  assert.match(schemaSrc, /poseStrengthTemporal:/);
+  assert.match(runnerSrc, /engine === "steadydancer"/);
+  assert.match(runnerSrc, /poseStrengthSpatial:/);
+  assert.match(runnerSrc, /poseStrengthTemporal:/);
+  assert.match(nodeUiSrc, /wfMotionEngineSteadyDancer/);
+  assert.match(nodeUiSrc, /poseStrengthSpatial/);
+  assert.ok(nbSrc.includes("Wan21_SteadyDancer_fp8_e4m3fn_scaled_KJ.safetensors"));
+  assert.ok(nbSrc.includes("WanVideoImageToVideoEncode"));
+  assert.ok(nbSrc.includes("WanVideoAddSteadyDancerEmbeds"));
+  assert.ok(nbSrc.includes("WanVideoContextOptions"));
+  assert.ok(nbSrc.includes('f"motion_transfer_comfy:{engine}"'));
+  assert.ok(nbSrc.includes("free_vram(unload_models=True)"));
+  assert.ok(nbSrc.includes('engine != "steadydancer" and face_ratio < min_face_ratio'));
+  assert.match(nbSrc, /"WanVideoImageToVideoEncode"[\s\S]{0,400}"tiled_vae":\s*True/);
+});

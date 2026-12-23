@@ -166,11 +166,16 @@ export interface VideoInputNodeConfig {
   placeholderFilename?: string;
 }
 
+export type MotionTransferEngine = "wan22_animate" | "steadydancer";
+
 export interface MotionTransferNodeConfig {
+  engine?: MotionTransferEngine;
   prompt?: string;
   mode: "move" | "mix";
   resolution: "480p" | "720p";
   steps: number;
+  poseStrengthSpatial?: number;
+  poseStrengthTemporal?: number;
   precompress: boolean;
   seed: number | null;
 }

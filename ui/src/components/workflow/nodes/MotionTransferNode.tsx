@@ -16,10 +16,20 @@ export const MotionTransferNode: React.FC<NodeProps<RfWorkflowNode>> = ({
   const { t } = useI18n();
   const runtime = useWorkflowRuntime();
   const cfg = (data?.config || {}) as Partial<MotionTransferNodeConfig>;
-  const mode: "move" | "mix" = cfg.mode === "mix" ? "mix" : "move";
+  const engine: "wan22_animate" | "steadydancer" =
+    cfg.engine === "steadydancer" ? "steadydancer" : "wan22_animate";
+  const mode: "move" | "mix" = engine === "steadydancer" ? "move" : cfg.mode === "mix" ? "mix" : "move";
   const promptVal = typeof cfg.prompt === "string" ? cfg.prompt : "";
   const resolution: "480p" | "720p" = cfg.resolution === "720p" ? "720p" : "480p";
   const steps = Math.max(4, Math.min(50, Math.round(Number(cfg.steps ?? 6))));
+  const poseStrengthSpatial = Math.max(
+    0.1,
+    Math.min(2.0, Number.isFinite(Number(cfg.poseStrengthSpatial)) ? Number(cfg.poseStrengthSpatial) : 1.0)
+  );
+  const poseStrengthTemporal = Math.max(
+    0.1,
+    Math.min(2.0, Number.isFinite(Number(cfg.poseStrengthTemporal)) ? Number(cfg.poseStrengthTemporal) : 1.0)
+  );
   const precompress = cfg.precompress !== false;
   const seedVal = cfg.seed === null || cfg.seed === undefined ? "" : String(cfg.seed);
 
@@ -53,12 +63,42 @@ export const MotionTransferNode: React.FC<NodeProps<RfWorkflowNode>> = ({
       outputs={[{ id: "video", label: t("wfPortVideo"), portType: "video" }]}
     >
       <div className="wf-form-grid nodrag nopan">
-        <div className="wf-node-hint-banner">{t("wfMotionL4Hint")}</div>
+        <div className="wf-node-hint-banner">
+          {engine === "steadydancer" ? t("wfMotionSteadyHint") : t("wfMotionL4Hint")}
+        </div>
         {isLowVram ? (
           <div className="wf-node-warn-banner" role="status">
             {t("wfMotionLowVramWarn", { vram: Number(vramTotal).toFixed(1) })}
           </div>
         ) : null}
+
+        <div className="wf-field">
+          <label>{t("wfMotionEngineLabel")}</label>
+          <div className="wf-seg-row" role="group" aria-label={t("wfMotionEngineLabel")}>
+            {(
+              [
+                { id: "wan22_animate", label: t("wfMotionEngineWan22") },
+                { id: "steadydancer", label: t("wfMotionEngineSteadyDancer") },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                disabled={runtime.isPreset}
+                className={cn("wf-seg-btn", engine === opt.id && "active")}
+                onClick={() =>
+                  runtime.onUpdateNodeConfig(id, (prev) => ({
+                    ...prev,
+                    engine: opt.id,
+                    ...(opt.id === "steadydancer" ? { mode: "move" } : {}),
+                  }))
+                }
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        </div>
 
         <div className="wf-field">
           <label>{t("wfMotionModeLabel")}</label>
@@ -72,7 +112,7 @@ export const MotionTransferNode: React.FC<NodeProps<RfWorkflowNode>> = ({
               <button
                 key={opt.id}
                 type="button"
-                disabled={runtime.isPreset}
+                disabled={runtime.isPreset || (engine === "steadydancer" && opt.id === "mix")}
                 className={cn("wf-seg-btn", mode === opt.id && "active")}
                 onClick={() =>
                   runtime.onUpdateNodeConfig(id, (prev) => ({ ...prev, mode: opt.id }))
@@ -83,6 +123,61 @@ export const MotionTransferNode: React.FC<NodeProps<RfWorkflowNode>> = ({
             ))}
           </div>
         </div>
+
+        {engine === "steadydancer" ? (
+          <div className="wf-field-row-2">
+            <div className="wf-field">
+              <div className="row-between">
+                <label>{t("wfMotionSpatialStrength")}</label>
+                <span className="wf-mini-label tabular-nums">{poseStrengthSpatial.toFixed(2)}</span>
+              </div>
+              <input
+                type="range"
+                className="flow-range-slider"
+                min={0.1}
+                max={2.0}
+                step={0.05}
+                value={poseStrengthSpatial}
+                disabled={runtime.isPreset}
+                aria-label={t("wfMotionSpatialStrength")}
+                onChange={(e) => {
+                  const v = Number(e.target.value);
+                  if (!Number.isFinite(v)) return;
+                  const clamped = Math.max(0.1, Math.min(2.0, Math.round(v * 100) / 100));
+                  runtime.onUpdateNodeConfig(id, (prev) => ({
+                    ...prev,
+                    poseStrengthSpatial: clamped,
+                  }));
+                }}
+              />
+            </div>
+            <div className="wf-field">
+              <div className="row-between">
+                <label>{t("wfMotionTemporalStrength")}</label>
+                <span className="wf-mini-label tabular-nums">{poseStrengthTemporal.toFixed(2)}</span>
+              </div>
+              <input
+                type="range"
+                className="flow-range-slider"
+                min={0.1}
+                max={2.0}
+                step={0.05}
+                value={poseStrengthTemporal}
+                disabled={runtime.isPreset}
+                aria-label={t("wfMotionTemporalStrength")}
+                onChange={(e) => {
+                  const v = Number(e.target.value);
+                  if (!Number.isFinite(v)) return;
+                  const clamped = Math.max(0.1, Math.min(2.0, Math.round(v * 100) / 100));
+                  runtime.onUpdateNodeConfig(id, (prev) => ({
+                    ...prev,
+                    poseStrengthTemporal: clamped,
+                  }));
+                }}
+              />
+            </div>
+          </div>
+        ) : null}
 
         <div className="wf-field-row-2">
           <div className="wf-field">

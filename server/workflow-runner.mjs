@@ -180,6 +180,23 @@ function canonicalizeConfigForFingerprint(nodeType, rawConfig, { hasWiredBgm = f
       delete cfg.muteOriginalAudio;
       delete cfg.bgmFadeOut;
     }
+  } else if (nodeType === "motion_transfer") {
+    // Keep cache fingerprint 100% backward-compatible with pre-engine wan22_animate runs
+    const engine = cfg.engine === "steadydancer" ? "steadydancer" : "wan22_animate";
+    if (engine === "wan22_animate") {
+      delete cfg.engine;
+      delete cfg.poseStrengthSpatial;
+      delete cfg.poseStrengthTemporal;
+    } else {
+      cfg.engine = "steadydancer";
+      cfg.mode = "move";
+      cfg.poseStrengthSpatial = Number.isFinite(Number(cfg.poseStrengthSpatial))
+        ? Number(cfg.poseStrengthSpatial)
+        : 1.0;
+      cfg.poseStrengthTemporal = Number.isFinite(Number(cfg.poseStrengthTemporal))
+        ? Number(cfg.poseStrengthTemporal)
+        : 1.0;
+    }
   }
   return cfg;
 }
@@ -1225,11 +1242,19 @@ export class FlowWorkflowRunner {
 
       files.referenceImage = charPath;
       files.drivingVideo = effectiveDrivingPath;
+      const engine = cfg.engine === "steadydancer" ? "steadydancer" : "wan22_animate";
       params = {
+        engine,
         prompt: String(cfg.prompt || "").trim(),
-        mode: cfg.mode || "move",
+        mode: engine === "steadydancer" ? "move" : cfg.mode || "move",
         resolution: targetRes,
         steps: cfg.steps ?? 6,
+        poseStrengthSpatial: Number.isFinite(Number(cfg.poseStrengthSpatial))
+          ? Number(cfg.poseStrengthSpatial)
+          : 1.0,
+        poseStrengthTemporal: Number.isFinite(Number(cfg.poseStrengthTemporal))
+          ? Number(cfg.poseStrengthTemporal)
+          : 1.0,
         seed: cfg.seed ?? null,
       };
     } else if (taskType === "sfx_gen") {

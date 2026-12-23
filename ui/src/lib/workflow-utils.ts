@@ -410,10 +410,13 @@ export function getDefaultNodeConfig(type: WorkflowNodeType): WorkflowNodeConfig
       };
     case "motion_transfer":
       return {
+        engine: "wan22_animate",
         prompt: "",
         mode: "move",
         resolution: "480p",
         steps: 6,
+        poseStrengthSpatial: 1.0,
+        poseStrengthTemporal: 1.0,
         precompress: true,
         seed: null,
       };

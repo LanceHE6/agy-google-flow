@@ -388,18 +388,24 @@ export const VideoUpscaleConfigSchema = z
 
 export const MotionTransferConfigSchema = z
   .object({
+    engine: z.enum(["wan22_animate", "steadydancer"]).default("wan22_animate"),
     prompt: z.string().default(""),
     mode: z.enum(["move", "mix"]).default("move"),
     resolution: z.enum(["480p", "720p"]).default("480p"),
     steps: z.number().int().min(4).max(50).default(6),
+    poseStrengthSpatial: z.number().min(0.1).max(2.0).default(1.0),
+    poseStrengthTemporal: z.number().min(0.1).max(2.0).default(1.0),
     precompress: z.boolean().default(true),
     seed: z.number().int().nullable().default(null),
   })
   .default({
+    engine: "wan22_animate",
     prompt: "",
     mode: "move",
     resolution: "480p",
     steps: 6,
+    poseStrengthSpatial: 1.0,
+    poseStrengthTemporal: 1.0,
     precompress: true,
     seed: null,
   });

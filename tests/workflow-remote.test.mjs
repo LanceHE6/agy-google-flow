@@ -867,3 +867,103 @@ test("VideoUpscaleConfigSchema defaults targetFps to keep and releaseAfterRun do
   assert.equal(waited.run.status, "failed");
   assert.equal(shutdownCalls, 0, "Must NOT auto-shutdown Colab when run failed during download");
 });
+
+test("motion_transfer preserves backward-compatible wan22_animate fingerprints and forwards steadydancer params with mode normalized to move", async () => {
+  const dir = makeTempDir();
+  const store = new FlowStore(dir);
+  store.updateSettings({
+    remoteWorkerUrl: "https://worker.trycloudflare.com",
+    remoteWorkerToken: "tok_mt_engines",
+    remoteWorkerAllowedGpus: ["L4"],
+  });
+  const wfStore = new FlowWorkflowStore(dir);
+  const charImg = path.join(dir, "char.png");
+  const drvVid = path.join(dir, "drv.mp4");
+  fs.writeFileSync(charImg, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+  fs.writeFileSync(drvVid, Buffer.from("fake-mp4-motion-transfer"));
+
+  const submitted = [];
+  const runner = new FlowWorkflowRunner({
+    workflowStore: wfStore,
+    store,
+    jobRunner: { enqueue: () => { throw new Error("unexpected"); }, waitForJob: async () => ({}) },
+    videoPrecompressor: async ({ inputPath }) => ({ outputPath: inputPath }),
+    remoteWorkerClientFactory: () => ({
+      async healthCheck() {
+        return { ok: true, gpuName: "NVIDIA L4", capabilities: ["motion_transfer"] };
+      },
+      async submitJob({ taskType, params }) {
+        submitted.push({ taskType, params });
+        return { jobId: `rj_mt_${submitted.length}`, status: "queued" };
+      },
+      async pollJobUntilDone(jobId) {
+        return { jobId, status: "completed", progress: 100, runtimeSec: 2.0 };
+      },
+      async downloadArtifact(_jobId, destPath) {
+        fs.mkdirSync(path.dirname(destPath), { recursive: true });
+        fs.writeFileSync(destPath, Buffer.from("fake-mp4-out"));
+        return { path: destPath, bytes: 12 };
+      },
+      async cancelJob() {
+        return { ok: true, cancelled: true };
+      },
+      async shutdown() {
+        return { ok: true, shuttingDown: true };
+      },
+    }),
+  });
+
+  // 1. Legacy wan22_animate workflow without engine/strength fields
+  const wf = wfStore.saveWorkflow({
+    name: "MT Engine Compat Test",
+    nodes: [
+      { id: "m_char", type: "media", position: { x: 0, y: 0 }, data: { config: { mediaPaths: [charImg], mode: "single" } } },
+      { id: "v_in", type: "video_input", position: { x: 0, y: 120 }, data: { config: { videoPath: drvVid, precompress: false } } },
+      { id: "mt", type: "motion_transfer", position: { x: 240, y: 60 }, data: { config: { prompt: "anime dance", mode: "move", resolution: "480p", steps: 6, precompress: false } } },
+    ],
+    edges: [
+      { id: "e1", source: "m_char", sourceHandle: "image", target: "mt", targetHandle: "character" },
+      { id: "e2", source: "v_in", sourceHandle: "video", target: "mt", targetHandle: "drivingVideo" },
+    ],
+  });
+
+  const run1 = await runner.waitForRun(runner.startRun({ workflowId: wf.id }).run.id, 5000);
+  assert.equal(run1.run.status, "completed", run1.run.error);
+  assert.equal(submitted.length, 1);
+  assert.equal(submitted[0].params.engine, "wan22_animate");
+  const fpWan22 = run1.run.nodeStates.mt.fingerprint;
+
+  // 2. Updating irrelevant steadydancer strength fields on wan22_animate MUST hit cache (identical fingerprint)
+  wfStore.saveWorkflow({
+    ...wf,
+    nodes: wf.nodes.map((n) =>
+      n.id === "mt"
+        ? { ...n, data: { ...n.data, config: { ...n.data.config, engine: "wan22_animate", poseStrengthSpatial: 1.7, poseStrengthTemporal: 0.6 } } }
+        : n
+    ),
+  });
+  const run2 = await runner.waitForRun(runner.startRun({ workflowId: wf.id }).run.id, 5000);
+  assert.equal(run2.run.status, "completed", run2.run.error);
+  assert.equal(run2.run.nodeStates.mt.cached, true);
+  assert.equal(run2.run.nodeStates.mt.fingerprint, fpWan22);
+  assert.equal(submitted.length, 1);
+
+  // 3. Switching to steadydancer MUST invalidate cache, forward strengths, and normalize mode="mix" -> "move"
+  wfStore.saveWorkflow({
+    ...wf,
+    nodes: wf.nodes.map((n) =>
+      n.id === "mt"
+        ? { ...n, data: { ...n.data, config: { ...n.data.config, engine: "steadydancer", mode: "mix", poseStrengthSpatial: 1.25, poseStrengthTemporal: 0.85 } } }
+        : n
+    ),
+  });
+  const run3 = await runner.waitForRun(runner.startRun({ workflowId: wf.id }).run.id, 5000);
+  assert.equal(run3.run.status, "completed", run3.run.error);
+  assert.equal(run3.run.nodeStates.mt.cached, false);
+  assert.notEqual(run3.run.nodeStates.mt.fingerprint, fpWan22);
+  assert.equal(submitted.length, 2);
+  assert.equal(submitted[1].params.engine, "steadydancer");
+  assert.equal(submitted[1].params.mode, "move");
+  assert.equal(submitted[1].params.poseStrengthSpatial, 1.25);
+  assert.equal(submitted[1].params.poseStrengthTemporal, 0.85);
+});
