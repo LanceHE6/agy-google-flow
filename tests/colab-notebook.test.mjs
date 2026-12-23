@@ -176,13 +176,16 @@ test("colab/google_flow_worker.ipynb implements all 6 taskTypes, profiles (Phase
   );
   assert.ok(
     codeText.includes("use_lightx2v") &&
-      codeText.includes("steps <= 10") &&
+      codeText.includes("elif steps <= 8:") &&
+      codeText.includes("elif steps <= 12:") &&
+      codeText.includes("eff_face_strength") &&
+      codeText.includes("exact_duration_sec") &&
       codeText.includes("WanVideoBlockSwap") &&
       codeText.includes("blocks_to_swap") &&
       codeText.includes("WanVideoAnimateEmbeds") &&
       codeText.includes('mode == "mix"') &&
       codeText.includes("ImageToMask"),
-    "Wan 2.2 ComfyUI workflow must gate LightX2V by steps <= 10, use WanVideoBlockSwap, and support mix mode masks"
+    "Wan 2.2 ComfyUI workflow must support 3-tier LightX2V/CFG split, adaptive face_strength, exact duration trim, WanVideoBlockSwap, and mix mode masks"
   );
   assert.ok(
     codeText.includes("_stage1_onnx_preprocess_and_gate") &&
