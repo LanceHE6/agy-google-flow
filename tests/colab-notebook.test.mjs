@@ -149,7 +149,8 @@ test("colab/google_flow_worker.ipynb implements all 6 taskTypes, profiles (Phase
       !codeText.includes("cancelRequested") &&
       codeText.includes("import socket") &&
       codeText.includes("_prune_conflicting_target_packages") &&
-      codeText.includes('"torchsde"'),
+      codeText.includes('"torchsde"') &&
+      codeText.includes('"color-matcher"'),
     "ComfyUIBridge & Cell 2 must propagate PYTHONPATH, use cancel_event with 10s stop fallback, include torchsde, and prune conflicting torch/nvidia overlay packages"
   );
   assert.equal(
