@@ -40,6 +40,7 @@ import {
   formatReferenceBindDiagnostic,
   inspectBatchExecuteSubmitCandidate,
   pickUploadedAssetCandidate,
+  resolveMediaUrlsFromDom,
   verifyBoundPromptImages,
 } from "../server/flow-driver.mjs";
 
@@ -1384,4 +1385,63 @@ test("pickUploadedAssetCandidate and verifyBoundPromptImages handle same-project
   });
   assert.equal(wrongHistorical.ok, false);
   assert.equal(wrongHistorical.reason, "stale_historical_asset");
+});
+
+test("resolveMediaUrlsFromDom includeUnloaded captures lazy-loading historical tiles for pre-submit baseline without polluting active polling", async () => {
+  const lazyHistoricalUrl = "https://lh3.googleusercontent.com/lazy-historical-tile-11111111-2222-3333-4444-555555555555";
+  const loadedHistoricalUrl = "https://lh3.googleusercontent.com/loaded-historical-tile-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+  const newGenUrl = "https://lh3.googleusercontent.com/newly-generated-tile-99999999-8888-7777-6666-555555555555";
+
+  // Simulate page.evaluate returning loaded vs unloaded gallery images based on includeUnloaded flag
+  let lazyFinishedLoading = false;
+  const makeFakePage = () => ({
+    async evaluate(_fn, arg) {
+      const tiles = [
+        { url: loadedHistoricalUrl, naturalWidth: 1024, naturalHeight: 1024 },
+        { url: lazyHistoricalUrl, naturalWidth: lazyFinishedLoading ? 1024 : 0, naturalHeight: lazyFinishedLoading ? 1024 : 0 },
+        ...(lazyFinishedLoading ? [{ url: newGenUrl, naturalWidth: 1024, naturalHeight: 1024 }] : []),
+      ];
+      return tiles
+        .filter((t) => arg.includeUnloaded || (t.naturalWidth >= 128 && t.naturalHeight >= 128))
+        .map((t) => t.url);
+    },
+  });
+
+  const page = makeFakePage();
+
+  // 1. Pre-submit baseline WITH includeUnloaded: true captures lazyHistoricalUrl even while naturalWidth === 0
+  const baseline = new Set(
+    await resolveMediaUrlsFromDom(page, "image", new Set(), null, null, "", { includeUnloaded: true })
+  );
+  assert.ok(baseline.has(loadedHistoricalUrl));
+  assert.ok(baseline.has(lazyHistoricalUrl), "Pre-submit baseline must record still-decoding historical tiles");
+
+  // 2. Active polling (default includeUnloaded: false) before lazy tile decodes still ignores unloaded tiles
+  const activeBeforeLoad = await resolveMediaUrlsFromDom(page, "image", new Set());
+  assert.deepEqual(activeBeforeLoad, [loadedHistoricalUrl]);
+
+  // 3. After clicking Start, lazy historical tile finishes decoding alongside the real new output ->
+  //    dom_fallback excludes lazyHistoricalUrl and returns ONLY newGenUrl
+  lazyFinishedLoading = true;
+  const baselineNorm = new Set([...baseline].map((u) => normalizeMediaUrlForSyncKey(u)));
+  const polledNew = await resolveMediaUrlsFromDom(page, "image", baseline, baselineNorm, null, "");
+  assert.deepEqual(polledNew, [newGenUrl]);
+});
+
+test("flow-driver.mjs uses extracted.urls in onUploadResponse and includeUnloaded: true for pre-submit DOM baselines", () => {
+  const src = fs.readFileSync(new URL("../server/flow-driver.mjs", import.meta.url), "utf8");
+  assert.equal(
+    /for\s*\(\s*const\s+u\s+of\s+extracted\.mediaUrls\s*\|\|\s*\[\]\s*\)/.test(src),
+    false,
+    "onUploadResponse must read extracted.urls || extracted.mediaUrls || []"
+  );
+  const includeUnloadedMatches = src.match(/includeUnloaded:\s*true/g) || [];
+  assert.ok(
+    includeUnloadedMatches.length >= 2,
+    "Both existingDomUrls and preClickDomUrls pre-submit baselines must pass includeUnloaded: true"
+  );
+  assert.ok(
+    src.includes("leftoverChipRemoveBtns"),
+    "Step 4 must clear leftover prompt attachment chips after Clear prompt"
+  );
 });

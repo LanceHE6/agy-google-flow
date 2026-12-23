@@ -1097,10 +1097,18 @@ async function uploadSingleFileViaTrigger(page, triggerLocator, filePath, signal
 
   const uploadRpcPromise = page
     .waitForResponse(
-      (res) =>
-        res.url().includes("batchexecute") &&
-        res.request().method() === "POST" &&
-        (res.url().includes("maseQ") || (res.request().postData() || "").includes("maseQ")),
+      (res) => {
+        if (res.request().method() !== "POST") return false;
+        const url = res.url();
+        const postData = res.request().postData() || "";
+        if (url.includes("uploadUserImage") || /\/upload(?:[/?#]|$)/i.test(url)) {
+          return true;
+        }
+        return (
+          url.includes("batchexecute") &&
+          (url.includes("maseQ") || postData.includes("maseQ"))
+        );
+      },
       { timeout: 15000 }
     )
     .catch(() => null);
@@ -1182,11 +1190,37 @@ async function uploadSingleFileViaTrigger(page, triggerLocator, filePath, signal
       await page.waitForTimeout(400);
     }
 
-    const uploadRes = await uploadRpcPromise;
+    // Race uploadRpcPromise against verified drawer/chip changes so a rotated RPC ID never stalls 15s
+    let uploadRes = null;
+    let rpcSettled = false;
+    uploadRpcPromise.then((res) => {
+      uploadRes = res;
+      rpcSettled = true;
+    });
+    const waitDeadline = Date.now() + 15000;
+    while (!rpcSettled && Date.now() < waitDeadline && !signal?.aborted) {
+      if ((await chipLocator.count().catch(() => 0)) > beforeChipCount) {
+        break;
+      }
+      if (uploadedMediaIds.size > 0 || uploadedUrlKeys.size > 0) {
+        break;
+      }
+      if (hasPreUploadSnapshot) {
+        const probeItems = await snapshotDrawerAssetItems(page);
+        const newItem = probeItems.find((item) => {
+          const key = item.normalizedKey || item.src;
+          return Boolean(key) && !beforeAssetKeys.has(key);
+        });
+        if (newItem) {
+          break;
+        }
+      }
+      await page.waitForTimeout(250);
+    }
     if (uploadRes && !uploadRes.ok()) {
       throw new FlowBrowserError(
         "REFERENCE_ERROR",
-        `参考图上传 RPC (maseQ) 返回 HTTP ${uploadRes.status()}`
+        `参考图上传 RPC 返回 HTTP ${uploadRes.status()}`
       );
     }
     if (uploadRes) {
@@ -1436,73 +1470,77 @@ async function resolveVideoUrlsWithHover(page, previousUrlsSet, previousThumbsSe
   return [...new Set(collected)];
 }
 
-async function resolveMediaUrlsFromDom(
+export async function resolveMediaUrlsFromDom(
   page,
   mode,
   previousUrlsSet,
   previousNormalizedKeys = null,
   excludedMediaIds = null,
-  projectId = ""
+  projectId = "",
+  { includeUnloaded = false } = {}
 ) {
   const found = await page
-    .evaluate((m) => {
-      const urls = [];
-      if (m === "video") {
-        const els = document.querySelectorAll(
-          "flow-video-tile video, flow-video-tile source, video[src*='/asb/'], video[src*='flow-content']"
-        );
-        for (const el of els) {
-          const raw = el.currentSrc || el.src || el.getAttribute("src") || "";
-          if (!raw) continue;
-          try {
-            urls.push(new URL(raw, location.href).href);
-          } catch {
-            // ignore
+    .evaluate(
+      ({ m, includeUnloaded: allowUnloaded }) => {
+        const urls = [];
+        if (m === "video") {
+          const els = document.querySelectorAll(
+            "flow-video-tile video, flow-video-tile source, video[src*='/asb/'], video[src*='flow-content']"
+          );
+          for (const el of els) {
+            const raw = el.currentSrc || el.src || el.getAttribute("src") || "";
+            if (!raw) continue;
+            try {
+              urls.push(new URL(raw, location.href).href);
+            } catch {
+              // ignore
+            }
+          }
+        } else {
+          const EXCLUDED_ANCESTOR_SELECTOR = [
+            "flow-prompt-box",
+            "[role='dialog']",
+            "[aria-modal='true']",
+            "[class*='prompt' i]",
+            "[class*='composer' i]",
+            "[class*='reference' i]",
+            "[class*='ingredient' i]",
+            "[class*='upload' i]",
+            "[class*='attachment' i]",
+            "[class*='chip' i]",
+          ].join(", ");
+          const els = document.querySelectorAll(
+            "flow-image-tile img, img[src*='/asb/'], img[src*='flow-content'], img[src*='googleusercontent.com']"
+          );
+          for (const el of els) {
+            // Exclude uploaded reference thumbnails / composer chips / picker dialogs
+            if (!el.closest("flow-image-tile") && el.closest(EXCLUDED_ANCESTOR_SELECTOR)) {
+              continue;
+            }
+            const raw = el.currentSrc || el.src || el.getAttribute("src") || "";
+            if (!raw) continue;
+            if (
+              raw.includes("zero_states") ||
+              raw.includes("googleusercontent.com/ogw") ||
+              raw.includes("googleusercontent.com/a/") ||
+              raw.includes("gstatic.com")
+            ) {
+              continue;
+            }
+            if (!allowUnloaded && ((el.naturalWidth || 0) < 128 || (el.naturalHeight || 0) < 128)) {
+              continue;
+            }
+            try {
+              urls.push(new URL(raw, location.href).href);
+            } catch {
+              // ignore
+            }
           }
         }
-      } else {
-        const EXCLUDED_ANCESTOR_SELECTOR = [
-          "flow-prompt-box",
-          "[role='dialog']",
-          "[aria-modal='true']",
-          "[class*='prompt' i]",
-          "[class*='composer' i]",
-          "[class*='reference' i]",
-          "[class*='ingredient' i]",
-          "[class*='upload' i]",
-          "[class*='attachment' i]",
-          "[class*='chip' i]",
-        ].join(", ");
-        const els = document.querySelectorAll(
-          "flow-image-tile img, img[src*='/asb/'], img[src*='flow-content'], img[src*='googleusercontent.com']"
-        );
-        for (const el of els) {
-          // Exclude uploaded reference thumbnails / composer chips / picker dialogs
-          if (!el.closest("flow-image-tile") && el.closest(EXCLUDED_ANCESTOR_SELECTOR)) {
-            continue;
-          }
-          const raw = el.currentSrc || el.src || el.getAttribute("src") || "";
-          if (!raw) continue;
-          if (
-            raw.includes("zero_states") ||
-            raw.includes("googleusercontent.com/ogw") ||
-            raw.includes("googleusercontent.com/a/") ||
-            raw.includes("gstatic.com")
-          ) {
-            continue;
-          }
-          if ((el.naturalWidth || 0) < 128 || (el.naturalHeight || 0) < 128) {
-            continue;
-          }
-          try {
-            urls.push(new URL(raw, location.href).href);
-          } catch {
-            // ignore
-          }
-        }
-      }
-      return [...new Set(urls)];
-    }, mode)
+        return [...new Set(urls)];
+      },
+      { m: mode, includeUnloaded: Boolean(includeUnloaded) }
+    )
     .catch(() => []);
 
   const prev = previousUrlsSet instanceof Set ? previousUrlsSet : new Set();
@@ -1842,13 +1880,30 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
 
     assertNotAborted(signal);
 
-    // Step 4: Clear prompt & attach reference images if any
+    // Step 4: Clear prompt & any leftover attachment chips restored by Flow draft
     const clearBtn = page
       .locator("button.clear-button, button[aria-label='Clear prompt']")
       .first();
     if (await waitVisible(clearBtn, 450)) {
       await clearBtn.click({ timeout: 1500 }).catch(() => {});
       await page.waitForTimeout(200);
+    }
+    const leftoverChipRemoveBtns = page.locator(
+      [
+        "flow-prompt-box [class*='chip' i] button[aria-label*='remove' i]",
+        "flow-prompt-box [class*='chip' i] button[aria-label*='delete' i]",
+        "flow-prompt-box [class*='attachment' i] button[aria-label*='remove' i]",
+        "flow-prompt-box [class*='ingredient' i] button[aria-label*='remove' i]",
+        "flow-prompt-box [class*='reference' i] button[aria-label*='remove' i]",
+        "flow-prompt-box [class*='chip' i] button:has(mat-icon:text-is('close'))",
+        "flow-prompt-box [class*='attachment' i] button:has(mat-icon:text-is('close'))",
+      ].join(", ")
+    );
+    for (let c = 0; c < 8; c++) {
+      const btn = leftoverChipRemoveBtns.first();
+      if (!(await waitVisible(btn, 180))) break;
+      await btn.click({ timeout: 1200 }).catch(() => {});
+      await page.waitForTimeout(150);
     }
 
     const uploadedRefUrlKeys = new Set();
@@ -1864,7 +1919,7 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
           const text = await res.text().catch(() => "");
           if (!text) return;
           const extracted = extractGenerationMedia(text);
-          for (const u of extracted.mediaUrls || []) {
+          for (const u of extracted.urls || extracted.mediaUrls || []) {
             const norm = normalizeMediaUrlForSyncKey(u);
             if (norm) uploadedRefUrlKeys.add(norm);
           }
@@ -1953,7 +2008,9 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
     await page.waitForTimeout(250);
 
     const existingDomUrls = new Set(
-      await resolveMediaUrlsFromDom(page, job.mode, new Set())
+      await resolveMediaUrlsFromDom(page, job.mode, new Set(), null, null, "", {
+        includeUnloaded: true,
+      })
     );
     const existingNormalizedUrlKeys = new Set(uploadedRefUrlKeys);
     const existingMediaIds = new Set();
@@ -2043,8 +2100,10 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
       .catch(() => {});
 
     // Refresh DOM snapshot right before clicking Start so any late-settling uploaded
-    // reference thumbnails or previous-round cards are strictly excluded from new outputs
-    const preClickDomUrls = await resolveMediaUrlsFromDom(page, job.mode, new Set());
+    // reference thumbnails or lazy-loading historical gallery cards are strictly excluded from new outputs
+    const preClickDomUrls = await resolveMediaUrlsFromDom(page, job.mode, new Set(), null, null, "", {
+      includeUnloaded: true,
+    });
     for (const u of preClickDomUrls) {
       existingDomUrls.add(u);
       const norm = normalizeMediaUrlForSyncKey(u);
