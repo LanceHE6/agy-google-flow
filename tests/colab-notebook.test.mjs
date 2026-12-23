@@ -293,7 +293,8 @@ test("motion_transfer supports pluggable engines (wan22_animate + steadydancer) 
   assert.ok(nbSrc.includes("Wan21_SteadyDancer_fp8_e4m3fn_scaled_KJ.safetensors"));
   assert.ok(nbSrc.includes("WanVideoImageToVideoEncode"));
   assert.ok(nbSrc.includes("WanVideoAddSteadyDancerEmbeds"));
-  assert.ok(nbSrc.includes('"pose_latents_negative": ["19", 0]'));
+  assert.ok(nbSrc.includes('workflow["4"]["inputs"].pop("retarget_image", None)'));
+  assert.ok(nbSrc.includes('sd_embed_inputs["pose_latents_negative"] = ["19", 0]'));
   assert.ok(nbSrc.includes("WanVideoContextOptions"));
   assert.ok(nbSrc.includes('f"motion_transfer_comfy:{engine}"'));
   assert.ok(nbSrc.includes("free_vram(unload_models=True)"));
