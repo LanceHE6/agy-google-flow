@@ -830,6 +830,7 @@ export class RemoteWorkerClient {
 
     const reqHeaders = {
       Accept: "application/json",
+      "ngrok-skip-browser-warning": "1",
       ...headers,
     };
     if (this.token) {
@@ -1047,6 +1048,7 @@ export class RemoteWorkerClient {
 
     const reqHeaders = {
       Accept: "application/json",
+      "ngrok-skip-browser-warning": "1",
       "Content-Type": `multipart/form-data; boundary=${boundary}`,
       "Content-Length": String(contentLength),
     };
@@ -1250,7 +1252,9 @@ export class RemoteWorkerClient {
         }
 
         const agent = proxy ? createProxyAgent(proxy, targetUrl, signal) : undefined;
-        const reqHeaders = {};
+        const reqHeaders = {
+          "ngrok-skip-browser-warning": "1",
+        };
         if (this.token) {
           reqHeaders.Authorization = `Bearer ${this.token}`;
         }

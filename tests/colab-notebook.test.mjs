@@ -254,6 +254,12 @@ test("colab/google_flow_worker.ipynb implements all 6 taskTypes, profiles (Phase
     codeText.includes("cloudflared") && codeText.includes("trycloudflare.com"),
     "Must launch cloudflared quick tunnel"
   );
+  assert.ok(
+    codeText.includes("TUNNEL_PROVIDER") &&
+      codeText.includes("NGROK_AUTHTOKEN") &&
+      codeText.includes("ngrok-v3-stable-linux-amd64"),
+    "Must support ngrok v3 as alternate tunnel provider"
+  );
 });
 
 test("motion_transfer default steps=6 is consistent across schema, presets, runner, and UI", () => {
