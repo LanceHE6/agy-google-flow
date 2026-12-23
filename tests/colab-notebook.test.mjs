@@ -105,43 +105,25 @@ test("colab/google_flow_worker.ipynb implements all 6 taskTypes, profiles (Phase
     "motion_transfer dependencies must require sageattention>=2.1.1"
   );
   assert.ok(
-    codeText.includes("PYTORCH_CUDA_ALLOC_CONF") && codeText.includes("expandable_segments:True"),
-    "Colab notebook must set PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"
-  );
-  assert.ok(
-    codeText.includes("enable_sequential_cpu_offload"),
-    "motion_transfer must support enable_sequential_cpu_offload for L4 22GB VRAM"
+    codeText.includes("PYTORCH_CUDA_ALLOC_CONF") &&
+      codeText.includes("expandable_segments:True") &&
+      codeText.includes("HF_XET_HIGH_PERFORMANCE"),
+    "Colab notebook must set PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True and HF_XET_HIGH_PERFORMANCE=1"
   );
   assert.ok(
     codeText.includes("MAX_SESSION_MINUTES = 180") && codeText.includes("busy_grace_sec"),
     "Watchdog must default MAX_SESSION_MINUTES to 180 and defer unassign while jobs are busy"
   );
   assert.ok(
-    codeText.includes("ENV_DEP_MANIFEST") && codeText.includes("dep_hash"),
-    "EnvCache key must hash the full dependency manifest"
+    codeText.includes("ENV_DEP_MANIFEST") &&
+      codeText.includes("dep_hash") &&
+      codeText.includes("COMFYUI_PINNED_REPOS") &&
+      codeText.includes("motion_transfer_comfy"),
+    "EnvCache key must hash the full dependency manifest including pinned ComfyUI repo SHAs"
   );
   assert.ok(
     codeText.includes("probe_system_ram_gb") && codeText.includes('"systemRamGb"'),
-    "Notebook must probe system RAM so group_offload can disable use_stream on <=64GB hosts"
-  );
-  assert.ok(
-    codeText.includes('"useFp8"') &&
-      codeText.includes('"useSageAttention"') &&
-      codeText.includes("_can_use_torchao_fp8"),
-    "torchao FP8 quantization must be decoupled from SageAttention installation status"
-  );
-  assert.equal(
-    /if not ok_sage:[\s\S]{0,200}GPU_INFO\["useFp8Sage"\]\s*=\s*False/.test(codeText),
-    false,
-    "SageAttention install failure must not disable FP8 via useFp8Sage"
-  );
-  assert.ok(
-    codeText.includes("PipelineQuantizationConfig") &&
-      codeText.includes("TorchAoConfig") &&
-      codeText.includes("Float8WeightOnlyConfig") &&
-      codeText.includes("float8wo") &&
-      codeText.includes("low_cpu_mem_usage=True"),
-    "Wan 2.2 loader must quantize transformer/text_encoder on load with low_cpu_mem_usage=True"
+    "Notebook must probe system RAM"
   );
   assert.ok(
     codeText.includes("PIP_TARGET_DIR") &&
@@ -154,55 +136,58 @@ test("colab/google_flow_worker.ipynb implements all 6 taskTypes, profiles (Phase
       codeText.includes("no wheel for Python"),
     "Cell 2 must skip redundant sageattention installs on Python >= 3.13"
   );
+  // Architecture A invariants: headless ComfyUI + Kijai WanVideoWrapper + 2-stage ONNX gate + FP8 Scaled + LightX2V
   assert.ok(
-    codeText.includes('if GPU_INFO.get("vramTotalGb", 0.0) <= 26.0:') &&
-      codeText.includes('if GPU_INFO["vramTotalGb"] <= 26.0:') &&
-      codeText.includes("has_fp8_quant = bool(quantized_fp8 or text_encoder_fp8)") &&
-      codeText.includes('if has_fp8_quant and hasattr(pipe, "enable_group_offload"):') &&
-      codeText.includes('offload_type="leaf_level"') &&
-      codeText.includes("pipe.enable_sequential_cpu_offload()") &&
-      codeText.includes("use_group_stream = system_ram_gb > 64.0") &&
-      codeText.includes("use_stream=use_group_stream") &&
-      codeText.includes("DWposeDetector()"),
-    "Wan 2.2 on L4 (<=26GB VRAM) must disable TorchAoConfig FP8 so bfloat16 + sequential_cpu_offload avoids 17.7GB GPU residency, and construct DWposeDetector() without from_pretrained"
+    codeText.includes("class ComfyUIBridge") &&
+      codeText.includes('env["PYTHONPATH"]') &&
+      codeText.includes("bridge.stop()") &&
+      codeText.includes("bridge.free_vram") &&
+      codeText.includes("/interrupt") &&
+      codeText.includes("execution_error"),
+    "ComfyUIBridge must propagate PYTHONPATH, support /free + unload stop, WS execution_error, and /interrupt cancel fallback"
+  );
+  assert.ok(
+    codeText.includes("Wan2_2-Animate-14B_fp8_e4m3fn_scaled_KJ.safetensors") &&
+      codeText.includes("lightx2v_I2V_14B_480p_cfg_step_distill_rank64_bf16.safetensors") &&
+      codeText.includes("umt5-xxl-enc-fp8_e4m3fn.safetensors") &&
+      codeText.includes("Wan2_1_VAE_bf16.safetensors") &&
+      codeText.includes("clip_vision_h.safetensors") &&
+      codeText.includes("symlink_to"),
+    "Stage 2 must symlink pre-quantized FP8 Scaled Wan 2.2 Animate + LightX2V LoRA + UMT5/VAE/CLIP weights without double disk usage"
+  );
+  assert.ok(
+    codeText.includes("use_lightx2v") &&
+      codeText.includes("steps <= 10") &&
+      codeText.includes("WanVideoBlockSwap") &&
+      codeText.includes("blocks_to_swap") &&
+      codeText.includes("WanVideoAnimateEmbeds") &&
+      codeText.includes('mode == "mix"') &&
+      codeText.includes("ImageToMask"),
+    "Wan 2.2 ComfyUI workflow must gate LightX2V by steps <= 10, use WanVideoBlockSwap, and support mix mode masks"
+  );
+  assert.ok(
+    codeText.includes("_stage1_onnx_preprocess_and_gate") &&
+      codeText.includes("CUDAExecutionProvider") &&
+      codeText.includes("[ONNX_CUDA_FALLBACK]") &&
+      codeText.includes("[PREPROCESS_QUALITY_GATE]") &&
+      codeText.includes("yolov10m.onnx") &&
+      codeText.includes("vitpose_h_wholebody_model.onnx") &&
+      codeText.includes("minFaceHitRatio") &&
+      codeText.includes("allowLowQualityFallback"),
+    "Stage 1 must enforce CUDAExecutionProvider on YOLOv10m/ViTPose ONNX and fail fast via PREPROCESS_QUALITY_GATE"
+  );
+  const stage1CallIdx = codeText.indexOf("stage1 = _stage1_onnx_preprocess_and_gate(");
+  const stage2LinkIdx = codeText.indexOf('_link_hf_model_to_comfy("Kijai/WanVideo_comfy_fp8_scaled"');
+  assert.ok(
+    stage1CallIdx > 0 && stage2LinkIdx > stage1CallIdx,
+    "Stage 1 ONNX preprocess quality gate must execute BEFORE downloading/linking 22 GB Wan 2.2 main weights"
   );
   assert.ok(
     codeText.includes("_compute_wan_dimensions") &&
       codeText.includes("_resize_crop_to_fill") &&
-      codeText.includes("_extract_pose_video") &&
-      codeText.includes("_extract_face_video") &&
-      codeText.includes("_to_pil_rgb") &&
-      codeText.includes("_append_with_overlap_blend") &&
-      codeText.includes("prev_segment_conditioning_frames") &&
-      codeText.includes('params.get("prompt")'),
-    "Wan 2.2 motion_transfer must support adaptive crop-to-fill aspect ratio, pose/face preprocessing, float32->PIL normalization, cross-segment overlap blending, and custom prompt passthrough"
-  );
-  assert.ok(
-    codeText.includes("lbpcascade_animeface.xml") &&
-      codeText.includes("hand_and_face") &&
-      codeText.includes("[PREPROCESS_QUALITY_GATE]") &&
-      codeText.includes("minFaceHitRatio") &&
-      codeText.includes("allowLowQualityFallback"),
-    "motion_transfer must support anime face detection, hand_and_face pose extraction, and PREPROCESS_QUALITY_GATE fail-fast before loading Wan 2.2 14B"
-  );
-  const preprocessCallIdx = codeText.indexOf("all_face_frames, face_stats = _extract_face_video(");
-  const wanLoadCallIdx = codeText.indexOf("use_fp8_quant = _can_use_torchao_fp8()");
-  assert.ok(
-    preprocessCallIdx > 0 && wanLoadCallIdx > preprocessCallIdx,
-    "pose/face preprocessing and quality gate must execute BEFORE loading Wan 2.2 14B weights"
-  );
-  assert.equal(
-    codeText.includes("use_stream=True"),
-    false,
-    "Wan 2.2 must never hardcode use_stream=True (causes pinned CPU RAM OOM on Colab L4)"
-  );
-  assert.ok(
-    codeText.includes("motion_segments") && codeText.includes("_load_cached_seg_frames"),
-    "Wan 2.2 chunked inference must persist and reuse per-segment checkpoints"
-  );
-  assert.ok(
-    codeText.includes("总进度"),
-    "Wan 2.2 progress callback must emit overall progress alongside seg/step"
+      codeText.includes('params.get("prompt")') &&
+      codeText.includes("总进度"),
+    "motion_transfer must preserve adaptive crop-to-fill aspect ratio, custom prompt passthrough, and overall progress reporting"
   );
 
   // Constant-time auth & strong random token

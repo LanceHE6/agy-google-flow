@@ -391,7 +391,7 @@ export const MotionTransferConfigSchema = z
     prompt: z.string().default(""),
     mode: z.enum(["move", "mix"]).default("move"),
     resolution: z.enum(["480p", "720p"]).default("480p"),
-    steps: z.number().int().min(4).max(50).default(20),
+    steps: z.number().int().min(4).max(50).default(6),
     precompress: z.boolean().default(true),
     seed: z.number().int().nullable().default(null),
   })
@@ -399,7 +399,7 @@ export const MotionTransferConfigSchema = z
     prompt: "",
     mode: "move",
     resolution: "480p",
-    steps: 20,
+    steps: 6,
     precompress: true,
     seed: null,
   });
