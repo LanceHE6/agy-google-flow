@@ -457,6 +457,50 @@ test("GPU-variant notebooks (G4 / A100) stay byte-identical to base L4 cells and
     "Cell 3 must call _pad_mp4_tail_frames in mix mode when aligned_frames != num_frames"
   );
   assert.ok(cell3Src.includes('"-frames:v", str(int(num_frames))'), "Cell 3 must frame-accurately trim padded tail frames");
+  assert.ok(cell3Src.includes('"face_padding": 0'), "Cell 3 PoseAndFaceDetection must keep face_padding=0 for crisp face crops");
+  assert.ok(cell3Src.includes('"hand_stick_width": -1'), "Cell 3 DrawViTPose must keep hand_stick_width=-1 (1px at 720p)");
+  assert.ok(cell2Src.includes("def patch_wan_animate_hand_threshold("), "Cell 2 must provide dynamic anime hand threshold patch");
+
+  // Behavior test for Cell 2 patch_wan_animate_hand_threshold (idempotency + runtime override)
+  const handPatchTestPy = `
+import ast, os, sys, tempfile
+from pathlib import Path
+src = sys.stdin.read()
+tree = ast.parse(src)
+ns = {"Path": Path}
+for node in tree.body:
+    if isinstance(node, ast.FunctionDef) and node.name == "patch_wan_animate_hand_threshold":
+        mod = ast.Module(body=[node], type_ignores=[])
+        exec(compile(mod, "<nb2>", "exec"), ns)
+patch_fn = ns["patch_wan_animate_hand_threshold"]
+with tempfile.TemporaryDirectory() as td:
+    hv = Path(td) / "custom_nodes" / "ComfyUI-WanAnimatePreprocess" / "pose_utils" / "human_visualization.py"
+    hv.parent.mkdir(parents=True, exist_ok=True)
+    hv.write_text(
+        "def draw_handpose_new(canvas, keypoints, stickwidth_type='v2', hand_score_th=0.6, hand_stick_width=4):\\n"
+        "    eps = 0.01\\n"
+        "    return hand_score_th\\n",
+        encoding="utf-8",
+    )
+    assert patch_fn(Path(td)) is True
+    assert patch_fn(Path(td)) is True  # idempotent
+    patched_src = hv.read_text(encoding="utf-8")
+    th_file = Path(td) / "th.txt"
+    th_file.write_text("0.35", encoding="utf-8")
+    os.environ["GF_HAND_SCORE_TH_FILE"] = str(th_file)
+    mod_ns = {}
+    exec(compile(patched_src, str(hv), "exec"), mod_ns)
+    assert abs(mod_ns["draw_handpose_new"](None, None, hand_score_th=0.5) - 0.35) < 1e-6
+print("HAND_PATCH_OK")
+`;
+  let handPatchOut = "";
+  for (const pyBin of ["python3", "python"]) {
+    try {
+      handPatchOut = execFileSync(pyBin, ["-c", handPatchTestPy], { input: cell2Src, encoding: "utf8" });
+      break;
+    } catch {}
+  }
+  assert.ok(handPatchOut.trim().endsWith("HAND_PATCH_OK"), `Unexpected output: ${handPatchOut}`);
 
   // Behavior test for _compute_aligned_frames_up
   const alignTestPy = `

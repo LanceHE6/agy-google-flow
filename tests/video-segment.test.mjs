@@ -14,6 +14,7 @@ import {
   probeVideoMeta,
   resolveFfmpegBinary,
   sliceVideoSegment,
+  trimVideoHead,
 } from "../server/video-concat.mjs";
 
 function makeTempDir() {
@@ -197,4 +198,61 @@ test("detectSceneCuts, sliceVideoSegment, concatVideos, and muxOriginalAudio wor
     () => muxOriginalAudio({ videoPath: "", audioSourcePath: srcVideo }),
     /INVALID_ARGUMENT|有效的视频路径/
   );
+
+  // P0 + P1-2 regression:
+  // 1) outputPath WITHOUT .mp4 suffix (e.g. .trim_abc123) must succeed via explicit `-f mp4`
+  // 2) non-multiple-of-1/16s overlaps (0.2, 0.4, 0.5, 0.7s) must preserve exact 48 frames (3.0s @ 16fps) with zero drift
+  for (const ov of [0.2, 0.4, 0.5, 0.7]) {
+    const ovIn = path.join(dir, `ov_in_${String(ov).replace(".", "_")}.mp4`);
+    const totalFrames = Math.round((3.0 + ov) * 16);
+    execFileSync(
+      ffmpegBin,
+      [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        `color=c=blue:s=320x240:r=16`,
+        "-frames:v",
+        String(totalFrames),
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-video_track_timescale",
+        "16384",
+        ovIn,
+      ],
+      { timeout: 30000 }
+    );
+    const noExtOut = path.join(dir, `seg_ov_${String(ov).replace(".", "_")}.mp4.trim_abc123`);
+    const trimRes = await trimVideoHead({
+      inputPath: ovIn,
+      outputPath: noExtOut,
+      trimStartSec: ov,
+      targetDurationSec: 3.0,
+    });
+    assert.equal(trimRes.targetFrames, 48);
+    const trimmedMeta = await probeVideoMeta(noExtOut);
+    assert.ok(trimmedMeta.fps && Math.abs(trimmedMeta.fps - 16) < 0.2, `Expected 16fps for ov=${ov}, got ${trimmedMeta.fps}`);
+    assert.ok(
+      trimmedMeta.duration >= 2.95 && trimmedMeta.duration <= 3.05,
+      `Expected exact 3.0s (48 frames) for ov=${ov}, got ${trimmedMeta.duration}`
+    );
+    if (ov === 0.5) {
+      const seamConcat = path.join(dir, "seam_concat.mp4");
+      const seamRes = await concatVideos({
+        videoPaths: [slicePaths[0], noExtOut],
+        outputPath: seamConcat,
+        transition: "none",
+        muteOriginalAudio: true,
+      });
+      assert.equal(seamRes.engine, "ffmpeg-copy");
+    }
+  }
 });

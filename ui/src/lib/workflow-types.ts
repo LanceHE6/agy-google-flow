@@ -178,6 +178,7 @@ export interface MotionTransferNodeConfig {
   steps: number;
   poseStrengthSpatial?: number;
   poseStrengthTemporal?: number;
+  faceStrength?: number;
   stylePreset?: "general" | "anime";
   poseSmooth?: boolean;
   retargetPose?: boolean;
@@ -185,6 +186,7 @@ export interface MotionTransferNodeConfig {
   useRelightLora?: boolean;
   autoSplit?: boolean;
   maxSegmentSec?: number;
+  segmentOverlapSec?: number;
   sceneThreshold?: number;
   preserveAudio?: boolean;
   precompress: boolean;

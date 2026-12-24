@@ -1364,7 +1364,9 @@ test("motion_transfer auto-splits long video on scene cuts, resumes cached segme
   });
 
   const slicedCalls = [];
+  const trimmedCalls = [];
   const submittedSegKeys = [];
+  const submittedParams = [];
   const concatCalls = [];
   const muxCalls = [];
   let failSecondSegOnce = true;
@@ -1386,6 +1388,11 @@ test("motion_transfer auto-splits long video on scene cuts, resumes cached segme
       fs.writeFileSync(outputPath, Buffer.from(`slice:${startSec}:${durationSec}`));
       return { outputPath, startSec, durationSec, bytes: 20 };
     },
+    videoHeadTrimmer: async ({ inputPath, outputPath, trimStartSec, targetDurationSec }) => {
+      trimmedCalls.push({ trimStartSec, targetDurationSec });
+      fs.copyFileSync(inputPath, outputPath);
+      return { outputPath, trimmedSec: trimStartSec, targetFrames: Math.round(targetDurationSec * 16) };
+    },
     videoConcatenator: async ({ videoPaths, outputPath }) => {
       concatCalls.push(videoPaths.slice());
       fs.mkdirSync(path.dirname(outputPath), { recursive: true });
@@ -1400,8 +1407,9 @@ test("motion_transfer auto-splits long video on scene cuts, resumes cached segme
       async healthCheck() {
         return { ok: true, gpuName: "NVIDIA L4", capabilities: ["motion_transfer"] };
       },
-      async submitJob({ idempotencyKey }) {
+      async submitJob({ idempotencyKey, params }) {
         submittedSegKeys.push(idempotencyKey);
+        submittedParams.push(params);
         if (submittedSegKeys.length === 2 && failSecondSegOnce) {
           failSecondSegOnce = false;
           throw new FlowStoreError("REMOTE_WORKER_TIMEOUT", "Colab 断线超时");
@@ -1440,10 +1448,43 @@ test("motion_transfer auto-splits long video on scene cuts, resumes cached segme
   assert.equal(concatCalls[0].length, 3);
   assert.equal(muxCalls.length, 1);
   assert.equal(muxCalls[0].audioSourcePath, drvVid);
+  // Continuous-shot seg 2 (index=2, !isSceneCutStart) must slice with 0.5s leading overlap (16.5s, 9.5s)
+  // and call videoHeadTrimmer to discard 0.5s cold-start lead; scene-cut seg 1 must NOT overlap
+  assert.equal(slicedCalls[0].startSec, 0);
+  assert.equal(slicedCalls[1].startSec, 8);
+  assert.equal(slicedCalls[2].startSec, 16.5);
+  assert.equal(slicedCalls[2].durationSec, 9.5);
+  assert.equal(trimmedCalls.length, 1);
+  assert.equal(trimmedCalls[0].trimStartSec, 0.5);
+  assert.equal(trimmedCalls[0].targetDurationSec, 9);
+  // P1-1 regression: default faceStrength=1.0 is omitted so Colab can adapt to occluded/back-view faceRatio
+  assert.equal("faceStrength" in submittedParams[0], false);
 
   // Verify CU ledger recorded all 3 completed segments (3 * 36s = 108s on L4 @ 5 CU/h = 0.15 CU)
   const ledger = store.getRemoteLedger();
   assert.equal(ledger.totalRuntimeSec, 108);
+
+  // Explicit non-default faceStrength=1.2 MUST be forwarded to remote params
+  const wfCustomFace = wfStore.saveWorkflow({
+    name: "Explicit faceStrength Test",
+    nodes: [
+      { id: "c1", type: "media", position: { x: 0, y: 0 }, data: { config: { mediaPaths: [charImg] } } },
+      { id: "v1", type: "video_input", position: { x: 0, y: 120 }, data: { config: { videoPath: drvVid, precompress: false } } },
+      {
+        id: "mt",
+        type: "motion_transfer",
+        position: { x: 260, y: 60 },
+        data: { config: { resolution: "720p", steps: 6, autoSplit: false, precompress: false, faceStrength: 1.2 } },
+      },
+    ],
+    edges: [
+      { id: "e1", source: "c1", sourceHandle: "image", target: "mt", targetHandle: "character" },
+      { id: "e2", source: "v1", sourceHandle: "video", target: "mt", targetHandle: "drivingVideo" },
+    ],
+  });
+  const rFace = await runner.waitForRun(runner.startRun({ workflowId: wfCustomFace.id }).run.id, 5000);
+  assert.equal(rFace.run.status, "completed", rFace.run.error);
+  assert.equal(submittedParams[submittedParams.length - 1].faceStrength, 1.2);
 
   // P1-3 regression: force:true run interrupted mid-way MUST NOT reuse Run 1's disk cache on resume,
   // and a second waiting_worker pause during healthCheck MUST preserve Run 2's completedSegments
@@ -1465,6 +1506,10 @@ test("motion_transfer auto-splits long video on scene cuts, resumes cached segme
       fs.mkdirSync(path.dirname(outputPath), { recursive: true });
       fs.writeFileSync(outputPath, Buffer.from(`slice:${startSec}:${durationSec}`));
       return { outputPath, startSec, durationSec, bytes: 20 };
+    },
+    videoHeadTrimmer: async ({ inputPath, outputPath, trimStartSec }) => {
+      fs.copyFileSync(inputPath, outputPath);
+      return { outputPath, trimmedSec: trimStartSec, targetFrames: 144 };
     },
     videoConcatenator: async ({ videoPaths, outputPath }) => {
       fs.mkdirSync(path.dirname(outputPath), { recursive: true });

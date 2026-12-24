@@ -17,6 +17,7 @@ import {
   precompressVideo,
   probeVideoMeta,
   sliceVideoSegment,
+  trimVideoHead,
 } from "./video-concat.mjs";
 import {
   CLOUDFLARE_MAX_UPLOAD_BYTES,
@@ -243,6 +244,20 @@ function canonicalizeConfigForFingerprint(nodeType, rawConfig, { hasWiredBgm = f
     } else {
       cfg.retargetPose = true;
     }
+    if (engine === "steadydancer") {
+      delete cfg.faceStrength;
+    } else {
+      const rawFaceStr = cfg.faceStrength;
+      const clampedFaceStr =
+        rawFaceStr !== null && rawFaceStr !== undefined && rawFaceStr !== "" && Number.isFinite(Number(rawFaceStr))
+          ? Math.max(0, Math.min(1.5, Math.round(Number(rawFaceStr) * 100) / 100))
+          : 1.0;
+      if (clampedFaceStr === 1.0) {
+        delete cfg.faceStrength;
+      } else {
+        cfg.faceStrength = clampedFaceStr;
+      }
+    }
     if (cfg.mode !== "mix") {
       delete cfg.maskExpandPx;
       delete cfg.useRelightLora;
@@ -284,9 +299,20 @@ function canonicalizeConfigForFingerprint(nodeType, rawConfig, { hasWiredBgm = f
       } else {
         cfg.sceneThreshold = clampedThr;
       }
+      const rawOverlap = cfg.segmentOverlapSec;
+      const clampedOverlap =
+        rawOverlap !== null && rawOverlap !== undefined && rawOverlap !== "" && Number.isFinite(Number(rawOverlap))
+          ? Math.max(0, Math.min(1.5, Math.round(Number(rawOverlap) * 100) / 100))
+          : 0.5;
+      if (clampedOverlap === 0.5) {
+        delete cfg.segmentOverlapSec;
+      } else {
+        cfg.segmentOverlapSec = clampedOverlap;
+      }
     } else {
       cfg.autoSplit = false;
       delete cfg.maxSegmentSec;
+      delete cfg.segmentOverlapSec;
       delete cfg.sceneThreshold;
     }
     if (cfg.preserveAudio === undefined || cfg.preserveAudio === true) {
@@ -417,6 +443,7 @@ export class FlowWorkflowRunner {
     videoPrecompressor = precompressVideo,
     sceneCutDetector = detectSceneCuts,
     videoSlicer = sliceVideoSegment,
+    videoHeadTrimmer = trimVideoHead,
     audioMuxer = muxOriginalAudio,
     remoteWorkerClientFactory = null,
   } = {}) {
@@ -433,6 +460,7 @@ export class FlowWorkflowRunner {
     this.videoPrecompressor = videoPrecompressor;
     this.sceneCutDetector = sceneCutDetector;
     this.videoSlicer = videoSlicer;
+    this.videoHeadTrimmer = videoHeadTrimmer;
     this.audioMuxer = audioMuxer;
     this.remoteWorkerClientFactory = remoteWorkerClientFactory;
     this.activeRuns = new Map();
@@ -1424,6 +1452,16 @@ export class FlowWorkflowRunner {
         rawSceneThr !== null && rawSceneThr !== undefined && rawSceneThr !== "" && Number.isFinite(Number(rawSceneThr))
           ? Math.max(0.1, Math.min(0.8, Number(rawSceneThr)))
           : 0.35;
+      const rawOverlapSec = cfg.segmentOverlapSec;
+      const segmentOverlapSec =
+        rawOverlapSec !== null && rawOverlapSec !== undefined && rawOverlapSec !== "" && Number.isFinite(Number(rawOverlapSec))
+          ? Math.max(0, Math.min(1.5, Math.round(Number(rawOverlapSec) * 100) / 100))
+          : 0.5;
+      const rawFaceStr = cfg.faceStrength;
+      const faceStrength =
+        rawFaceStr !== null && rawFaceStr !== undefined && rawFaceStr !== "" && Number.isFinite(Number(rawFaceStr))
+          ? Math.max(0, Math.min(1.5, Math.round(Number(rawFaceStr) * 100) / 100))
+          : 1.0;
       const preserveAudio = cfg.preserveAudio !== false;
 
       let plannedSegments = [];
@@ -1538,6 +1576,7 @@ export class FlowWorkflowRunner {
         poseStrengthTemporal: Number.isFinite(Number(cfg.poseStrengthTemporal))
           ? Number(cfg.poseStrengthTemporal)
           : 1.0,
+        ...(engine === "wan22_animate" && Math.abs(faceStrength - 1.0) > 1e-6 ? { faceStrength } : {}),
         stylePreset: cfg.stylePreset === "anime" ? "anime" : "general",
         poseSmooth: cfg.poseSmooth !== false,
         retargetPose: engine === "wan22_animate" && Boolean(cfg.retargetPose),
@@ -1554,6 +1593,7 @@ export class FlowWorkflowRunner {
         effectiveMode,
         targetRes,
         preserveAudio,
+        segmentOverlapSec,
         plannedSegments,
         precompress: cfg.precompress !== false,
       };
@@ -1995,11 +2035,25 @@ export class FlowWorkflowRunner {
       const segTag = String(i + 1).padStart(3, "0");
       const segRangeLabel = `${seg.startSec.toFixed(1)}s-${seg.endSec.toFixed(1)}s`;
       const segPrefixLabel = `[分段 ${i + 1}/${totalSegs} · ${segRangeLabel}]`;
+      const rawOverlapLeadSec =
+        i > 0 && !seg.isSceneCutStart && Number(mtMeta.segmentOverlapSec) > 0
+          ? Math.round(
+              Math.min(
+                Number(mtMeta.segmentOverlapSec),
+                seg.startSec,
+                Math.max(0, 14.5 - seg.durationSec)
+              ) * 1000
+            ) / 1000
+          : 0;
+      const overlapLeadSec = rawOverlapLeadSec >= 0.0625 ? rawOverlapLeadSec : 0;
+      const sliceStartSec = Math.max(0, Math.round((seg.startSec - overlapLeadSec) * 1000) / 1000);
+      const sliceDurationSec = Math.round((seg.durationSec + overlapLeadSec) * 1000) / 1000;
       const segHash = sha256Json({
         fingerprint,
         index: i,
         startSec: seg.startSec,
         endSec: seg.endSec,
+        overlapLeadSec,
       }).slice(0, 10);
       const segOutPath = path.resolve(segDir, `seg_${segTag}_${segHash}.mp4`);
       if (!segOutPath.startsWith(segPrefix)) {
@@ -2040,8 +2094,8 @@ export class FlowWorkflowRunner {
         drivingPath: mtMeta.drivingPath,
         drivingSize: mtMeta.drivingSize,
         drivingMtime: mtMeta.drivingMtime,
-        startSec: seg.startSec,
-        durationSec: seg.durationSec,
+        startSec: sliceStartSec,
+        durationSec: sliceDurationSec,
         targetRes: mtMeta.targetRes,
         precompress: mtMeta.precompress,
       }).slice(0, 14);
@@ -2050,8 +2104,8 @@ export class FlowWorkflowRunner {
         await this.videoSlicer({
           inputPath: mtMeta.drivingPath,
           outputPath: segDrivingPath,
-          startSec: seg.startSec,
-          durationSec: seg.durationSec,
+          startSec: sliceStartSec,
+          durationSec: sliceDurationSec,
           targetResolution: mtMeta.precompress ? mtMeta.targetRes : "original",
           maxFps: 24,
           crf: 22,
@@ -2070,8 +2124,8 @@ export class FlowWorkflowRunner {
           maskPath: mtMeta.maskPath,
           maskSize: mtMeta.maskInfo?.size || 0,
           maskMtime: mtMeta.maskInfo?.mtimeMs || 0,
-          startSec: seg.startSec,
-          durationSec: seg.durationSec,
+          startSec: sliceStartSec,
+          durationSec: sliceDurationSec,
           targetRes: mtMeta.targetRes,
           precompress: mtMeta.precompress,
         }).slice(0, 14);
@@ -2080,8 +2134,8 @@ export class FlowWorkflowRunner {
           await this.videoSlicer({
             inputPath: mtMeta.maskPath,
             outputPath: segMaskPath,
-            startSec: seg.startSec,
-            durationSec: seg.durationSec,
+            startSec: sliceStartSec,
+            durationSec: sliceDurationSec,
             targetResolution: mtMeta.precompress ? mtMeta.targetRes : "original",
             maxFps: 24,
             crf: 18,
@@ -2189,7 +2243,31 @@ export class FlowWorkflowRunner {
         if (!fs.existsSync(tmpSegOut) || fs.statSync(tmpSegOut).size === 0) {
           throw new FlowStoreError("REMOTE_WORKER_ERROR", `${segPrefixLabel} 下载产物为空`);
         }
-        fs.renameSync(tmpSegOut, segOutPath);
+        if (overlapLeadSec >= 0.0625 && typeof this.videoHeadTrimmer === "function") {
+          const tmpTrimOut = path.resolve(
+            segDir,
+            `.trim_${crypto.randomBytes(3).toString("hex")}_${path.basename(segOutPath)}`
+          );
+          try {
+            await this.videoHeadTrimmer({
+              inputPath: tmpSegOut,
+              outputPath: tmpTrimOut,
+              trimStartSec: overlapLeadSec,
+              targetDurationSec: seg.durationSec,
+              signal,
+            });
+            fs.renameSync(tmpTrimOut, segOutPath);
+          } finally {
+            try {
+              if (fs.existsSync(tmpSegOut)) fs.unlinkSync(tmpSegOut);
+              if (fs.existsSync(tmpTrimOut)) fs.unlinkSync(tmpTrimOut);
+            } catch {
+              // ignore
+            }
+          }
+        } else {
+          fs.renameSync(tmpSegOut, segOutPath);
+        }
 
         recordSegUsageSafe(finalSegRuntimeSec, true);
         runCompletedSegments[String(i)] = segOutPath;

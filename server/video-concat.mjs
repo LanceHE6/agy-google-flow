@@ -1032,6 +1032,136 @@ export async function sliceVideoSegment({
 }
 
 /**
+ * Frame-accurately trims leading overlap seconds from a rendered video segment
+ * (discarding cold-start frames on continuous-shot splits) while keeping 16fps/h264/yuv420p
+ * compatible with lossless concat stream-copy.
+ */
+export async function trimVideoHead({
+  inputPath,
+  outputPath,
+  trimStartSec = 0,
+  targetDurationSec = null,
+  crf = 17,
+  signal,
+  execFileFn = nodeExecFile,
+  ffmpegBin,
+} = {}) {
+  checkAborted(signal);
+  const rawIn = String(inputPath || "").trim();
+  if (!rawIn || rawIn.includes("\0")) {
+    throw new FlowStoreError("INVALID_ARGUMENT", "视频去重叠裁切需要有效的输入路径 inputPath。");
+  }
+  const resolvedIn = path.resolve(rawIn);
+  if (!fs.existsSync(resolvedIn) || !fs.statSync(resolvedIn).isFile()) {
+    throw new FlowStoreError("NOT_FOUND", `找不到待裁切的视频文件：${resolvedIn}`);
+  }
+  const effTrim = Math.max(0, Number(trimStartSec) || 0);
+  const resolvedOut = outputPath ? path.resolve(String(outputPath).trim()) : resolvedIn;
+  if (!resolvedOut || resolvedOut.includes("\0")) {
+    throw new FlowStoreError("INVALID_ARGUMENT", "视频去重叠裁切需要有效的输出路径 outputPath。");
+  }
+  fs.mkdirSync(path.dirname(resolvedOut), { recursive: true });
+
+  if (effTrim <= 0.005) {
+    if (resolvedIn !== resolvedOut) {
+      fs.copyFileSync(resolvedIn, resolvedOut);
+    }
+    return { outputPath: resolvedOut, trimmedSec: 0, targetFrames: null };
+  }
+
+  const effectiveFfmpegBin =
+    typeof ffmpegBin === "string" && ffmpegBin.trim()
+      ? ffmpegBin.trim()
+      : execFileFn === nodeExecFile
+        ? resolveFfmpegBinary()
+        : "ffmpeg";
+
+  const meta = await probeVideoMeta(resolvedIn, { signal, execFileFn, ffmpegBin: effectiveFfmpegBin });
+  const effFps =
+    typeof meta?.fps === "number" && Number.isFinite(meta.fps) && meta.fps > 0 ? meta.fps : 16;
+  const skipFrames = Math.round(effTrim * effFps);
+  const effTargetDur =
+    targetDurationSec !== null &&
+    targetDurationSec !== undefined &&
+    targetDurationSec !== "" &&
+    Number.isFinite(Number(targetDurationSec)) &&
+    Number(targetDurationSec) > 0.05
+      ? Number(targetDurationSec)
+      : null;
+  const targetFrames = effTargetDur ? Math.max(1, Math.round(effTargetDur * effFps)) : null;
+
+  if (skipFrames <= 0 && !targetFrames) {
+    if (resolvedIn !== resolvedOut) {
+      fs.copyFileSync(resolvedIn, resolvedOut);
+    }
+    return { outputPath: resolvedOut, trimmedSec: 0, targetFrames: null };
+  }
+
+  const inPlace = resolvedOut === resolvedIn;
+  const tmpOut = inPlace
+    ? path.join(path.dirname(resolvedOut), `.trim_${crypto.randomBytes(4).toString("hex")}_${path.basename(resolvedOut)}`)
+    : resolvedOut;
+
+  const effCrf = Math.max(0, Math.min(51, Math.round(Number(crf ?? 17))));
+  const trimFilter = targetFrames
+    ? `trim=start_frame=${skipFrames}:end_frame=${skipFrames + targetFrames},setpts=PTS-STARTPTS`
+    : `trim=start_frame=${skipFrames},setpts=PTS-STARTPTS`;
+  const args = [
+    "-hide_banner",
+    "-loglevel",
+    "error",
+    "-y",
+    "-i",
+    resolvedIn,
+    "-vf",
+    trimFilter,
+    "-c:v",
+    "libx264",
+    "-preset",
+    "veryfast",
+    "-crf",
+    String(effCrf),
+    "-pix_fmt",
+    "yuv420p",
+    "-video_track_timescale",
+    "16384",
+    "-an",
+    "-movflags",
+    "+faststart",
+    "-f",
+    "mp4",
+    tmpOut,
+  ];
+
+  try {
+    await execFileAsync(effectiveFfmpegBin, args, { signal, timeout: 300000, execFileFn });
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpOut)) fs.unlinkSync(tmpOut);
+    } catch {
+      // ignore
+    }
+    if (err instanceof FlowStoreError) throw err;
+    if (isFfmpegMissingError(err)) {
+      throw new FlowStoreError(
+        "FFMPEG_NOT_FOUND",
+        "未检测到内置或系统 ffmpeg，无法执行分段前重叠裁切。"
+      );
+    }
+    const detail = String(err?.stderr || err?.message || "ffmpeg 裁切失败").trim().slice(-300);
+    throw new FlowStoreError("VIDEO_TRIM_FAILED", `分段前重叠裁切失败：${detail}`);
+  }
+
+  if (!fs.existsSync(tmpOut) || fs.statSync(tmpOut).size === 0) {
+    throw new FlowStoreError("VIDEO_TRIM_FAILED", "ffmpeg 未生成有效的裁切视频文件。");
+  }
+  if (inPlace) {
+    fs.renameSync(tmpOut, resolvedOut);
+  }
+  return { outputPath: resolvedOut, trimmedSec: effTrim, targetFrames };
+}
+
+/**
  * Losslessly muxes the original audio track from `audioSourcePath` onto `videoPath`.
  * Falls back to AAC 192k re-encode if the source audio codec is incompatible with MP4.
  */

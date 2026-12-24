@@ -30,6 +30,18 @@ export const MotionTransferNode: React.FC<NodeProps<RfWorkflowNode>> = ({
     0.1,
     Math.min(2.0, Number.isFinite(Number(cfg.poseStrengthTemporal)) ? Number(cfg.poseStrengthTemporal) : 1.0)
   );
+  const faceStrength = Math.max(
+    0.0,
+    Math.min(
+      1.5,
+      cfg.faceStrength !== null &&
+        cfg.faceStrength !== undefined &&
+        (cfg.faceStrength as unknown) !== "" &&
+        Number.isFinite(Number(cfg.faceStrength))
+        ? Number(cfg.faceStrength)
+        : 1.0
+    )
+  );
   const stylePreset: "general" | "anime" = cfg.stylePreset === "anime" ? "anime" : "general";
   const poseSmooth = cfg.poseSmooth !== false;
   const retargetPose = engine === "wan22_animate" && Boolean(cfg.retargetPose);
@@ -42,6 +54,18 @@ export const MotionTransferNode: React.FC<NodeProps<RfWorkflowNode>> = ({
   const maxSegmentSec = Math.max(
     4,
     Math.min(15, Number.isFinite(Number(cfg.maxSegmentSec)) ? Math.round(Number(cfg.maxSegmentSec)) : 12)
+  );
+  const segmentOverlapSec = Math.max(
+    0.0,
+    Math.min(
+      1.5,
+      cfg.segmentOverlapSec !== null &&
+        cfg.segmentOverlapSec !== undefined &&
+        (cfg.segmentOverlapSec as unknown) !== "" &&
+        Number.isFinite(Number(cfg.segmentOverlapSec))
+        ? Number(cfg.segmentOverlapSec)
+        : 0.5
+    )
   );
   const sceneThreshold = Math.max(
     0.1,
@@ -301,10 +325,56 @@ export const MotionTransferNode: React.FC<NodeProps<RfWorkflowNode>> = ({
           </>
         ) : null}
 
+        {engine === "wan22_animate" ? (
+          <div className="wf-field">
+            <div className="row-between">
+              <label>{t("wfMotionFaceStrength")}</label>
+              <span className="wf-mini-label tabular-nums">{faceStrength.toFixed(2)}</span>
+            </div>
+            <input
+              type="range"
+              className="flow-range-slider"
+              min={0.0}
+              max={1.5}
+              step={0.05}
+              value={faceStrength}
+              disabled={runtime.isPreset}
+              aria-label={t("wfMotionFaceStrength")}
+              onChange={(e) => {
+                const raw = Number(e.target.value);
+                if (!Number.isFinite(raw)) return;
+                const v = Math.max(0.0, Math.min(1.5, Math.round(raw * 100) / 100));
+                runtime.onUpdateNodeConfig(id, (prev) => ({ ...prev, faceStrength: v }));
+              }}
+            />
+          </div>
+        ) : null}
+
         <div className="wf-field">
           <div className="row-between">
             <label>{t("wfMotionStepsLabel")}</label>
             <span className="wf-mini-label tabular-nums">{steps}</span>
+          </div>
+          <div className="wf-seg-row" role="group" aria-label={t("wfMotionStepsLabel")} style={{ marginBottom: 4 }}>
+            {(
+              [
+                { v: 6, label: t("wfMotionStepsPresetFast") },
+                { v: 10, label: t("wfMotionStepsPresetRefine") },
+                { v: 16, label: t("wfMotionStepsPresetNative") },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.v}
+                type="button"
+                disabled={runtime.isPreset}
+                className={cn("wf-seg-btn", steps === opt.v && "active")}
+                onClick={() =>
+                  runtime.onUpdateNodeConfig(id, (prev) => ({ ...prev, steps: opt.v }))
+                }
+              >
+                {opt.label}
+              </button>
+            ))}
           </div>
           <input
             type="range"
@@ -379,50 +449,74 @@ export const MotionTransferNode: React.FC<NodeProps<RfWorkflowNode>> = ({
         </label>
 
         {autoSplit ? (
-          <div className="wf-field-row-2">
-            <div className="wf-field">
-              <div className="row-between">
-                <label>{t("wfMotionMaxSegmentSec")}</label>
-                <span className="wf-mini-label tabular-nums">{maxSegmentSec}s</span>
+          <>
+            <div className="wf-field-row-2">
+              <div className="wf-field">
+                <div className="row-between">
+                  <label>{t("wfMotionMaxSegmentSec")}</label>
+                  <span className="wf-mini-label tabular-nums">{maxSegmentSec}s</span>
+                </div>
+                <input
+                  type="range"
+                  className="flow-range-slider"
+                  min={4}
+                  max={15}
+                  step={1}
+                  value={maxSegmentSec}
+                  disabled={runtime.isPreset}
+                  aria-label={t("wfMotionMaxSegmentSec")}
+                  onChange={(e) => {
+                    const v = Math.max(4, Math.min(15, Math.round(Number(e.target.value) || 12)));
+                    runtime.onUpdateNodeConfig(id, (prev) => ({ ...prev, maxSegmentSec: v }));
+                  }}
+                />
               </div>
-              <input
-                type="range"
-                className="flow-range-slider"
-                min={4}
-                max={15}
-                step={1}
-                value={maxSegmentSec}
-                disabled={runtime.isPreset}
-                aria-label={t("wfMotionMaxSegmentSec")}
-                onChange={(e) => {
-                  const v = Math.max(4, Math.min(15, Math.round(Number(e.target.value) || 12)));
-                  runtime.onUpdateNodeConfig(id, (prev) => ({ ...prev, maxSegmentSec: v }));
-                }}
-              />
+              <div className="wf-field">
+                <div className="row-between">
+                  <label>{t("wfMotionSceneThreshold")}</label>
+                  <span className="wf-mini-label tabular-nums">{sceneThreshold.toFixed(2)}</span>
+                </div>
+                <input
+                  type="range"
+                  className="flow-range-slider"
+                  min={0.1}
+                  max={0.8}
+                  step={0.05}
+                  value={sceneThreshold}
+                  disabled={runtime.isPreset}
+                  aria-label={t("wfMotionSceneThreshold")}
+                  onChange={(e) => {
+                    const raw = Number(e.target.value);
+                    if (!Number.isFinite(raw)) return;
+                    const v = Math.max(0.1, Math.min(0.8, Math.round(raw * 100) / 100));
+                    runtime.onUpdateNodeConfig(id, (prev) => ({ ...prev, sceneThreshold: v }));
+                  }}
+                />
+              </div>
             </div>
             <div className="wf-field">
               <div className="row-between">
-                <label>{t("wfMotionSceneThreshold")}</label>
-                <span className="wf-mini-label tabular-nums">{sceneThreshold.toFixed(2)}</span>
+                <label>{t("wfMotionSegmentOverlapSec")}</label>
+                <span className="wf-mini-label tabular-nums">{segmentOverlapSec.toFixed(1)}s</span>
               </div>
               <input
                 type="range"
                 className="flow-range-slider"
-                min={0.1}
-                max={0.8}
-                step={0.05}
-                value={sceneThreshold}
+                min={0.0}
+                max={1.5}
+                step={0.1}
+                value={segmentOverlapSec}
                 disabled={runtime.isPreset}
-                aria-label={t("wfMotionSceneThreshold")}
+                aria-label={t("wfMotionSegmentOverlapSec")}
                 onChange={(e) => {
                   const raw = Number(e.target.value);
                   if (!Number.isFinite(raw)) return;
-                  const v = Math.max(0.1, Math.min(0.8, Math.round(raw * 100) / 100));
-                  runtime.onUpdateNodeConfig(id, (prev) => ({ ...prev, sceneThreshold: v }));
+                  const v = Math.max(0.0, Math.min(1.5, Math.round(raw * 10) / 10));
+                  runtime.onUpdateNodeConfig(id, (prev) => ({ ...prev, segmentOverlapSec: v }));
                 }}
               />
             </div>
-          </div>
+          </>
         ) : null}
 
         <label className="wf-checkbox-row">
