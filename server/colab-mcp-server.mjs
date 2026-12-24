@@ -27,12 +27,13 @@ import {
 export const COLAB_REPO_BLOB_BASE_URL =
   "https://colab.research.google.com/github/LanceHE6/agy-google-flow/blob/feat/v1.2.0-remote-gpu-worker/colab";
 
-export const DEFAULT_COLAB_GPU_PRIORITY = Object.freeze(["G4", "A100", "L4"]);
+export const DEFAULT_COLAB_GPU_PRIORITY = Object.freeze(["G4", "A100", "L4", "T4"]);
 
 export const COLAB_NOTEBOOK_URLS_BY_GPU = Object.freeze({
   G4: `${COLAB_REPO_BLOB_BASE_URL}/google_flow_worker_g4.ipynb`,
   A100: `${COLAB_REPO_BLOB_BASE_URL}/google_flow_worker_a100.ipynb`,
   L4: `${COLAB_REPO_BLOB_BASE_URL}/google_flow_worker.ipynb`,
+  T4: `${COLAB_REPO_BLOB_BASE_URL}/google_flow_worker_t4.ipynb`,
 });
 
 export const DEFAULT_COLAB_NOTEBOOK_URL =
@@ -77,7 +78,8 @@ export function normalizeColabGpuType(gpuType = "") {
   if (clean === "G4" || clean === "RTX PRO 6000" || clean === "RTX PRO 6000 BLACKWELL") return "G4";
   if (clean === "A100") return "A100";
   if (clean === "L4") return "L4";
-  throw new Error(`Unsupported gpu_type: "${gpuType}". Supported values: G4, A100, L4.`);
+  if (clean === "T4" || clean === "TESLA T4") return "T4";
+  throw new Error(`Unsupported gpu_type: "${gpuType}". Supported values: G4, A100, L4, T4.`);
 }
 
 export function resolveColabGpuNotebookUrl(gpuType = "L4") {
@@ -86,26 +88,30 @@ export function resolveColabGpuNotebookUrl(gpuType = "L4") {
 }
 
 export function buildColabFallbackCandidates(
-  allowedGpus = ["T4", "L4"],
+  allowedGpus = ["L4", "T4"],
   configuredColabUrl = "",
-  priority = DEFAULT_COLAB_GPU_PRIORITY
+  defaultPriority = DEFAULT_COLAB_GPU_PRIORITY
 ) {
   const customUrl = String(configuredColabUrl || "").trim();
   if (customUrl) {
     return [{ gpuType: "CUSTOM", notebookUrl: customUrl }];
   }
   const normalizedAllowed = Array.isArray(allowedGpus)
-    ? allowedGpus.map((g) => String(g || "").trim().toUpperCase()).filter(Boolean)
+    ? allowedGpus.map((g) => String(g || "").trim()).filter(Boolean)
     : [];
-  const allowAll = normalizedAllowed.length === 0;
-  const allowedSet = new Set(normalizedAllowed);
-  if (allowedSet.has("RTX PRO 6000") || allowedSet.has("RTX PRO 6000 BLACKWELL")) {
-    allowedSet.add("G4");
-  }
-  const order = Array.isArray(priority) && priority.length > 0 ? priority : DEFAULT_COLAB_GPU_PRIORITY;
+
+  // List order of `allowedGpus` directly defines GPU startup priority;
+  // when left empty (unrestricted), fall back to `defaultPriority`.
+  const sourceOrder =
+    normalizedAllowed.length > 0
+      ? normalizedAllowed
+      : Array.isArray(defaultPriority) && defaultPriority.length > 0
+        ? defaultPriority
+        : DEFAULT_COLAB_GPU_PRIORITY;
+
   const candidates = [];
   const seen = new Set();
-  for (const rawTier of order) {
+  for (const rawTier of sourceOrder) {
     let tier;
     try {
       tier = normalizeColabGpuType(rawTier);
@@ -113,7 +119,6 @@ export function buildColabFallbackCandidates(
       continue;
     }
     if (!tier || seen.has(tier)) continue;
-    if (!allowAll && !allowedSet.has(tier)) continue;
     seen.add(tier);
     candidates.push({
       gpuType: tier,
@@ -764,8 +769,8 @@ export function createColabMcpServer({
     name: OPEN_COLAB_TOOL_NAME,
     description:
       "Opens a connection to a Google Colab browser session and unlocks notebook editing tools. " +
-      "Accepts optional `notebook_url`, `gpu_type` (`G4` | `A100` | `L4`), and `force_reconnect` (boolean). " +
-      "Recommended GPU priority when allowed: `G4` -> `A100` -> `L4`; if a GPU tier is unavailable or downgraded, " +
+      "Accepts optional `notebook_url`, `gpu_type` (`G4` | `A100` | `L4` | `T4`), and `force_reconnect` (boolean). " +
+      "GPU fallback order follows the user's `remoteWorkerAllowedGpus` priority list; if a GPU tier is unavailable or downgraded, " +
       "call again with the next `gpu_type` and `force_reconnect: true`. " +
       "Returns a boolean representing whether the connection attempt succeeded.",
     inputSchema: {
@@ -778,9 +783,9 @@ export function createColabMcpServer({
         },
         gpu_type: {
           type: "string",
-          enum: ["G4", "A100", "L4"],
+          enum: ["G4", "A100", "L4", "T4"],
           description:
-            "Optional Colab GPU tier notebook to open (`G4` = RTX PRO 6000 96GB, `A100` = 40/80GB, `L4` = 24GB). Ignored when `notebook_url` is set.",
+            "Optional Colab GPU tier notebook to open (`G4` = RTX PRO 6000 96GB, `A100` = 40/80GB, `L4` = 24GB, `T4` = 16GB). Ignored when `notebook_url` is set.",
         },
         force_reconnect: {
           type: "boolean",

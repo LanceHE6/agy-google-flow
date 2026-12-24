@@ -1,11 +1,14 @@
 import * as React from "react";
 import {
+  ArrowDown,
   ArrowDownToLine,
+  ArrowUp,
   Check,
   ChevronDown,
   Cpu,
   ExternalLink,
   Info,
+  Plus,
   Power,
   RefreshCw,
   ShieldCheck,
@@ -272,6 +275,65 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         mask: draftSettings.remoteWorkerTokenMask || "••••",
       })
     : t("remoteWorkerTokenPlaceholder");
+
+  const PRESET_GPU_OPTIONS = React.useMemo(
+    () => [
+      { id: "G4", hint: "RTX PRO 6000 · ~10 CU/h" },
+      { id: "A100", hint: "40/80GB · ~12 CU/h" },
+      { id: "L4", hint: "24GB · ~5 CU/h" },
+      { id: "T4", hint: "16GB · ~2 CU/h" },
+    ],
+    []
+  );
+
+  const parsedAllowedGpus = React.useMemo(() => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const part of String(draftSettings.remoteWorkerAllowedGpus || "").split(",")) {
+      const clean = part.trim();
+      if (!clean) continue;
+      const key = clean.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(clean);
+    }
+    return out;
+  }, [draftSettings.remoteWorkerAllowedGpus]);
+
+  const setAllowedGpuList = React.useCallback(
+    (nextList: string[]) => {
+      onChangeField("remoteWorkerAllowedGpus", nextList.join(", "));
+    },
+    [onChangeField]
+  );
+
+  const moveAllowedGpu = React.useCallback(
+    (idx: number, delta: -1 | 1) => {
+      const target = idx + delta;
+      if (target < 0 || target >= parsedAllowedGpus.length) return;
+      const copy = [...parsedAllowedGpus];
+      const [moved] = copy.splice(idx, 1);
+      copy.splice(target, 0, moved);
+      setAllowedGpuList(copy);
+    },
+    [parsedAllowedGpus, setAllowedGpuList]
+  );
+
+  const removeAllowedGpu = React.useCallback(
+    (idx: number) => {
+      setAllowedGpuList(parsedAllowedGpus.filter((_, i) => i !== idx));
+    },
+    [parsedAllowedGpus, setAllowedGpuList]
+  );
+
+  const addPresetGpu = React.useCallback(
+    (gpuId: string) => {
+      const key = gpuId.toLowerCase();
+      if (parsedAllowedGpus.some((g) => g.toLowerCase() === key)) return;
+      setAllowedGpuList([...parsedAllowedGpus, gpuId]);
+    },
+    [parsedAllowedGpus, setAllowedGpuList]
+  );
 
   return (
     <Dialog
@@ -597,11 +659,97 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </div>
 
           <div className="param-grid" style={{ marginTop: 4 }}>
-            <div className="field">
+            <div className="field param-span-2">
               <label htmlFor="cfg-remote-allowed-gpus">{t("remoteWorkerAllowedGpusLabel")}</label>
+              <div className="muted-text" style={{ marginBottom: 4 }}>
+                {t("remoteWorkerGpuPriorityHint")}
+              </div>
+              <div className="settings-gpu-priority-box" id="settings-gpu-priority-list">
+                {parsedAllowedGpus.length > 0 ? (
+                  <ul className="settings-gpu-priority-list">
+                    {parsedAllowedGpus.map((gpu, idx) => {
+                      const presetMeta = PRESET_GPU_OPTIONS.find(
+                        (p) => p.id.toLowerCase() === gpu.toLowerCase()
+                      );
+                      return (
+                        <li
+                          key={`${gpu}-${idx}`}
+                          className="settings-gpu-priority-item"
+                          data-gpu-item={gpu}
+                        >
+                          <span className="settings-gpu-rank tabular-nums">#{idx + 1}</span>
+                          <span className="settings-gpu-name">{gpu}</span>
+                          {presetMeta ? (
+                            <span className="settings-gpu-meta">{presetMeta.hint}</span>
+                          ) : null}
+                          <div className="settings-gpu-actions">
+                            <button
+                              type="button"
+                              className="settings-gpu-icon-btn"
+                              title={t("remoteWorkerGpuMoveUp")}
+                              aria-label={`${t("remoteWorkerGpuMoveUp")} ${gpu}`}
+                              disabled={idx === 0}
+                              onClick={() => moveAllowedGpu(idx, -1)}
+                            >
+                              <ArrowUp size={12} strokeWidth={2} aria-hidden="true" />
+                            </button>
+                            <button
+                              type="button"
+                              className="settings-gpu-icon-btn"
+                              title={t("remoteWorkerGpuMoveDown")}
+                              aria-label={`${t("remoteWorkerGpuMoveDown")} ${gpu}`}
+                              disabled={idx === parsedAllowedGpus.length - 1}
+                              onClick={() => moveAllowedGpu(idx, 1)}
+                            >
+                              <ArrowDown size={12} strokeWidth={2} aria-hidden="true" />
+                            </button>
+                            <button
+                              type="button"
+                              className="settings-gpu-icon-btn is-danger"
+                              title={t("remoteWorkerGpuRemove")}
+                              aria-label={`${t("remoteWorkerGpuRemove")} ${gpu}`}
+                              onClick={() => removeAllowedGpu(idx)}
+                            >
+                              <X size={12} strokeWidth={2} aria-hidden="true" />
+                            </button>
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                ) : (
+                  <div className="settings-gpu-empty">{t("remoteWorkerGpuPriorityEmpty")}</div>
+                )}
+
+                <div className="settings-gpu-presets-row">
+                  <span className="settings-gpu-presets-label">
+                    {t("remoteWorkerGpuAddPresetLabel")}
+                  </span>
+                  {PRESET_GPU_OPTIONS.map((opt) => {
+                    const alreadyAdded = parsedAllowedGpus.some(
+                      (g) => g.toLowerCase() === opt.id.toLowerCase()
+                    );
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        className="settings-gpu-add-chip"
+                        data-add-gpu={opt.id}
+                        disabled={alreadyAdded}
+                        title={opt.hint}
+                        onClick={() => addPresetGpu(opt.id)}
+                      >
+                        <Plus size={10} strokeWidth={2.2} aria-hidden="true" />
+                        <span>{opt.id}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
               <input
                 id="cfg-remote-allowed-gpus"
                 type="text"
+                style={{ marginTop: 6 }}
                 placeholder={t("remoteWorkerAllowedGpusPlaceholder")}
                 value={draftSettings.remoteWorkerAllowedGpus}
                 onChange={(e) => onChangeField("remoteWorkerAllowedGpus", e.target.value)}

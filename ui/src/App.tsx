@@ -136,7 +136,7 @@ function buildDraftSettingsFromState(s: StudioState, fallbackLang: UiLanguage): 
   );
   const allowedGpus = Array.isArray(st.remoteWorkerAllowedGpus)
     ? st.remoteWorkerAllowedGpus.join(", ")
-    : "T4, L4";
+    : "L4, T4";
   return {
     proxyServer: st.proxyServer || "",
     flowUrl: st.flowUrl || "https://flow.google.com",

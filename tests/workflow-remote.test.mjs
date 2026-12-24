@@ -1267,7 +1267,7 @@ test("motion_transfer precompresses maskVideo in mix mode, strips mask/relight i
   assert.equal(r5.run.status, "completed", r5.run.error);
 });
 
-test("waiting_worker returns G4 -> A100 -> L4 fallback candidates filtered by remoteWorkerAllowedGpus", async (t) => {
+test("waiting_worker returns fallback candidates following exact remoteWorkerAllowedGpus priority order", async (t) => {
   const dir = makeTempDir();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
@@ -1282,7 +1282,7 @@ test("waiting_worker returns G4 -> A100 -> L4 fallback candidates filtered by re
     edges: [{ id: "e1", source: "p1", sourceHandle: "out", target: "bgm", targetHandle: "prompt" }],
   });
 
-  // 1. Default allowedGpus ["T4", "L4"] -> L4 only
+  // 1. Default allowedGpus ["L4", "T4"] -> L4 then T4
   const runnerDefault = new FlowWorkflowRunner({
     store,
     workflowStore: wfStore,
@@ -1294,17 +1294,154 @@ test("waiting_worker returns G4 -> A100 -> L4 fallback candidates filtered by re
   assert.ok(outDefault.colabNotebookUrl.endsWith("/google_flow_worker.ipynb"));
   assert.deepEqual(
     outDefault.colabFallbackCandidates.map((c) => c.gpuType),
-    ["L4"]
+    ["L4", "T4"]
   );
 
-  // 2. Allowed ["T4", "L4", "G4", "A100"] -> G4 -> A100 -> L4 priority order
-  store.updateSettings({ remoteWorkerAllowedGpus: ["T4", "L4", "G4", "A100"] });
+  // 2. User-ordered ["G4", "A100", "L4", "T4"] -> G4 -> A100 -> L4 -> T4
+  store.updateSettings({ remoteWorkerAllowedGpus: ["G4", "A100", "L4", "T4"] });
   const resMulti = await runnerDefault.waitForRun(runnerDefault.startRun({ workflowId: wf.id }).run.id, 5000);
   assert.equal(resMulti.run.status, "waiting_worker");
   const outMulti = resMulti.run.nodeStates.bgm.outputs;
   assert.ok(outMulti.colabNotebookUrl.endsWith("/google_flow_worker_g4.ipynb"));
   assert.deepEqual(
     outMulti.colabFallbackCandidates.map((c) => c.gpuType),
-    ["G4", "A100", "L4"]
+    ["G4", "A100", "L4", "T4"]
   );
+
+  // 3. Reordered ["A100", "L4", "G4"] -> A100 -> L4 -> G4
+  store.updateSettings({ remoteWorkerAllowedGpus: ["A100", "L4", "G4"] });
+  const resReordered = await runnerDefault.waitForRun(runnerDefault.startRun({ workflowId: wf.id }).run.id, 5000);
+  assert.equal(resReordered.run.status, "waiting_worker");
+  const outReordered = resReordered.run.nodeStates.bgm.outputs;
+  assert.ok(outReordered.colabNotebookUrl.endsWith("/google_flow_worker_a100.ipynb"));
+  assert.deepEqual(
+    outReordered.colabFallbackCandidates.map((c) => c.gpuType),
+    ["A100", "L4", "G4"]
+  );
+});
+
+test("motion_transfer auto-splits long video on scene cuts, resumes cached segments after mid-run disconnect, concats, and muxes original audio", async (t) => {
+  const dir = makeTempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const store = new FlowStore(dir);
+  store.updateSettings({
+    remoteWorkerUrl: "https://worker.trycloudflare.com",
+    remoteWorkerToken: "tok_seg_resume",
+    remoteWorkerAllowedGpus: ["L4"],
+  });
+  const wfStore = new FlowWorkflowStore(dir);
+  const charImg = path.join(dir, "char.png");
+  const drvVid = path.join(dir, "long_dance.mp4");
+  fs.writeFileSync(charImg, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+  fs.writeFileSync(drvVid, Buffer.from("fake-long-dance-26s"));
+
+  const wf = wfStore.saveWorkflow({
+    name: "Long Dance Auto-Split Test",
+    nodes: [
+      { id: "c1", type: "media", position: { x: 0, y: 0 }, data: { config: { mediaPaths: [charImg] } } },
+      { id: "v1", type: "video_input", position: { x: 0, y: 120 }, data: { config: { videoPath: drvVid, precompress: false } } },
+      {
+        id: "mt",
+        type: "motion_transfer",
+        position: { x: 260, y: 60 },
+        data: {
+          config: {
+            resolution: "720p",
+            steps: 6,
+            autoSplit: true,
+            maxSegmentSec: 12,
+            sceneThreshold: 0.35,
+            preserveAudio: true,
+          },
+        },
+      },
+    ],
+    edges: [
+      { id: "e1", source: "c1", sourceHandle: "image", target: "mt", targetHandle: "character" },
+      { id: "e2", source: "v1", sourceHandle: "video", target: "mt", targetHandle: "drivingVideo" },
+    ],
+  });
+
+  const slicedCalls = [];
+  const submittedSegKeys = [];
+  const concatCalls = [];
+  const muxCalls = [];
+  let failSecondSegOnce = true;
+
+  const runner = new FlowWorkflowRunner({
+    store,
+    workflowStore: wfStore,
+    jobRunner: { enqueue() { throw new Error("unexpected"); }, waitForJob: async () => ({}) },
+    sceneCutDetector: async () => ({
+      duration: 26.0,
+      hasAudio: true,
+      width: 1280,
+      height: 720,
+      sceneCuts: [8.0],
+    }),
+    videoSlicer: async ({ outputPath, startSec, durationSec }) => {
+      slicedCalls.push({ startSec, durationSec });
+      fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+      fs.writeFileSync(outputPath, Buffer.from(`slice:${startSec}:${durationSec}`));
+      return { outputPath, startSec, durationSec, bytes: 20 };
+    },
+    videoConcatenator: async ({ videoPaths, outputPath }) => {
+      concatCalls.push(videoPaths.slice());
+      fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+      fs.writeFileSync(outputPath, Buffer.from(`concat:${videoPaths.length}`));
+      return { outputPath, engine: "mock", clipCount: videoPaths.length };
+    },
+    audioMuxer: async ({ videoPath, audioSourcePath, outputPath }) => {
+      muxCalls.push({ videoPath, audioSourcePath, outputPath });
+      return { outputPath, audioMuxed: true, audioCodec: "copy" };
+    },
+    remoteWorkerClientFactory: () => ({
+      async healthCheck() {
+        return { ok: true, gpuName: "NVIDIA L4", capabilities: ["motion_transfer"] };
+      },
+      async submitJob({ idempotencyKey }) {
+        submittedSegKeys.push(idempotencyKey);
+        if (submittedSegKeys.length === 2 && failSecondSegOnce) {
+          failSecondSegOnce = false;
+          throw new FlowStoreError("REMOTE_WORKER_TIMEOUT", "Colab 断线超时");
+        }
+        return { jobId: `job_seg_${submittedSegKeys.length}`, status: "queued" };
+      },
+      async pollJobUntilDone(jobId) {
+        return { jobId, status: "completed", progress: 100, runtimeSec: 36.0, outputMeta: { mimeType: "video/mp4" } };
+      },
+      async downloadArtifact(jobId, destPath) {
+        fs.mkdirSync(path.dirname(destPath), { recursive: true });
+        fs.writeFileSync(destPath, Buffer.from(`rendered:${jobId}`));
+        return { path: destPath, bytes: 18 };
+      },
+      async cancelJob() { return { ok: true, cancelled: true }; },
+      async shutdown() { return { ok: true, shuttingDown: true }; },
+    }),
+  });
+
+  // First attempt: segment 1 succeeds and caches, segment 2 disconnects -> waiting_worker
+  const run1 = runner.startRun({ workflowId: wf.id }).run;
+  const paused = await runner.waitForRun(run1.id, 5000);
+  assert.equal(paused.run.status, "waiting_worker", paused.run.error);
+  assert.equal(paused.run.nodeStates.mt.outputs.completedSegmentCount, 1);
+  assert.equal(paused.run.nodeStates.mt.outputs.totalSegmentCount, 3);
+  assert.equal(submittedSegKeys.length, 2); // seg0 succeeded, seg1 timed out
+
+  // Resume run: segment 1 MUST hit disk cache (not re-submitted!), segments 2 & 3 run, concat + audio mux
+  const resumed = await runner.waitForRun(runner.resumeRun({ runId: run1.id }).run.id, 5000);
+  assert.equal(resumed.run.status, "completed", resumed.run.error);
+  assert.equal(submittedSegKeys.length, 4); // seg0(ok), seg1(fail), seg1(ok), seg2(ok) -> seg0 never retried!
+  assert.equal(resumed.run.nodeStates.mt.outputs.segmentCount, 3);
+  assert.equal(resumed.run.nodeStates.mt.outputs.cachedSegmentCount, 1);
+  assert.equal(resumed.run.nodeStates.mt.outputs.audioMuxed, true);
+  assert.equal(concatCalls.length, 1);
+  assert.equal(concatCalls[0].length, 3);
+  assert.equal(muxCalls.length, 1);
+  assert.equal(muxCalls[0].audioSourcePath, drvVid);
+
+  // Verify CU ledger recorded all 3 completed segments (3 * 36s = 108s on L4 @ 5 CU/h = 0.15 CU)
+  const ledger = store.getRemoteLedger();
+  assert.equal(ledger.totalRuntimeSec, 108);
 });

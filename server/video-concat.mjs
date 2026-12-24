@@ -148,7 +148,13 @@ function normalizeTransitionDuration(val) {
   return Math.max(0.2, Math.min(2.0, Math.round(n * 10) / 10));
 }
 
-export async function probeVideoMeta(videoPath, { signal, execFileFn = nodeExecFile, ffmpegBin = "ffmpeg" } = {}) {
+export async function probeVideoMeta(videoPath, { signal, execFileFn = nodeExecFile, ffmpegBin } = {}) {
+  const effectiveFfmpegBin =
+    typeof ffmpegBin === "string" && ffmpegBin.trim()
+      ? ffmpegBin.trim()
+      : execFileFn === nodeExecFile
+        ? resolveFfmpegBinary()
+        : "ffmpeg";
   try {
     const { stdout } = await execFileAsync(
       "ffprobe",
@@ -191,7 +197,7 @@ export async function probeVideoMeta(videoPath, { signal, execFileFn = nodeExecF
   // Fallback when system ffprobe is unavailable (e.g. bundled ffmpeg-static only ships ffmpeg):
   // parse Duration / resolution / codec / audio stream from `ffmpeg -hide_banner -i <videoPath>` stderr.
   try {
-    await execFileAsync(ffmpegBin, ["-hide_banner", "-i", videoPath], {
+    await execFileAsync(effectiveFfmpegBin, ["-hide_banner", "-i", videoPath], {
       signal,
       timeout: 15000,
       execFileFn,
@@ -691,4 +697,403 @@ export async function precompressVideo({
     targetResolution: normRes,
     maxFps: effFps,
   };
+}
+
+/**
+ * Pure planner that splits a video timeline into segments without crossing detected scene cuts,
+ * evenly subdividing any single long shot that exceeds `maxSegmentSec`.
+ */
+export function planVideoSegments({
+  durationSec,
+  sceneCuts = [],
+  maxSegmentSec = 12,
+  minSegmentSec = 1.5,
+} = {}) {
+  const total = Number(durationSec);
+  if (!Number.isFinite(total) || total <= 0) {
+    return [];
+  }
+  const effMax = Math.max(4, Math.min(15, Number(maxSegmentSec) || 12));
+  const effMin = Math.max(0.5, Math.min(effMax / 2, Number(minSegmentSec) || 1.5));
+
+  const sortedCuts = Array.isArray(sceneCuts)
+    ? sceneCuts
+        .map((v) => Number(v))
+        .filter((v) => Number.isFinite(v) && v >= effMin && v <= total - effMin)
+        .sort((a, b) => a - b)
+    : [];
+
+  const filteredCuts = [];
+  let prevCut = 0;
+  for (const t of sortedCuts) {
+    if (t - prevCut >= effMin && total - t >= effMin) {
+      filteredCuts.push(t);
+      prevCut = t;
+    }
+  }
+
+  const shotBounds = [0, ...filteredCuts, total];
+  const segments = [];
+  for (let i = 0; i < shotBounds.length - 1; i += 1) {
+    const shotStart = shotBounds[i];
+    const shotEnd = shotBounds[i + 1];
+    const shotLen = shotEnd - shotStart;
+    if (shotLen <= 0.05) continue;
+
+    if (shotLen <= effMax + 0.25) {
+      segments.push({
+        index: segments.length,
+        startSec: Math.round(shotStart * 1000) / 1000,
+        endSec: Math.round(shotEnd * 1000) / 1000,
+        durationSec: Math.round(shotLen * 1000) / 1000,
+        isSceneCutStart: i > 0,
+      });
+    } else {
+      const numParts = Math.max(2, Math.ceil(shotLen / effMax));
+      const partLen = shotLen / numParts;
+      for (let p = 0; p < numParts; p += 1) {
+        const s = shotStart + p * partLen;
+        const e = p === numParts - 1 ? shotEnd : shotStart + (p + 1) * partLen;
+        const d = Math.max(0.1, e - s);
+        segments.push({
+          index: segments.length,
+          startSec: Math.round(s * 1000) / 1000,
+          endSec: Math.round(e * 1000) / 1000,
+          durationSec: Math.round(d * 1000) / 1000,
+          isSceneCutStart: i > 0 && p === 0,
+        });
+      }
+    }
+  }
+
+  return segments;
+}
+
+export function parseSceneCutsFromFfmpegStderr(stderr = "") {
+  const text = String(stderr || "");
+  const cuts = [];
+  const re = /pts_time:\s*([0-9]+(?:\.[0-9]+)?)/g;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    const val = Number(m[1]);
+    if (Number.isFinite(val) && val > 0) {
+      cuts.push(val);
+    }
+  }
+  return cuts;
+}
+
+/**
+ * Detects hard scene-cut timestamps via FFmpeg `select='gt(scene,threshold)',showinfo`.
+ */
+export async function detectSceneCuts({
+  inputPath,
+  threshold = 0.35,
+  minSegmentSec = 1.5,
+  signal,
+  execFileFn = nodeExecFile,
+  ffmpegBin,
+} = {}) {
+  checkAborted(signal);
+  const cleanIn = String(inputPath || "").trim();
+  if (!cleanIn || cleanIn.includes("\0")) {
+    throw new FlowStoreError("INVALID_ARGUMENT", "切镜检测需要有效的输入视频路径 inputPath。");
+  }
+  const resolvedIn = path.resolve(cleanIn);
+  if (!fs.existsSync(resolvedIn)) {
+    throw new FlowStoreError("NOT_FOUND", `找不到要检测切镜的视频文件：${resolvedIn}`);
+  }
+
+  const meta = await probeVideoMeta(resolvedIn, { signal, execFileFn, ffmpegBin });
+  if (!meta?.probed || !Number.isFinite(meta.duration) || meta.duration <= 0) {
+    return {
+      duration: null,
+      hasAudio: Boolean(meta?.hasAudio),
+      width: meta?.width ?? null,
+      height: meta?.height ?? null,
+      sceneCuts: [],
+    };
+  }
+
+  const effThr = Math.max(0.1, Math.min(0.8, Number(threshold) || 0.35));
+  const effMin = Math.max(0.5, Number(minSegmentSec) || 1.5);
+  const effectiveFfmpegBin =
+    typeof ffmpegBin === "string" && ffmpegBin.trim()
+      ? ffmpegBin.trim()
+      : execFileFn === nodeExecFile
+        ? resolveFfmpegBinary()
+        : "ffmpeg";
+
+  const args = [
+    "-hide_banner",
+    "-loglevel",
+    "info",
+    "-i",
+    resolvedIn,
+    "-an",
+    "-vf",
+    `select='gt(scene,${effThr.toFixed(2)})',showinfo`,
+    "-vsync",
+    "vfr",
+    "-f",
+    "null",
+    "-",
+  ];
+
+  let stderr = "";
+  try {
+    const res = await execFileAsync(effectiveFfmpegBin, args, {
+      signal,
+      timeout: 300000,
+      execFileFn,
+    });
+    stderr = res?.stderr || "";
+  } catch (err) {
+    if (err instanceof FlowStoreError) throw err;
+    if (isFfmpegMissingError(err)) {
+      throw new FlowStoreError(
+        "FFMPEG_NOT_FOUND",
+        "未检测到内置或系统 ffmpeg，无法执行视频切镜检测。"
+      );
+    }
+    // Non-fatal fallback: keep whatever showinfo lines were printed before failure
+    stderr = String(err?.stderr || "");
+  }
+
+  const rawCuts = parseSceneCutsFromFfmpegStderr(stderr);
+  const filtered = [];
+  let prev = 0;
+  for (const t of rawCuts.sort((a, b) => a - b)) {
+    if (t >= effMin && t - prev >= effMin && meta.duration - t >= effMin) {
+      filtered.push(Math.round(t * 1000) / 1000);
+      prev = t;
+    }
+  }
+
+  return {
+    duration: meta.duration,
+    hasAudio: Boolean(meta.hasAudio),
+    width: meta.width,
+    height: meta.height,
+    sceneCuts: filtered,
+  };
+}
+
+/**
+ * Slices a frame-accurate segment from an input video (optionally scaling/capping FPS).
+ */
+export async function sliceVideoSegment({
+  inputPath,
+  outputPath,
+  startSec = 0,
+  durationSec,
+  targetResolution = "480p",
+  maxFps = 24,
+  crf = 22,
+  includeAudio = false,
+  signal,
+  execFileFn = nodeExecFile,
+  ffmpegBin,
+} = {}) {
+  checkAborted(signal);
+  const cleanIn = String(inputPath || "").trim();
+  if (!cleanIn || cleanIn.includes("\0")) {
+    throw new FlowStoreError("INVALID_ARGUMENT", "视频切片需要有效的输入路径 inputPath。");
+  }
+  const resolvedIn = path.resolve(cleanIn);
+  if (!fs.existsSync(resolvedIn)) {
+    throw new FlowStoreError("NOT_FOUND", `找不到要切片的视频文件：${resolvedIn}`);
+  }
+  if (!outputPath || typeof outputPath !== "string" || outputPath.includes("\0")) {
+    throw new FlowStoreError("INVALID_ARGUMENT", "视频切片需要有效的输出路径 outputPath。");
+  }
+  const resolvedOut = path.resolve(outputPath);
+  if (resolvedIn === resolvedOut) {
+    throw new FlowStoreError("INVALID_ARGUMENT", "视频切片输入与输出路径不能相同。");
+  }
+  const effStart = Math.max(0, Number(startSec) || 0);
+  const effDur = Number(durationSec);
+  if (!Number.isFinite(effDur) || effDur <= 0.05) {
+    throw new FlowStoreError("INVALID_ARGUMENT", "视频切片需要有效的时长 durationSec (> 0.05s)。");
+  }
+
+  fs.mkdirSync(path.dirname(resolvedOut), { recursive: true });
+  const normRes =
+    targetResolution === "720p" || targetResolution === "original" ? targetResolution : "480p";
+  const effFps = Math.max(12, Math.min(60, Math.round(Number(maxFps) || 24)));
+  const effCrf = Math.max(0, Math.min(51, Math.round(Number(crf ?? 22))));
+  const maxShortSide = normRes === "720p" ? 720 : normRes === "480p" ? 480 : null;
+  const vfFilter = maxShortSide
+    ? `scale='if(gt(min(iw,ih),${maxShortSide}),if(lt(iw,ih),${maxShortSide},-2),trunc(iw/2)*2)':'if(gt(min(iw,ih),${maxShortSide}),if(lt(iw,ih),-2,${maxShortSide}),trunc(ih/2)*2)',fps=${effFps}`
+    : `scale=trunc(iw/2)*2:trunc(ih/2)*2,fps=${effFps}`;
+
+  const effectiveFfmpegBin =
+    typeof ffmpegBin === "string" && ffmpegBin.trim()
+      ? ffmpegBin.trim()
+      : execFileFn === nodeExecFile
+        ? resolveFfmpegBinary()
+        : "ffmpeg";
+
+  const args = [
+    "-hide_banner",
+    "-loglevel",
+    "error",
+    "-y",
+    "-ss",
+    effStart.toFixed(3),
+    "-i",
+    resolvedIn,
+    "-t",
+    effDur.toFixed(3),
+    "-vf",
+    vfFilter,
+    "-c:v",
+    "libx264",
+    "-preset",
+    "veryfast",
+    "-crf",
+    String(effCrf),
+    "-pix_fmt",
+    "yuv420p",
+  ];
+  if (includeAudio) {
+    args.push("-c:a", "aac", "-b:a", "128k");
+  } else {
+    args.push("-an");
+  }
+  args.push("-movflags", "+faststart", resolvedOut);
+
+  try {
+    await execFileAsync(effectiveFfmpegBin, args, { signal, timeout: 300000, execFileFn });
+  } catch (err) {
+    try {
+      if (fs.existsSync(resolvedOut)) fs.unlinkSync(resolvedOut);
+    } catch {
+      // ignore
+    }
+    if (err instanceof FlowStoreError) throw err;
+    if (isFfmpegMissingError(err)) {
+      throw new FlowStoreError(
+        "FFMPEG_NOT_FOUND",
+        "未检测到内置或系统 ffmpeg，无法执行视频切片。"
+      );
+    }
+    const detail = String(err?.stderr || err?.message || "ffmpeg 执行失败").trim().slice(-300);
+    throw new FlowStoreError("VIDEO_SLICE_FAILED", `视频切片失败：${detail}`);
+  }
+
+  if (!fs.existsSync(resolvedOut) || fs.statSync(resolvedOut).size === 0) {
+    throw new FlowStoreError("VIDEO_SLICE_FAILED", "ffmpeg 未生成有效的切片视频文件。");
+  }
+
+  return {
+    outputPath: resolvedOut,
+    startSec: effStart,
+    durationSec: effDur,
+    bytes: fs.statSync(resolvedOut).size,
+  };
+}
+
+/**
+ * Losslessly muxes the original audio track from `audioSourcePath` onto `videoPath`.
+ * Falls back to AAC 192k re-encode if the source audio codec is incompatible with MP4.
+ */
+export async function muxOriginalAudio({
+  videoPath,
+  audioSourcePath,
+  outputPath,
+  signal,
+  execFileFn = nodeExecFile,
+  ffmpegBin,
+} = {}) {
+  checkAborted(signal);
+  const resolvedVideo = path.resolve(String(videoPath || "").trim());
+  const resolvedAudioSrc = path.resolve(String(audioSourcePath || "").trim());
+  if (!fs.existsSync(resolvedVideo)) {
+    throw new FlowStoreError("NOT_FOUND", `找不到待回贴音轨的视频：${resolvedVideo}`);
+  }
+  if (!fs.existsSync(resolvedAudioSrc)) {
+    throw new FlowStoreError("NOT_FOUND", `找不到原音轨来源视频：${resolvedAudioSrc}`);
+  }
+
+  const audioMeta = await probeVideoMeta(resolvedAudioSrc, { signal, execFileFn, ffmpegBin });
+  if (!audioMeta?.hasAudio) {
+    return { outputPath: resolvedVideo, audioMuxed: false, audioCodec: null };
+  }
+
+  const resolvedOut = outputPath ? path.resolve(String(outputPath).trim()) : resolvedVideo;
+  fs.mkdirSync(path.dirname(resolvedOut), { recursive: true });
+  const inPlace = resolvedOut === resolvedVideo;
+  const tmpOut = inPlace
+    ? path.join(path.dirname(resolvedOut), `.mux_${crypto.randomBytes(4).toString("hex")}_${path.basename(resolvedOut)}`)
+    : resolvedOut;
+
+  const effectiveFfmpegBin =
+    typeof ffmpegBin === "string" && ffmpegBin.trim()
+      ? ffmpegBin.trim()
+      : execFileFn === nodeExecFile
+        ? resolveFfmpegBinary()
+        : "ffmpeg";
+
+  const runMux = async (audioArgs) => {
+    const args = [
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-y",
+      "-i",
+      resolvedVideo,
+      "-i",
+      resolvedAudioSrc,
+      "-map",
+      "0:v:0",
+      "-map",
+      "1:a:0",
+      "-c:v",
+      "copy",
+      ...audioArgs,
+      "-shortest",
+      "-movflags",
+      "+faststart",
+      tmpOut,
+    ];
+    await execFileAsync(effectiveFfmpegBin, args, { signal, timeout: 300000, execFileFn });
+  };
+
+  let usedCodec = "copy";
+  try {
+    try {
+      await runMux(["-c:a", "copy"]);
+    } catch (copyErr) {
+      if (copyErr instanceof FlowStoreError || isFfmpegMissingError(copyErr)) {
+        throw copyErr;
+      }
+      usedCodec = "aac";
+      await runMux(["-c:a", "aac", "-b:a", "192k"]);
+    }
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpOut)) fs.unlinkSync(tmpOut);
+    } catch {
+      // ignore
+    }
+    if (err instanceof FlowStoreError) throw err;
+    if (isFfmpegMissingError(err)) {
+      throw new FlowStoreError(
+        "FFMPEG_NOT_FOUND",
+        "未检测到内置或系统 ffmpeg，无法回贴原视频音轨。"
+      );
+    }
+    const detail = String(err?.stderr || err?.message || "ffmpeg 混流失败").trim().slice(-300);
+    throw new FlowStoreError("AUDIO_MUX_FAILED", `回贴原视频音轨失败：${detail}`);
+  }
+
+  if (!fs.existsSync(tmpOut) || fs.statSync(tmpOut).size === 0) {
+    throw new FlowStoreError("AUDIO_MUX_FAILED", "ffmpeg 未生成有效的带音轨视频。");
+  }
+  if (inPlace) {
+    fs.renameSync(tmpOut, resolvedOut);
+  }
+
+  return { outputPath: resolvedOut, audioMuxed: true, audioCodec: usedCodec };
 }

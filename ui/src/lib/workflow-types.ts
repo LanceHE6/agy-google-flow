@@ -183,6 +183,10 @@ export interface MotionTransferNodeConfig {
   retargetPose?: boolean;
   maskExpandPx?: number;
   useRelightLora?: boolean;
+  autoSplit?: boolean;
+  maxSegmentSec?: number;
+  sceneThreshold?: number;
+  preserveAudio?: boolean;
   precompress: boolean;
   seed: number | null;
 }

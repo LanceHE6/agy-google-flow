@@ -15,6 +15,7 @@ const BASE_PATH = path.join(COLAB_DIR, "google_flow_worker.ipynb");
 const VARIANTS = [
   { file: "google_flow_worker_g4.ipynb", gpuType: "G4" },
   { file: "google_flow_worker_a100.ipynb", gpuType: "A100" },
+  { file: "google_flow_worker_t4.ipynb", gpuType: "T4" },
 ];
 
 const baseNb = JSON.parse(fs.readFileSync(BASE_PATH, "utf8"));

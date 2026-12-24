@@ -573,7 +573,7 @@ export class FlowStore {
         minCreditsReserve: 50,
         remoteWorkerUrl: "",
         remoteWorkerToken: "",
-        remoteWorkerAllowedGpus: ["T4", "L4"],
+        remoteWorkerAllowedGpus: ["L4", "T4"],
         remoteWorkerMonthlyCuCap: 160,
         remoteWorkerIdleTimeoutMin: 15,
         remoteWorkerMaxSessionMin: 60,
@@ -970,9 +970,17 @@ export class FlowStore {
     }
     if (patch.remoteWorkerAllowedGpus !== undefined) {
       if (Array.isArray(patch.remoteWorkerAllowedGpus)) {
-        next.remoteWorkerAllowedGpus = patch.remoteWorkerAllowedGpus
-          .map((g) => String(g || "").trim())
-          .filter(Boolean);
+        const deduped = [];
+        const seen = new Set();
+        for (const raw of patch.remoteWorkerAllowedGpus) {
+          const item = String(raw || "").trim();
+          if (!item) continue;
+          const key = item.toLowerCase();
+          if (seen.has(key)) continue;
+          seen.add(key);
+          deduped.push(item);
+        }
+        next.remoteWorkerAllowedGpus = deduped;
       }
     }
     if (patch.remoteWorkerMonthlyCuCap !== undefined) {

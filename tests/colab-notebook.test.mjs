@@ -455,6 +455,7 @@ test("GPU-variant notebooks (G4 / A100) stay byte-identical to base L4 cells and
   for (const { file, gpuType } of [
     { file: "google_flow_worker_g4.ipynb", gpuType: "G4" },
     { file: "google_flow_worker_a100.ipynb", gpuType: "A100" },
+    { file: "google_flow_worker_t4.ipynb", gpuType: "T4" },
   ]) {
     const variantPath = path.join(colabDir, file);
     assert.ok(fs.existsSync(variantPath), `Missing GPU variant notebook: ${file}`);

@@ -141,7 +141,7 @@ export const DEFAULT_STUDIO_STATE: StudioState = {
     remoteWorkerUrl: "",
     remoteWorkerTokenSet: false,
     remoteWorkerTokenMask: "",
-    remoteWorkerAllowedGpus: ["T4", "L4"],
+    remoteWorkerAllowedGpus: ["L4", "T4"],
     remoteWorkerMonthlyCuCap: 160,
     remoteWorkerIdleTimeoutMin: 15,
     remoteWorkerMaxSessionMin: 60,

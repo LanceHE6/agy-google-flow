@@ -404,6 +404,10 @@ export const MotionTransferConfigSchema = z
     retargetPose: z.boolean().default(false),
     maskExpandPx: z.number().int().min(0).max(64).default(16),
     useRelightLora: z.boolean().default(false),
+    autoSplit: z.boolean().default(true),
+    maxSegmentSec: z.number().min(4).max(15).default(12),
+    sceneThreshold: z.number().min(0.1).max(0.8).default(0.35),
+    preserveAudio: z.boolean().default(true),
     precompress: z.boolean().default(true),
     seed: z.number().int().nullable().default(null),
   })
@@ -420,6 +424,10 @@ export const MotionTransferConfigSchema = z
     retargetPose: false,
     maskExpandPx: 16,
     useRelightLora: false,
+    autoSplit: true,
+    maxSegmentSec: 12,
+    sceneThreshold: 0.35,
+    preserveAudio: true,
     precompress: true,
     seed: null,
   });

@@ -9,7 +9,15 @@ import {
 } from "./store.mjs";
 import { sanitizeErrorMessage } from "./browser.mjs";
 import { extractVideoFrame } from "./frame-extractor.mjs";
-import { concatVideos, precompressVideo, probeVideoMeta } from "./video-concat.mjs";
+import {
+  concatVideos,
+  detectSceneCuts,
+  muxOriginalAudio,
+  planVideoSegments,
+  precompressVideo,
+  probeVideoMeta,
+  sliceVideoSegment,
+} from "./video-concat.mjs";
 import {
   CLOUDFLARE_MAX_UPLOAD_BYTES,
   isLoopbackHost,
@@ -253,6 +261,35 @@ function canonicalizeConfigForFingerprint(nodeType, rawConfig, { hasWiredBgm = f
         cfg.useRelightLora = true;
       }
     }
+    const autoSplit = cfg.autoSplit !== false;
+    if (autoSplit) {
+      delete cfg.autoSplit;
+      const clampedMaxSeg = Number.isFinite(Number(cfg.maxSegmentSec))
+        ? Math.max(4, Math.min(15, Math.round(Number(cfg.maxSegmentSec) * 10) / 10))
+        : 12;
+      if (clampedMaxSeg === 12) {
+        delete cfg.maxSegmentSec;
+      } else {
+        cfg.maxSegmentSec = clampedMaxSeg;
+      }
+      const clampedThr = Number.isFinite(Number(cfg.sceneThreshold))
+        ? Math.max(0.1, Math.min(0.8, Math.round(Number(cfg.sceneThreshold) * 100) / 100))
+        : 0.35;
+      if (clampedThr === 0.35) {
+        delete cfg.sceneThreshold;
+      } else {
+        cfg.sceneThreshold = clampedThr;
+      }
+    } else {
+      cfg.autoSplit = false;
+      delete cfg.maxSegmentSec;
+      delete cfg.sceneThreshold;
+    }
+    if (cfg.preserveAudio === undefined || cfg.preserveAudio === true) {
+      delete cfg.preserveAudio;
+    } else {
+      cfg.preserveAudio = false;
+    }
   }
   return cfg;
 }
@@ -374,6 +411,9 @@ export class FlowWorkflowRunner {
     frameExtractor = extractVideoFrame,
     videoConcatenator = concatVideos,
     videoPrecompressor = precompressVideo,
+    sceneCutDetector = detectSceneCuts,
+    videoSlicer = sliceVideoSegment,
+    audioMuxer = muxOriginalAudio,
     remoteWorkerClientFactory = null,
   } = {}) {
     if (!store) throw new Error("FlowWorkflowRunner requires store");
@@ -387,6 +427,9 @@ export class FlowWorkflowRunner {
     this.frameExtractor = frameExtractor;
     this.videoConcatenator = videoConcatenator;
     this.videoPrecompressor = videoPrecompressor;
+    this.sceneCutDetector = sceneCutDetector;
+    this.videoSlicer = videoSlicer;
+    this.audioMuxer = audioMuxer;
     this.remoteWorkerClientFactory = remoteWorkerClientFactory;
     this.activeRuns = new Map();
     this.waiters = new Map();
@@ -1214,6 +1257,7 @@ export class FlowWorkflowRunner {
     const taskType = node.type;
     const files = {};
     let params = {};
+    let mtMeta = null;
 
     const precompDir = path.resolve(
       this.workflowStore.workflowPrecompressedDir ||
@@ -1290,9 +1334,44 @@ export class FlowWorkflowRunner {
         }
       }
 
-      let effectiveDrivingPath = drivingPath;
       const targetRes = cfg.resolution === "720p" ? "720p" : "480p";
       const targetMaxDim = targetRes === "720p" ? 720 : 480;
+      const autoSplit = cfg.autoSplit !== false;
+      const maxSegmentSec = Number.isFinite(Number(cfg.maxSegmentSec))
+        ? Math.max(4, Math.min(15, Number(cfg.maxSegmentSec)))
+        : 12;
+      const sceneThreshold = Number.isFinite(Number(cfg.sceneThreshold))
+        ? Math.max(0.1, Math.min(0.8, Number(cfg.sceneThreshold)))
+        : 0.35;
+      const preserveAudio = cfg.preserveAudio !== false;
+
+      let plannedSegments = [];
+      let detectedHasAudio = false;
+      if (autoSplit && typeof this.sceneCutDetector === "function") {
+        try {
+          const detected = await this.sceneCutDetector({
+            inputPath: drivingPath,
+            threshold: sceneThreshold,
+            minSegmentSec: 1.5,
+            signal,
+          });
+          detectedHasAudio = Boolean(detected?.hasAudio);
+          if (detected && Number.isFinite(Number(detected.duration)) && Number(detected.duration) > 0) {
+            plannedSegments = planVideoSegments({
+              durationSec: Number(detected.duration),
+              sceneCuts: Array.isArray(detected.sceneCuts) ? detected.sceneCuts : [],
+              maxSegmentSec,
+              minSegmentSec: 1.5,
+            });
+          }
+        } catch (err) {
+          if (err instanceof FlowStoreError && err.code === "CANCELLED") {
+            throw err;
+          }
+          // Non-fatal fallback: if ffmpeg is unavailable or input is non-media in tests, continue single-pass
+          plannedSegments = [];
+        }
+      }
 
       const maybePrecompressVideo = async (srcPath, srcSize, srcMtime, prefix) => {
         if (cfg.precompress === false || isPathInsideDir(srcPath, precompDir)) {
@@ -1332,16 +1411,28 @@ export class FlowWorkflowRunner {
         return preRes?.outputPath || preOutPath;
       };
 
-      effectiveDrivingPath = await maybePrecompressVideo(drivingPath, drivingSize, drivingMtime, "mt_pre");
-
       files.referenceImage = charPath;
       if (auxCharPath) {
         files.auxReferenceImage = auxCharPath;
       }
-      files.drivingVideo = effectiveDrivingPath;
-      if (maskPath && effectiveMode === "mix") {
-        files.maskVideo = await maybePrecompressVideo(maskPath, maskInfo.size, maskInfo.mtimeMs, "mt_mask");
+      if (plannedSegments.length <= 1) {
+        const effectiveDrivingPath = await maybePrecompressVideo(
+          drivingPath,
+          drivingSize,
+          drivingMtime,
+          "mt_pre"
+        );
+        files.drivingVideo = effectiveDrivingPath;
+        if (maskPath && effectiveMode === "mix") {
+          files.maskVideo = await maybePrecompressVideo(
+            maskPath,
+            maskInfo.size,
+            maskInfo.mtimeMs,
+            "mt_mask"
+          );
+        }
       }
+
       const maskExpandPx = Number.isFinite(Number(cfg.maskExpandPx))
         ? Math.max(0, Math.min(64, Math.round(Number(cfg.maskExpandPx))))
         : 16;
@@ -1363,6 +1454,19 @@ export class FlowWorkflowRunner {
         maskExpandPx,
         useRelightLora: effectiveMode === "mix" && Boolean(cfg.useRelightLora),
         seed: cfg.seed ?? null,
+      };
+      mtMeta = {
+        drivingPath,
+        drivingSize,
+        drivingMtime,
+        maskPath,
+        maskInfo,
+        effectiveMode,
+        targetRes,
+        preserveAudio,
+        detectedHasAudio,
+        plannedSegments,
+        precompress: cfg.precompress !== false,
       };
     } else if (taskType === "sfx_gen") {
       const { value: rawVideo } = getSingleInput("video");
@@ -1440,7 +1544,7 @@ export class FlowWorkflowRunner {
       const configuredColabUrl = String(settings.remoteWorkerColabUrl || "").trim();
       const allowedGpus = Array.isArray(settings.remoteWorkerAllowedGpus)
         ? settings.remoteWorkerAllowedGpus
-        : ["T4", "L4"];
+        : ["L4", "T4"];
       const colabFallbackCandidates = buildColabFallbackCandidates(
         allowedGpus,
         configuredColabUrl,
@@ -1528,6 +1632,26 @@ export class FlowWorkflowRunner {
 
     activeEntry.usedRemoteWorker = true;
     activeEntry.lastRemoteClient = client;
+
+    if (taskType === "motion_transfer" && mtMeta && mtMeta.plannedSegments.length > 1) {
+      return this._executeSegmentedMotionTransfer({
+        node,
+        run,
+        signal,
+        activeEntry,
+        fingerprint,
+        isForcedBypass,
+        nodeStates,
+        client,
+        health,
+        isNonLoopback,
+        baseFiles: files,
+        params,
+        mtMeta,
+        precompDir,
+        buildWaitingWorkerResult,
+      });
+    }
 
     const idempotencyKey = isForcedBypass ? `${fingerprint}:force:${run.id}` : fingerprint;
     const submitRes = await client.submitJob({
@@ -1652,6 +1776,29 @@ export class FlowWorkflowRunner {
 
       recordUsageSafe(finalRuntimeSec, true);
 
+      let audioMuxed = false;
+      if (
+        taskType === "motion_transfer" &&
+        mtMeta?.preserveAudio &&
+        mtMeta?.drivingPath &&
+        typeof this.audioMuxer === "function"
+      ) {
+        try {
+          const muxRes = await this.audioMuxer({
+            videoPath: destPath,
+            audioSourcePath: mtMeta.drivingPath,
+            outputPath: destPath,
+            signal,
+          });
+          audioMuxed = Boolean(muxRes?.audioMuxed);
+        } catch (muxErr) {
+          if (muxErr instanceof FlowStoreError && muxErr.code === "CANCELLED") {
+            throw muxErr;
+          }
+          // Non-fatal fallback if source audio cannot be probed/muxed
+        }
+      }
+
       if (taskType === "bgm_gen" || taskType === "sfx_gen") {
         return {
           kind: "completed",
@@ -1679,6 +1826,7 @@ export class FlowWorkflowRunner {
         outputs: {
           video: destPath,
           jobId: remoteJobId,
+          ...(taskType === "motion_transfer" ? { audioMuxed } : {}),
         },
       };
     } catch (err) {
@@ -1699,6 +1847,395 @@ export class FlowWorkflowRunner {
         activeEntry.activeRemoteJob = null;
       }
     }
+  }
+
+  async _executeSegmentedMotionTransfer({
+    node,
+    run,
+    signal,
+    activeEntry,
+    fingerprint,
+    isForcedBypass,
+    nodeStates,
+    client,
+    health,
+    isNonLoopback,
+    baseFiles,
+    params,
+    mtMeta,
+    precompDir,
+    buildWaitingWorkerResult,
+  }) {
+    const segments = mtMeta.plannedSegments || [];
+    const totalSegs = segments.length;
+    const remoteDir = path.resolve(
+      this.workflowStore.workflowRemoteDir ||
+        path.join(this.workflowStore.dataDir, "workflow-remote")
+    );
+    fs.mkdirSync(remoteDir, { recursive: true });
+    const remotePrefix = remoteDir.endsWith(path.sep) ? remoteDir : remoteDir + path.sep;
+
+    const safeRunId = sanitizeSafeId(run.id, "run");
+    const safeNodeId = sanitizeSafeId(node.id, "node");
+    const fpPrefix =
+      String(fingerprint || "").slice(0, 12) || crypto.randomBytes(4).toString("hex");
+    const segDir = path.resolve(remoteDir, "segments", fpPrefix);
+    if (!segDir.startsWith(remotePrefix)) {
+      throw new FlowStoreError("INVALID_ARGUMENT", "分段缓存输出路径越界");
+    }
+    fs.mkdirSync(segDir, { recursive: true });
+    const segPrefix = segDir.endsWith(path.sep) ? segDir : segDir + path.sep;
+
+    const prevRunCompleted =
+      nodeStates?.[node.id]?.outputs?.completedSegments &&
+      typeof nodeStates[node.id].outputs.completedSegments === "object"
+        ? { ...nodeStates[node.id].outputs.completedSegments }
+        : {};
+    const runCompletedSegments = { ...prevRunCompleted };
+
+    const updateNodeProgress = (pct, message, extraOutputs = null) => {
+      if (signal.aborted) return;
+      const latestRun = this.workflowStore.getRun(run.id);
+      if (
+        !latestRun ||
+        latestRun.status === "completed" ||
+        latestRun.status === "failed" ||
+        latestRun.status === "cancelled"
+      ) {
+        return;
+      }
+      const nextNodeStates = structuredClone(latestRun.nodeStates || {});
+      if (!nextNodeStates[node.id] || nextNodeStates[node.id].status !== "running") {
+        return;
+      }
+      const clamped = Math.max(0, Math.min(100, Math.round(pct)));
+      nextNodeStates[node.id].progress = clamped;
+      nextNodeStates[node.id].progressMessage = message;
+      if (extraOutputs && typeof extraOutputs === "object") {
+        nextNodeStates[node.id].outputs = {
+          ...(nextNodeStates[node.id].outputs && typeof nextNodeStates[node.id].outputs === "object"
+            ? nextNodeStates[node.id].outputs
+            : {}),
+          ...extraOutputs,
+        };
+      }
+      if (nodeStates?.[node.id]) {
+        nodeStates[node.id].progress = clamped;
+        nodeStates[node.id].progressMessage = message;
+        if (extraOutputs && typeof extraOutputs === "object") {
+          nodeStates[node.id].outputs = {
+            ...(nodeStates[node.id].outputs && typeof nodeStates[node.id].outputs === "object"
+              ? nodeStates[node.id].outputs
+              : {}),
+            ...extraOutputs,
+          };
+        }
+      }
+      this.workflowStore.updateRun(run.id, { nodeStates: nextNodeStates });
+    };
+
+    const completedSegmentPaths = [];
+    let lastRemoteJobId = "";
+    let cachedCount = 0;
+
+    for (let i = 0; i < totalSegs; i += 1) {
+      if (signal.aborted) {
+        throw new FlowStoreError("CANCELLED", "工作流已取消");
+      }
+      const seg = segments[i];
+      const segTag = String(i + 1).padStart(3, "0");
+      const segRangeLabel = `${seg.startSec.toFixed(1)}s-${seg.endSec.toFixed(1)}s`;
+      const segPrefixLabel = `[分段 ${i + 1}/${totalSegs} · ${segRangeLabel}]`;
+      const segHash = sha256Json({
+        fingerprint,
+        index: i,
+        startSec: seg.startSec,
+        endSec: seg.endSec,
+      }).slice(0, 10);
+      const segOutPath = path.resolve(segDir, `seg_${segTag}_${segHash}.mp4`);
+      if (!segOutPath.startsWith(segPrefix)) {
+        throw new FlowStoreError("INVALID_ARGUMENT", "单段输出路径越界");
+      }
+
+      const canReuseDiskCache =
+        (!isForcedBypass || runCompletedSegments[String(i)] === segOutPath) &&
+        fs.existsSync(segOutPath) &&
+        fs.statSync(segOutPath).size > 0;
+
+      if (canReuseDiskCache) {
+        cachedCount += 1;
+        runCompletedSegments[String(i)] = segOutPath;
+        completedSegmentPaths.push(segOutPath);
+        updateNodeProgress(
+          Math.round(((i + 1) / totalSegs) * 92),
+          `${segPrefixLabel} 命中本地缓存，跳过`,
+          { completedSegments: { ...runCompletedSegments } }
+        );
+        continue;
+      }
+
+      if (typeof this.store.assertRemoteBudget === "function") {
+        this.store.assertRemoteBudget({ gpuName: health.gpuName || "" });
+      }
+
+      updateNodeProgress(
+        Math.round((i / totalSegs) * 92),
+        `${segPrefixLabel} 正在切分驱动片段...`
+      );
+
+      fs.mkdirSync(precompDir, { recursive: true });
+      const segInKey = sha256Json({
+        drivingPath: mtMeta.drivingPath,
+        drivingSize: mtMeta.drivingSize,
+        drivingMtime: mtMeta.drivingMtime,
+        startSec: seg.startSec,
+        durationSec: seg.durationSec,
+        targetRes: mtMeta.targetRes,
+        precompress: mtMeta.precompress,
+      }).slice(0, 14);
+      const segDrivingPath = path.resolve(precompDir, `mt_seg_${segTag}_${segInKey}.mp4`);
+      if (!fs.existsSync(segDrivingPath) || fs.statSync(segDrivingPath).size === 0) {
+        await this.videoSlicer({
+          inputPath: mtMeta.drivingPath,
+          outputPath: segDrivingPath,
+          startSec: seg.startSec,
+          durationSec: seg.durationSec,
+          targetResolution: mtMeta.precompress ? mtMeta.targetRes : "original",
+          maxFps: 24,
+          crf: 22,
+          includeAudio: false,
+          signal,
+        });
+      }
+
+      const segFiles = {
+        ...baseFiles,
+        drivingVideo: segDrivingPath,
+      };
+
+      if (mtMeta.maskPath && mtMeta.effectiveMode === "mix") {
+        const segMaskKey = sha256Json({
+          maskPath: mtMeta.maskPath,
+          maskSize: mtMeta.maskInfo?.size || 0,
+          maskMtime: mtMeta.maskInfo?.mtimeMs || 0,
+          startSec: seg.startSec,
+          durationSec: seg.durationSec,
+          targetRes: mtMeta.targetRes,
+          precompress: mtMeta.precompress,
+        }).slice(0, 14);
+        const segMaskPath = path.resolve(precompDir, `mt_segmask_${segTag}_${segMaskKey}.mp4`);
+        if (!fs.existsSync(segMaskPath) || fs.statSync(segMaskPath).size === 0) {
+          await this.videoSlicer({
+            inputPath: mtMeta.maskPath,
+            outputPath: segMaskPath,
+            startSec: seg.startSec,
+            durationSec: seg.durationSec,
+            targetResolution: mtMeta.precompress ? mtMeta.targetRes : "original",
+            maxFps: 24,
+            crf: 18,
+            includeAudio: false,
+            signal,
+          });
+        }
+        segFiles.maskVideo = segMaskPath;
+      }
+
+      if (isNonLoopback) {
+        let segUploadBytes = 0;
+        for (const fp of Object.values(segFiles).filter(Boolean)) {
+          segUploadBytes += fs.statSync(fp).size;
+        }
+        if (segUploadBytes > CLOUDFLARE_MAX_UPLOAD_BYTES) {
+          const sizeMb = (segUploadBytes / (1024 * 1024)).toFixed(1);
+          throw new FlowStoreError(
+            "REMOTE_PAYLOAD_TOO_LARGE",
+            `${segPrefixLabel} 上传体积 (${sizeMb} MiB) 超过非本机 Tunnel 上限 (95 MiB)，请减小单段时长或开启预压缩后重试。`
+          );
+        }
+      }
+
+      const segIdempotencyKey = isForcedBypass
+        ? `${fingerprint}:seg${i}:force:${run.id}`
+        : `${fingerprint}:seg${i}:${segHash}`;
+
+      let remoteJobId = "";
+      let lastKnownRuntimeSec = 0;
+      let segUsageRecorded = false;
+      const recordSegUsageSafe = (runtimeSecVal, allowZero = false) => {
+        if (segUsageRecorded) return;
+        const cleanSec = Number.isFinite(Number(runtimeSecVal))
+          ? Math.max(0, Number(runtimeSecVal))
+          : 0;
+        if (!allowZero && cleanSec <= 0) return;
+        segUsageRecorded = true;
+        if (typeof this.store.recordRemoteUsage === "function") {
+          try {
+            this.store.recordRemoteUsage({
+              gpuName: health.gpuName || "",
+              runtimeSec: cleanSec,
+            });
+          } catch {
+            // ignore ledger persistence error
+          }
+        }
+      };
+
+      const tmpSegOut = `${segOutPath}.part_${crypto.randomBytes(3).toString("hex")}`;
+      try {
+        const submitRes = await client.submitJob({
+          taskType: "motion_transfer",
+          idempotencyKey: segIdempotencyKey,
+          params,
+          files: segFiles,
+          signal,
+        });
+        remoteJobId = submitRes?.jobId || "";
+        if (!remoteJobId) {
+          throw new FlowStoreError(
+            "REMOTE_WORKER_ERROR",
+            `${segPrefixLabel} Remote GPU Worker 未返回有效的 jobId`
+          );
+        }
+        lastRemoteJobId = remoteJobId;
+        activeEntry.activeRemoteJob = { client, jobId: remoteJobId };
+
+        if (signal.aborted) {
+          const cancelRes = await client.cancelJob(remoteJobId).catch(() => null);
+          recordSegUsageSafe(cancelRes?.runtimeSec ?? lastKnownRuntimeSec, false);
+          throw new FlowStoreError("CANCELLED", "工作流已取消");
+        }
+
+        const jobStatus = await client.pollJobUntilDone(remoteJobId, {
+          signal,
+          onProgress: (prog) => {
+            if (signal.aborted) return;
+            const rt = Number(prog?.runtimeSec);
+            if (Number.isFinite(rt) && rt > lastKnownRuntimeSec) {
+              lastKnownRuntimeSec = rt;
+            }
+            const segPct = Number.isFinite(Number(prog?.progress))
+              ? Math.max(0, Math.min(100, Number(prog.progress)))
+              : 0;
+            const overallPct = Math.round(((i + segPct / 100) / totalSegs) * 92);
+            const msg =
+              typeof prog?.message === "string" && prog.message.trim()
+                ? `${segPrefixLabel} ${prog.message.trim()}`
+                : `${segPrefixLabel} 渲染中 (${Math.round(segPct)}%)`;
+            updateNodeProgress(overallPct, msg);
+          },
+        });
+
+        const finalSegRuntimeSec = Number.isFinite(Number(jobStatus?.runtimeSec))
+          ? Math.max(lastKnownRuntimeSec, Number(jobStatus.runtimeSec))
+          : lastKnownRuntimeSec;
+
+        await client.downloadArtifact(remoteJobId, tmpSegOut, {
+          kind: "primary",
+          expectedSha256: jobStatus?.outputMeta?.sha256 || "",
+          signal,
+        });
+        if (!fs.existsSync(tmpSegOut) || fs.statSync(tmpSegOut).size === 0) {
+          throw new FlowStoreError("REMOTE_WORKER_ERROR", `${segPrefixLabel} 下载产物为空`);
+        }
+        fs.renameSync(tmpSegOut, segOutPath);
+
+        recordSegUsageSafe(finalSegRuntimeSec, true);
+        runCompletedSegments[String(i)] = segOutPath;
+        completedSegmentPaths.push(segOutPath);
+        updateNodeProgress(
+          Math.round(((i + 1) / totalSegs) * 92),
+          `${segPrefixLabel} 已完成并缓存`,
+          { completedSegments: { ...runCompletedSegments } }
+        );
+      } catch (err) {
+        try {
+          if (fs.existsSync(tmpSegOut)) fs.unlinkSync(tmpSegOut);
+        } catch {
+          // ignore
+        }
+        let errRuntimeSec = Math.max(
+          lastKnownRuntimeSec,
+          Number.isFinite(Number(err?.runtimeSec)) ? Number(err.runtimeSec) : 0
+        );
+        if (errRuntimeSec <= 0 && remoteJobId && !signal.aborted) {
+          const remoteInfo = await client.getJob(remoteJobId).catch(() => null);
+          if (remoteInfo && Number.isFinite(Number(remoteInfo.runtimeSec))) {
+            errRuntimeSec = Math.max(errRuntimeSec, Number(remoteInfo.runtimeSec));
+          }
+        }
+        recordSegUsageSafe(errRuntimeSec, false);
+
+        if (!signal.aborted && WORKER_PAUSE_ERROR_CODES.has(err?.code)) {
+          const pauseRes = buildWaitingWorkerResult(
+            err.code,
+            `${segPrefixLabel} Remote GPU Worker 离线或超时（已完成 ${i}/${totalSegs} 段已本地缓存），重新启动 Worker 后将自动从本段续跑。`
+          );
+          pauseRes.outputs.completedSegments = { ...runCompletedSegments };
+          pauseRes.outputs.completedSegmentCount = i;
+          pauseRes.outputs.totalSegmentCount = totalSegs;
+          return pauseRes;
+        }
+        throw err;
+      } finally {
+        if (remoteJobId && activeEntry.activeRemoteJob?.jobId === remoteJobId) {
+          activeEntry.activeRemoteJob = null;
+        }
+      }
+    }
+
+    const destFilename = `${safeRunId}_${safeNodeId}_${fpPrefix}.mp4`;
+    const destPath = path.resolve(remoteDir, destFilename);
+    if (!destPath.startsWith(remotePrefix)) {
+      throw new FlowStoreError("INVALID_ARGUMENT", "远程拼接产物输出路径越界");
+    }
+
+    updateNodeProgress(94, `正在无缝拼接 ${totalSegs} 个分段...`);
+    await this.videoConcatenator({
+      videoPaths: completedSegmentPaths,
+      outputPath: destPath,
+      transition: "none",
+      muteOriginalAudio: true,
+      signal,
+    });
+
+    let audioMuxed = false;
+    if (mtMeta.preserveAudio && typeof this.audioMuxer === "function") {
+      updateNodeProgress(97, "正在无损回贴原视频音轨...");
+      try {
+        const muxRes = await this.audioMuxer({
+          videoPath: destPath,
+          audioSourcePath: mtMeta.drivingPath,
+          outputPath: destPath,
+          signal,
+        });
+        audioMuxed = Boolean(muxRes?.audioMuxed);
+      } catch (muxErr) {
+        if (muxErr instanceof FlowStoreError && muxErr.code === "CANCELLED") {
+          throw muxErr;
+        }
+        // Non-fatal if source has no playable audio track
+      }
+    }
+
+    updateNodeProgress(100, `分段动作复刻已完成（共 ${totalSegs} 段，缓存命中 ${cachedCount} 段）`);
+    return {
+      kind: "completed",
+      jobId: lastRemoteJobId || `segmented_${fpPrefix}`,
+      outputs: {
+        video: destPath,
+        jobId: lastRemoteJobId || `segmented_${fpPrefix}`,
+        segmentCount: totalSegs,
+        cachedSegmentCount: cachedCount,
+        audioMuxed,
+        segments: segments.map((s) => ({
+          index: s.index,
+          startSec: s.startSec,
+          endSec: s.endSec,
+          durationSec: s.durationSec,
+          isSceneCutStart: s.isSceneCutStart,
+        })),
+      },
+    };
   }
 
   _resolveUpstreamDependency(

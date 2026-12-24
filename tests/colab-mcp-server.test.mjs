@@ -402,31 +402,45 @@ test("run_code_cell_async supports fast inline completion, --wait CLI wakeups, w
   assert.match(hangOutcome.data.error, /connection closed/i);
 });
 
-test("GPU tier notebook resolution, G4->A100->L4 fallback priority, and force_reconnect token rotation", async (t) => {
-  assert.deepEqual([...DEFAULT_COLAB_GPU_PRIORITY], ["G4", "A100", "L4"]);
+test("GPU tier notebook resolution, ordered allowedGpus priority, and force_reconnect token rotation", async (t) => {
+  assert.deepEqual([...DEFAULT_COLAB_GPU_PRIORITY], ["G4", "A100", "L4", "T4"]);
   assert.ok(resolveColabNotebookUrl("", "G4").endsWith("/google_flow_worker_g4.ipynb"));
   assert.ok(resolveColabNotebookUrl("", "A100").endsWith("/google_flow_worker_a100.ipynb"));
   assert.ok(resolveColabNotebookUrl("", "L4").endsWith("/google_flow_worker.ipynb"));
+  assert.ok(resolveColabNotebookUrl("", "T4").endsWith("/google_flow_worker_t4.ipynb"));
   assert.throws(() => resolveColabNotebookUrl("", "H999"), /Unsupported gpu_type/);
 
-  // Priority filtering by allowedGpus
-  const allThree = buildColabFallbackCandidates(["T4", "L4", "G4", "A100"]);
+  // User list order directly controls GPU priority
+  const customOrder = buildColabFallbackCandidates(["A100", "G4", "L4", "T4"]);
   assert.deepEqual(
-    allThree.map((c) => c.gpuType),
+    customOrder.map((c) => c.gpuType),
+    ["A100", "G4", "L4", "T4"]
+  );
+  assert.ok(customOrder[0].notebookUrl.endsWith("/google_flow_worker_a100.ipynb"));
+
+  const g4First = buildColabFallbackCandidates(["G4", "A100", "L4"]);
+  assert.deepEqual(
+    g4First.map((c) => c.gpuType),
     ["G4", "A100", "L4"]
   );
-  assert.ok(allThree[0].notebookUrl.endsWith("/google_flow_worker_g4.ipynb"));
+  assert.ok(g4First[0].notebookUrl.endsWith("/google_flow_worker_g4.ipynb"));
 
-  const l4Only = buildColabFallbackCandidates(["T4", "L4"]);
+  const l4ThenT4 = buildColabFallbackCandidates(["L4", "T4"]);
   assert.deepEqual(
-    l4Only.map((c) => c.gpuType),
-    ["L4"]
+    l4ThenT4.map((c) => c.gpuType),
+    ["L4", "T4"]
+  );
+
+  const t4ThenL4 = buildColabFallbackCandidates(["T4", "L4"]);
+  assert.deepEqual(
+    t4ThenL4.map((c) => c.gpuType),
+    ["T4", "L4"]
   );
 
   const unrestricted = buildColabFallbackCandidates([]);
   assert.deepEqual(
     unrestricted.map((c) => c.gpuType),
-    ["G4", "A100", "L4"]
+    ["G4", "A100", "L4", "T4"]
   );
 
   const customDrive = buildColabFallbackCandidates(

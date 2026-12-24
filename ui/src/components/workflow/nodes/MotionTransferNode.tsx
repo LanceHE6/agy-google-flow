@@ -38,6 +38,16 @@ export const MotionTransferNode: React.FC<NodeProps<RfWorkflowNode>> = ({
     Math.min(64, Number.isFinite(Number(cfg.maskExpandPx)) ? Math.round(Number(cfg.maskExpandPx)) : 16)
   );
   const useRelightLora = mode === "mix" && Boolean(cfg.useRelightLora);
+  const autoSplit = cfg.autoSplit !== false;
+  const maxSegmentSec = Math.max(
+    4,
+    Math.min(15, Number.isFinite(Number(cfg.maxSegmentSec)) ? Math.round(Number(cfg.maxSegmentSec)) : 12)
+  );
+  const sceneThreshold = Math.max(
+    0.1,
+    Math.min(0.8, Number.isFinite(Number(cfg.sceneThreshold)) ? Number(cfg.sceneThreshold) : 0.35)
+  );
+  const preserveAudio = cfg.preserveAudio !== false;
   const precompress = cfg.precompress !== false;
   const seedVal = cfg.seed === null || cfg.seed === undefined ? "" : String(cfg.seed);
 
@@ -354,6 +364,79 @@ export const MotionTransferNode: React.FC<NodeProps<RfWorkflowNode>> = ({
             <span>{t("wfMotionRetargetPose")}</span>
           </label>
         ) : null}
+
+        <label className="wf-checkbox-row">
+          <input
+            type="checkbox"
+            checked={autoSplit}
+            disabled={runtime.isPreset}
+            onChange={(e) => {
+              const checked = e.target.checked;
+              runtime.onUpdateNodeConfig(id, (prev) => ({ ...prev, autoSplit: checked }));
+            }}
+          />
+          <span>{t("wfMotionAutoSplit")}</span>
+        </label>
+
+        {autoSplit ? (
+          <div className="wf-field-row-2">
+            <div className="wf-field">
+              <div className="row-between">
+                <label>{t("wfMotionMaxSegmentSec")}</label>
+                <span className="wf-mini-label tabular-nums">{maxSegmentSec}s</span>
+              </div>
+              <input
+                type="range"
+                className="flow-range-slider"
+                min={4}
+                max={15}
+                step={1}
+                value={maxSegmentSec}
+                disabled={runtime.isPreset}
+                aria-label={t("wfMotionMaxSegmentSec")}
+                onChange={(e) => {
+                  const v = Math.max(4, Math.min(15, Math.round(Number(e.target.value) || 12)));
+                  runtime.onUpdateNodeConfig(id, (prev) => ({ ...prev, maxSegmentSec: v }));
+                }}
+              />
+            </div>
+            <div className="wf-field">
+              <div className="row-between">
+                <label>{t("wfMotionSceneThreshold")}</label>
+                <span className="wf-mini-label tabular-nums">{sceneThreshold.toFixed(2)}</span>
+              </div>
+              <input
+                type="range"
+                className="flow-range-slider"
+                min={0.1}
+                max={0.8}
+                step={0.05}
+                value={sceneThreshold}
+                disabled={runtime.isPreset}
+                aria-label={t("wfMotionSceneThreshold")}
+                onChange={(e) => {
+                  const raw = Number(e.target.value);
+                  if (!Number.isFinite(raw)) return;
+                  const v = Math.max(0.1, Math.min(0.8, Math.round(raw * 100) / 100));
+                  runtime.onUpdateNodeConfig(id, (prev) => ({ ...prev, sceneThreshold: v }));
+                }}
+              />
+            </div>
+          </div>
+        ) : null}
+
+        <label className="wf-checkbox-row">
+          <input
+            type="checkbox"
+            checked={preserveAudio}
+            disabled={runtime.isPreset}
+            onChange={(e) => {
+              const checked = e.target.checked;
+              runtime.onUpdateNodeConfig(id, (prev) => ({ ...prev, preserveAudio: checked }));
+            }}
+          />
+          <span>{t("wfMotionPreserveAudio")}</span>
+        </label>
 
         <label className="wf-checkbox-row">
           <input

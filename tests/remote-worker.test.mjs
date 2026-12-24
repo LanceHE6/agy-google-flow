@@ -597,7 +597,7 @@ test("FlowStore masks remoteWorkerToken, tracks CU ledger with monthly rollover,
   assert.equal("remoteWorkerToken" in initial.settings, false);
   assert.equal(initial.settings.remoteWorkerTokenSet, false);
   assert.equal(initial.settings.remoteWorkerTokenMask, "");
-  assert.deepEqual(initial.settings.remoteWorkerAllowedGpus, ["T4", "L4"]);
+  assert.deepEqual(initial.settings.remoteWorkerAllowedGpus, ["L4", "T4"]);
   assert.equal(initial.settings.remoteWorkerMonthlyCuCap, 160);
   assert.equal(initial.settings.maxCreditsPerRun, 150);
   assert.equal(initial.settings.minCreditsReserve, 50);

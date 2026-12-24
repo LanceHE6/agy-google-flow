@@ -1764,6 +1764,20 @@ test("Google Flow Studio Workflow Canvas UI acceptance suite", async (t) => {
     const toolCalls = calls.filter((c) => c.method === "tools/call").map((c) => c.params);
     assert.ok(toolCalls.some((p) => p.name === "flow_shutdown_remote_worker"));
 
+    // 7.5 Settings -> Remote GPU priority list UI: add G4, move G4 up to #1, verify synced input value
+    await frame.locator("#btn-sidebar-settings").click();
+    await frame.locator("#settings-tab-remote").click();
+    await frame.locator("#settings-gpu-priority-list").waitFor({ state: "visible" });
+    await frame.locator('[data-add-gpu="G4"]').click();
+    const g4Item = frame.locator('[data-gpu-item="G4"]');
+    await g4Item.waitFor({ state: "visible" });
+    // Move G4 up twice from #3 -> #2 -> #1
+    await g4Item.locator("button").first().click();
+    await g4Item.locator("button").first().click();
+    const allowedVal = await frame.locator("#cfg-remote-allowed-gpus").inputValue();
+    assert.equal(allowedVal, "G4, L4, T4");
+    await frame.locator("#btn-close-settings-drawer").click();
+
     // 8. Check light & dark theme + zero horizontal overflow / overlaps
     const invLight = await inspectFrameInvariants(contentFrame);
     assert.equal(invLight.overflowX, false);
