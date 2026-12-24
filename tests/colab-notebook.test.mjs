@@ -355,6 +355,9 @@ test("motion_transfer, video_matting, and video_upscale support anime preset, RI
   assert.ok(nbSrc.includes("AnimateDiffControlNetPipeline"));
   assert.ok(nbSrc.includes("ip_adapter_image=t4_ref_image"));
   assert.ok(nbSrc.includes("stable-diffusion-v1-5/stable-diffusion-v1-5"));
+  assert.ok(nbSrc.includes('retarget_pose = bool(params.get("retargetPose", False))'));
+  assert.ok(nbSrc.includes('"retarget_padding": 64 if retarget_pose else 0'));
+  assert.ok(nbSrc.includes('blocks_to_swap = 32 if resolution == "720p"'));
   assert.equal(nbSrc.includes("from controlnet_aux import DWposeDetector\n            from diffusers import AnimateDiffControlNetPipeline"), false);
   assert.equal(nbSrc.includes("while len(raw_masks) < 600:"), false);
 });

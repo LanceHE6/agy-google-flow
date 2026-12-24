@@ -32,6 +32,7 @@ export const MotionTransferNode: React.FC<NodeProps<RfWorkflowNode>> = ({
   );
   const stylePreset: "general" | "anime" = cfg.stylePreset === "anime" ? "anime" : "general";
   const poseSmooth = cfg.poseSmooth !== false;
+  const retargetPose = engine === "wan22_animate" && Boolean(cfg.retargetPose);
   const maskExpandPx = Math.max(
     0,
     Math.min(64, Number.isFinite(Number(cfg.maskExpandPx)) ? Math.round(Number(cfg.maskExpandPx)) : 16)
@@ -338,6 +339,21 @@ export const MotionTransferNode: React.FC<NodeProps<RfWorkflowNode>> = ({
           />
           <span>{t("wfMotionPoseSmooth")}</span>
         </label>
+
+        {engine === "wan22_animate" ? (
+          <label className="wf-checkbox-row">
+            <input
+              type="checkbox"
+              checked={retargetPose}
+              disabled={runtime.isPreset}
+              onChange={(e) => {
+                const checked = e.target.checked;
+                runtime.onUpdateNodeConfig(id, (prev) => ({ ...prev, retargetPose: checked }));
+              }}
+            />
+            <span>{t("wfMotionRetargetPose")}</span>
+          </label>
+        ) : null}
 
         <label className="wf-checkbox-row">
           <input

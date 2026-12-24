@@ -423,6 +423,7 @@ export function getDefaultNodeConfig(type: WorkflowNodeType): WorkflowNodeConfig
         poseStrengthTemporal: 1.0,
         stylePreset: "general",
         poseSmooth: true,
+        retargetPose: false,
         maskExpandPx: 16,
         useRelightLora: false,
         precompress: true,

@@ -180,6 +180,7 @@ export interface MotionTransferNodeConfig {
   poseStrengthTemporal?: number;
   stylePreset?: "general" | "anime";
   poseSmooth?: boolean;
+  retargetPose?: boolean;
   maskExpandPx?: number;
   useRelightLora?: boolean;
   precompress: boolean;

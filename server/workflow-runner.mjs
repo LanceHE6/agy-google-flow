@@ -226,6 +226,11 @@ function canonicalizeConfigForFingerprint(nodeType, rawConfig, { hasWiredBgm = f
     } else {
       cfg.poseSmooth = false;
     }
+    if (engine === "steadydancer" || !cfg.retargetPose) {
+      delete cfg.retargetPose;
+    } else {
+      cfg.retargetPose = true;
+    }
     if (cfg.mode !== "mix") {
       delete cfg.maskExpandPx;
       delete cfg.useRelightLora;
@@ -1350,6 +1355,7 @@ export class FlowWorkflowRunner {
           : 1.0,
         stylePreset: cfg.stylePreset === "anime" ? "anime" : "general",
         poseSmooth: cfg.poseSmooth !== false,
+        retargetPose: engine === "wan22_animate" && Boolean(cfg.retargetPose),
         maskExpandPx,
         useRelightLora: effectiveMode === "mix" && Boolean(cfg.useRelightLora),
         seed: cfg.seed ?? null,
