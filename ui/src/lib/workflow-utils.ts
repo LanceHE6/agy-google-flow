@@ -146,7 +146,9 @@ const STATIC_PORT_SPECS: Record<Exclude<WorkflowNodeType, "template" | "video_co
   motion_transfer: {
     inputs: [
       { id: "character", type: "image", accepts: ["image", "images"], multiple: false },
+      { id: "auxCharacter", type: "image", accepts: ["image", "images"], multiple: false },
       { id: "drivingVideo", type: "video", accepts: ["video"], multiple: false },
+      { id: "mask", type: "video", accepts: ["video"], multiple: false },
     ],
     outputs: [{ id: "video", type: "video" }],
   },
@@ -398,7 +400,9 @@ export function getDefaultNodeConfig(type: WorkflowNodeType): WorkflowNodeConfig
     case "video_upscale":
       return {
         scale: 2,
+        modelPreset: "general",
         targetFps: "keep",
+        interpolator: "rife",
         denoise: 0.3,
       };
     case "video_input":
@@ -417,6 +421,10 @@ export function getDefaultNodeConfig(type: WorkflowNodeType): WorkflowNodeConfig
         steps: 6,
         poseStrengthSpatial: 1.0,
         poseStrengthTemporal: 1.0,
+        stylePreset: "general",
+        poseSmooth: true,
+        maskExpandPx: 16,
+        useRelightLora: false,
         precompress: true,
         seed: null,
       };

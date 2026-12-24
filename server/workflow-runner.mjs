@@ -180,6 +180,24 @@ function canonicalizeConfigForFingerprint(nodeType, rawConfig, { hasWiredBgm = f
       delete cfg.muteOriginalAudio;
       delete cfg.bgmFadeOut;
     }
+  } else if (nodeType === "video_upscale") {
+    // Keep cache fingerprint backward-compatible for targetFps="keep" & general preset,
+    // while distinguishing RIFE vs legacy FFmpeg minterpolate when targetFps !== "keep".
+    const modelPreset = cfg.modelPreset === "anime" ? "anime" : "general";
+    if (modelPreset === "general") {
+      delete cfg.modelPreset;
+    } else {
+      cfg.modelPreset = "anime";
+    }
+    const fpsVal = ["keep", "24", "30", "60"].includes(String(cfg.targetFps || ""))
+      ? String(cfg.targetFps)
+      : "keep";
+    cfg.targetFps = fpsVal;
+    if (fpsVal === "keep") {
+      delete cfg.interpolator;
+    } else {
+      cfg.interpolator = cfg.interpolator === "minterpolate" ? "minterpolate" : "rife";
+    }
   } else if (nodeType === "motion_transfer") {
     // Keep cache fingerprint 100% backward-compatible with pre-engine wan22_animate runs
     const engine = cfg.engine === "steadydancer" ? "steadydancer" : "wan22_animate";
@@ -196,6 +214,35 @@ function canonicalizeConfigForFingerprint(nodeType, rawConfig, { hasWiredBgm = f
       cfg.poseStrengthTemporal = Number.isFinite(Number(cfg.poseStrengthTemporal))
         ? Number(cfg.poseStrengthTemporal)
         : 1.0;
+    }
+    const stylePreset = cfg.stylePreset === "anime" ? "anime" : "general";
+    if (stylePreset === "general") {
+      delete cfg.stylePreset;
+    } else {
+      cfg.stylePreset = "anime";
+    }
+    if (cfg.poseSmooth === undefined || cfg.poseSmooth === true) {
+      delete cfg.poseSmooth;
+    } else {
+      cfg.poseSmooth = false;
+    }
+    if (cfg.mode !== "mix") {
+      delete cfg.maskExpandPx;
+      delete cfg.useRelightLora;
+    } else {
+      const clampedExpand = Number.isFinite(Number(cfg.maskExpandPx))
+        ? Math.max(0, Math.min(64, Math.round(Number(cfg.maskExpandPx))))
+        : 16;
+      if (clampedExpand === 16) {
+        delete cfg.maskExpandPx;
+      } else {
+        cfg.maskExpandPx = clampedExpand;
+      }
+      if (!cfg.useRelightLora) {
+        delete cfg.useRelightLora;
+      } else {
+        cfg.useRelightLora = true;
+      }
     }
   }
   return cfg;
@@ -522,7 +569,12 @@ export class FlowWorkflowRunner {
   }
 
   _computeNodeFingerprint(node, workflow, resolvedOutputs, resolvedFingerprints) {
-    const incoming = collectIncomingEdgesForNode(workflow.edges, node.id);
+    const rawIncoming = collectIncomingEdgesForNode(workflow.edges, node.id);
+    const incoming =
+      node.type === "motion_transfer" &&
+      (node.data?.config?.engine === "steadydancer" || node.data?.config?.mode !== "mix")
+        ? rawIncoming.filter((edge) => edge.targetHandle !== "mask")
+        : rawIncoming;
     const inputBindings = incoming.map((edge) => {
       const upstreamOut = resolvedOutputs.get(edge.source);
       const val = readPortValue(upstreamOut, edge.sourceHandle);
@@ -1176,9 +1228,14 @@ export class FlowWorkflowRunner {
       const { value: rawVideo } = getSingleInput("video");
       const { absPath } = assertValidLocalFile(rawVideo, "输入视频", SUPPORTED_VIDEO_INPUT_EXTS);
       files.inputVideo = absPath;
+      const targetFps = ["keep", "24", "30", "60"].includes(String(cfg.targetFps || ""))
+        ? String(cfg.targetFps)
+        : "keep";
       params = {
         scale: cfg.scale ?? 2,
-        targetFps: cfg.targetFps || "60",
+        modelPreset: cfg.modelPreset === "anime" ? "anime" : "general",
+        targetFps,
+        interpolator: cfg.interpolator === "minterpolate" ? "minterpolate" : "rife",
         denoise: cfg.denoise ?? 0.3,
       };
     } else if (taskType === "motion_transfer") {
@@ -1192,6 +1249,18 @@ export class FlowWorkflowRunner {
           : "";
       const { absPath: charPath } = assertValidLocalFile(charRawPath, "角色参考图");
 
+      const { value: rawAuxChar } = getSingleInput("auxCharacter");
+      const auxCharRawPath = Array.isArray(rawAuxChar)
+        ? typeof rawAuxChar[0] === "string"
+          ? rawAuxChar[0].trim()
+          : ""
+        : typeof rawAuxChar === "string"
+          ? rawAuxChar.trim()
+          : "";
+      const auxCharPath = auxCharRawPath
+        ? assertValidLocalFile(auxCharRawPath, "辅助视角参考图").absPath
+        : "";
+
       const { value: rawDriving } = getSingleInput("drivingVideo");
       const {
         absPath: drivingPath,
@@ -1199,17 +1268,33 @@ export class FlowWorkflowRunner {
         mtimeMs: drivingMtime,
       } = assertValidLocalFile(rawDriving, "参考动作视频", SUPPORTED_VIDEO_INPUT_EXTS);
 
+      const engine = cfg.engine === "steadydancer" ? "steadydancer" : "wan22_animate";
+      const effectiveMode = engine === "steadydancer" ? "move" : cfg.mode || "move";
+      let maskInfo = null;
+      let maskPath = "";
+      if (effectiveMode === "mix") {
+        const { value: rawMask } = getSingleInput("mask");
+        const maskRawPath = typeof rawMask === "string" ? rawMask.trim() : "";
+        if (maskRawPath) {
+          maskInfo = assertValidLocalFile(maskRawPath, "精细遮罩视频", SUPPORTED_VIDEO_INPUT_EXTS);
+          maskPath = maskInfo.absPath;
+        }
+      }
+
       let effectiveDrivingPath = drivingPath;
       const targetRes = cfg.resolution === "720p" ? "720p" : "480p";
       const targetMaxDim = targetRes === "720p" ? 720 : 480;
 
-      if (cfg.precompress !== false && !isPathInsideDir(drivingPath, precompDir)) {
+      const maybePrecompressVideo = async (srcPath, srcSize, srcMtime, prefix) => {
+        if (cfg.precompress === false || isPathInsideDir(srcPath, precompDir)) {
+          return srcPath;
+        }
         let alreadySatisfies = false;
         try {
-          const meta = await probeVideoMeta(drivingPath, { signal });
+          const meta = await probeVideoMeta(srcPath, { signal });
           if (meta?.probed && meta.width && meta.height) {
             const minDim = Math.min(meta.width, meta.height);
-            if (minDim <= targetMaxDim && drivingSize <= CLOUDFLARE_MAX_UPLOAD_BYTES) {
+            if (minDim <= targetMaxDim && srcSize <= CLOUDFLARE_MAX_UPLOAD_BYTES) {
               alreadySatisfies = true;
             }
           }
@@ -1218,35 +1303,43 @@ export class FlowWorkflowRunner {
             throw err;
           }
         }
+        if (alreadySatisfies) return srcPath;
+        fs.mkdirSync(precompDir, { recursive: true });
+        const preKey = sha256Json({
+          absPath: srcPath,
+          size: srcSize,
+          mtimeMs: srcMtime,
+          targetResolution: targetRes,
+          maxFps: 24,
+        }).slice(0, 16);
+        const preOutPath = path.resolve(precompDir, `${prefix}_${preKey}.mp4`);
+        const preRes = await this.videoPrecompressor({
+          inputPath: srcPath,
+          outputPath: preOutPath,
+          targetResolution: targetRes,
+          maxFps: 24,
+          signal,
+        });
+        return preRes?.outputPath || preOutPath;
+      };
 
-        if (!alreadySatisfies) {
-          fs.mkdirSync(precompDir, { recursive: true });
-          const preKey = sha256Json({
-            absPath: drivingPath,
-            size: drivingSize,
-            mtimeMs: drivingMtime,
-            targetResolution: targetRes,
-            maxFps: 24,
-          }).slice(0, 16);
-          const preOutPath = path.resolve(precompDir, `mt_pre_${preKey}.mp4`);
-          const preRes = await this.videoPrecompressor({
-            inputPath: drivingPath,
-            outputPath: preOutPath,
-            targetResolution: targetRes,
-            maxFps: 24,
-            signal,
-          });
-          effectiveDrivingPath = preRes?.outputPath || preOutPath;
-        }
-      }
+      effectiveDrivingPath = await maybePrecompressVideo(drivingPath, drivingSize, drivingMtime, "mt_pre");
 
       files.referenceImage = charPath;
+      if (auxCharPath) {
+        files.auxReferenceImage = auxCharPath;
+      }
       files.drivingVideo = effectiveDrivingPath;
-      const engine = cfg.engine === "steadydancer" ? "steadydancer" : "wan22_animate";
+      if (maskPath && effectiveMode === "mix") {
+        files.maskVideo = await maybePrecompressVideo(maskPath, maskInfo.size, maskInfo.mtimeMs, "mt_mask");
+      }
+      const maskExpandPx = Number.isFinite(Number(cfg.maskExpandPx))
+        ? Math.max(0, Math.min(64, Math.round(Number(cfg.maskExpandPx))))
+        : 16;
       params = {
         engine,
         prompt: String(cfg.prompt || "").trim(),
-        mode: engine === "steadydancer" ? "move" : cfg.mode || "move",
+        mode: effectiveMode,
         resolution: targetRes,
         steps: cfg.steps ?? 6,
         poseStrengthSpatial: Number.isFinite(Number(cfg.poseStrengthSpatial))
@@ -1255,6 +1348,10 @@ export class FlowWorkflowRunner {
         poseStrengthTemporal: Number.isFinite(Number(cfg.poseStrengthTemporal))
           ? Number(cfg.poseStrengthTemporal)
           : 1.0,
+        stylePreset: cfg.stylePreset === "anime" ? "anime" : "general",
+        poseSmooth: cfg.poseSmooth !== false,
+        maskExpandPx,
+        useRelightLora: effectiveMode === "mix" && Boolean(cfg.useRelightLora),
         seed: cfg.seed ?? null,
       };
     } else if (taskType === "sfx_gen") {

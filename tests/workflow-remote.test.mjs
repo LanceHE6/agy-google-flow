@@ -967,3 +967,302 @@ test("motion_transfer preserves backward-compatible wan22_animate fingerprints a
   assert.equal(submitted[1].params.poseStrengthSpatial, 1.25);
   assert.equal(submitted[1].params.poseStrengthTemporal, 0.85);
 });
+
+test("motion_transfer forwards auxCharacter, maskVideo, anime stylePreset, maskExpandPx, useRelightLora and video_upscale forwards anime+RIFE 24fps", async () => {
+  const dir = makeTempDir();
+  const store = new FlowStore(dir);
+  store.updateSettings({
+    remoteWorkerUrl: "https://worker.trycloudflare.com",
+    remoteWorkerToken: "tok_mt_anime_rife",
+    remoteWorkerAllowedGpus: ["L4"],
+  });
+  const wfStore = new FlowWorkflowStore(dir);
+  const charImg = path.join(dir, "char_front.png");
+  const auxImg = path.join(dir, "char_back.png");
+  const drvVid = path.join(dir, "dance.mp4");
+  const maskVid = path.join(dir, "sam2_mask.mp4");
+  fs.writeFileSync(charImg, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+  fs.writeFileSync(auxImg, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+  fs.writeFileSync(drvVid, Buffer.from("mp4-drive"));
+  fs.writeFileSync(maskVid, Buffer.from("mp4-mask"));
+
+  const submitted = [];
+  const runner = new FlowWorkflowRunner({
+    store,
+    workflowStore: wfStore,
+    jobRunner: { enqueue() { throw new Error("unexpected flow job"); }, waitForJob: async () => ({}) },
+    videoPrecompressor: async ({ inputPath }) => ({ outputPath: inputPath }),
+    remoteWorkerClientFactory: () => ({
+      async healthCheck() {
+        return { ok: true, gpuName: "NVIDIA L4", capabilities: ["motion_transfer", "video_upscale"] };
+      },
+      async submitJob({ taskType, params, files }) {
+        submitted.push({ taskType, params, files });
+        return { jobId: `job_${submitted.length}`, status: "queued" };
+      },
+      async pollJobUntilDone(jobId) {
+        return { jobId, status: "completed", progress: 100, runtimeSec: 2.0 };
+      },
+      async downloadArtifact(_jobId, destPath) {
+        fs.mkdirSync(path.dirname(destPath), { recursive: true });
+        fs.writeFileSync(destPath, Buffer.from("fake-mp4-out"));
+        return { path: destPath, bytes: 12 };
+      },
+      async cancelJob() { return { ok: true, cancelled: true }; },
+      async shutdown() { return { ok: true, shuttingDown: true }; },
+    }),
+  });
+
+  const wf = wfStore.saveWorkflow({
+    name: "Anime Mix + Mask + Aux + RIFE Test",
+    nodes: [
+      { id: "m_front", type: "media", position: { x: 0, y: 0 }, data: { config: { mediaPaths: [charImg], mode: "single" } } },
+      { id: "m_back", type: "media", position: { x: 0, y: 80 }, data: { config: { mediaPaths: [auxImg], mode: "single" } } },
+      { id: "v_drv", type: "video_input", position: { x: 0, y: 160 }, data: { config: { videoPath: drvVid, precompress: false } } },
+      { id: "v_mask", type: "video_input", position: { x: 0, y: 240 }, data: { config: { videoPath: maskVid, precompress: false } } },
+      {
+        id: "mt",
+        type: "motion_transfer",
+        position: { x: 260, y: 80 },
+        data: {
+          config: {
+            engine: "wan22_animate",
+            mode: "mix",
+            resolution: "720p",
+            steps: 16,
+            stylePreset: "anime",
+            poseSmooth: true,
+            maskExpandPx: 24,
+            useRelightLora: true,
+            precompress: false,
+          },
+        },
+      },
+      {
+        id: "up",
+        type: "video_upscale",
+        position: { x: 520, y: 80 },
+        data: {
+          config: {
+            scale: 2,
+            modelPreset: "anime",
+            targetFps: "24",
+            interpolator: "rife",
+            denoise: 0.2,
+          },
+        },
+      },
+    ],
+    edges: [
+      { id: "e1", source: "m_front", sourceHandle: "image", target: "mt", targetHandle: "character" },
+      { id: "e2", source: "m_back", sourceHandle: "image", target: "mt", targetHandle: "auxCharacter" },
+      { id: "e3", source: "v_drv", sourceHandle: "video", target: "mt", targetHandle: "drivingVideo" },
+      { id: "e4", source: "v_mask", sourceHandle: "video", target: "mt", targetHandle: "mask" },
+      { id: "e5", source: "mt", sourceHandle: "video", target: "up", targetHandle: "video" },
+    ],
+  });
+
+  const runRes = await runner.waitForRun(runner.startRun({ workflowId: wf.id }).run.id, 5000);
+  assert.equal(runRes.run.status, "completed", runRes.run.error);
+  assert.equal(submitted.length, 2);
+
+  const mtSub = submitted[0];
+  assert.equal(mtSub.taskType, "motion_transfer");
+  assert.equal(mtSub.files.referenceImage, charImg);
+  assert.equal(mtSub.files.auxReferenceImage, auxImg);
+  assert.equal(mtSub.files.maskVideo, maskVid);
+  assert.equal(mtSub.params.mode, "mix");
+  assert.equal(mtSub.params.stylePreset, "anime");
+  assert.equal(mtSub.params.poseSmooth, true);
+  assert.equal(mtSub.params.maskExpandPx, 24);
+  assert.equal(mtSub.params.useRelightLora, true);
+
+  const upSub = submitted[1];
+  assert.equal(upSub.taskType, "video_upscale");
+  assert.equal(upSub.params.modelPreset, "anime");
+  assert.equal(upSub.params.targetFps, "24");
+  assert.equal(upSub.params.interpolator, "rife");
+});
+
+test("motion_transfer precompresses maskVideo in mix mode, strips mask/relight in move mode, and video_upscale separates rife vs minterpolate fingerprints when targetFps != keep", async () => {
+  const dir = makeTempDir();
+  const store = new FlowStore(dir);
+  store.updateSettings({
+    remoteWorkerUrl: "https://worker.trycloudflare.com",
+    remoteWorkerToken: "tok_p1_regressions",
+    remoteWorkerAllowedGpus: ["L4"],
+  });
+  const wfStore = new FlowWorkflowStore(dir);
+  const charImg = path.join(dir, "char.png");
+  const drvVid = path.join(dir, "drv.mp4");
+  const maskVid = path.join(dir, "mask.mp4");
+  fs.writeFileSync(charImg, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+  fs.writeFileSync(drvVid, Buffer.from("mp4-drive"));
+  fs.writeFileSync(maskVid, Buffer.from("mp4-mask"));
+
+  const precompressedInputs = [];
+  const submitted = [];
+  const runner = new FlowWorkflowRunner({
+    store,
+    workflowStore: wfStore,
+    jobRunner: { enqueue() { throw new Error("unexpected flow job"); }, waitForJob: async () => ({}) },
+    videoPrecompressor: async ({ inputPath, outputPath }) => {
+      precompressedInputs.push(inputPath);
+      fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+      fs.writeFileSync(outputPath, Buffer.from("precomp-mp4"));
+      return { outputPath };
+    },
+    remoteWorkerClientFactory: () => ({
+      async healthCheck() {
+        return { ok: true, gpuName: "NVIDIA L4", capabilities: ["motion_transfer", "video_upscale"] };
+      },
+      async submitJob({ taskType, params, files }) {
+        submitted.push({ taskType, params, files });
+        return { jobId: `job_p1_${submitted.length}`, status: "queued" };
+      },
+      async pollJobUntilDone(jobId) {
+        return { jobId, status: "completed", progress: 100, runtimeSec: 1.5 };
+      },
+      async downloadArtifact(_jobId, destPath) {
+        fs.mkdirSync(path.dirname(destPath), { recursive: true });
+        fs.writeFileSync(destPath, Buffer.from("fake-mp4-out"));
+        return { path: destPath, bytes: 12 };
+      },
+      async cancelJob() { return { ok: true, cancelled: true }; },
+      async shutdown() { return { ok: true, shuttingDown: true }; },
+    }),
+  });
+
+  // 1. Mix mode with precompress=true must precompress BOTH drivingVideo and maskVideo
+  const wf = wfStore.saveWorkflow({
+    name: "P1 Regression Test",
+    nodes: [
+      { id: "m_char", type: "media", position: { x: 0, y: 0 }, data: { config: { mediaPaths: [charImg], mode: "single" } } },
+      { id: "v_drv", type: "video_input", position: { x: 0, y: 80 }, data: { config: { videoPath: drvVid, precompress: false } } },
+      { id: "v_mask", type: "video_input", position: { x: 0, y: 160 }, data: { config: { videoPath: maskVid, precompress: false } } },
+      {
+        id: "mt",
+        type: "motion_transfer",
+        position: { x: 240, y: 80 },
+        data: { config: { mode: "mix", resolution: "480p", steps: 6, precompress: true, useRelightLora: true } },
+      },
+      {
+        id: "up",
+        type: "video_upscale",
+        position: { x: 480, y: 80 },
+        data: { config: { scale: 2, targetFps: "60", interpolator: "rife", denoise: 0.3 } },
+      },
+    ],
+    edges: [
+      { id: "e1", source: "m_char", sourceHandle: "image", target: "mt", targetHandle: "character" },
+      { id: "e2", source: "v_drv", sourceHandle: "video", target: "mt", targetHandle: "drivingVideo" },
+      { id: "e3", source: "v_mask", sourceHandle: "video", target: "mt", targetHandle: "mask" },
+      { id: "e4", source: "mt", sourceHandle: "video", target: "up", targetHandle: "video" },
+    ],
+  });
+
+  const r1 = await runner.waitForRun(runner.startRun({ workflowId: wf.id }).run.id, 5000);
+  assert.equal(r1.run.status, "completed", r1.run.error);
+  assert.ok(precompressedInputs.includes(drvVid), "drivingVideo must be precompressed");
+  assert.ok(precompressedInputs.includes(maskVid), "maskVideo must be precompressed in mix mode");
+  assert.ok(submitted[0].files.maskVideo.includes("mt_mask_"));
+  const fpUpRife60 = r1.run.nodeStates.up.fingerprint;
+
+  // 2. Switching video_upscale targetFps=60 from rife -> minterpolate MUST change fingerprint (no cache collision)
+  wfStore.saveWorkflow({
+    ...wf,
+    nodes: wf.nodes.map((n) =>
+      n.id === "up"
+        ? { ...n, data: { ...n.data, config: { ...n.data.config, interpolator: "minterpolate" } } }
+        : n
+    ),
+  });
+  const r2 = await runner.waitForRun(runner.startRun({ workflowId: wf.id }).run.id, 5000);
+  assert.equal(r2.run.status, "completed", r2.run.error);
+  assert.equal(r2.run.nodeStates.mt.cached, true);
+  assert.equal(r2.run.nodeStates.up.cached, false);
+  assert.notEqual(r2.run.nodeStates.up.fingerprint, fpUpRife60);
+
+  // 3. Switching motion_transfer to move mode must strip maskVideo & useRelightLora, and ignoring mask edge changes
+  wfStore.saveWorkflow({
+    ...wf,
+    nodes: wf.nodes.map((n) =>
+      n.id === "mt"
+        ? { ...n, data: { ...n.data, config: { ...n.data.config, mode: "move", useRelightLora: true } } }
+        : n
+    ),
+  });
+  const r3 = await runner.waitForRun(runner.startRun({ workflowId: wf.id }).run.id, 5000);
+  assert.equal(r3.run.status, "completed", r3.run.error);
+  const mtMoveSub = submitted.find((s) => s.taskType === "motion_transfer" && s.params.mode === "move");
+  assert.ok(mtMoveSub);
+  assert.equal(mtMoveSub.files.maskVideo, undefined);
+  assert.equal(mtMoveSub.params.useRelightLora, false);
+  const fpMoveWithMaskEdge = r3.run.nodeStates.mt.fingerprint;
+
+  // Removing unused mask edge in move mode must keep identical fingerprint
+  wfStore.saveWorkflow({
+    ...wf,
+    nodes: wf.nodes.map((n) =>
+      n.id === "mt"
+        ? { ...n, data: { ...n.data, config: { ...n.data.config, mode: "move", useRelightLora: true } } }
+        : n
+    ),
+    edges: wf.edges.filter((e) => e.id !== "e3"),
+  });
+  const r4 = await runner.waitForRun(runner.startRun({ workflowId: wf.id }).run.id, 5000);
+  assert.equal(r4.run.status, "completed", r4.run.error);
+  assert.equal(r4.run.nodeStates.mt.fingerprint, fpMoveWithMaskEdge);
+  assert.equal(r4.run.nodeStates.mt.cached, true);
+
+  // 4. In move mode, even if upstream matte mask file disappears right before mt runs, mt MUST NOT fail (P1 #1)
+  const wfDangling = wfStore.saveWorkflow({
+    name: "Move Mode Ignores Stale Mask Test",
+    nodes: [
+      { id: "m_char", type: "media", position: { x: 0, y: 0 }, data: { config: { mediaPaths: [charImg], mode: "single" } } },
+      { id: "v_drv", type: "video_input", position: { x: 0, y: 80 }, data: { config: { videoPath: drvVid, precompress: false } } },
+      { id: "matte", type: "video_matting", position: { x: 0, y: 160 }, data: { config: { mode: "matting" } } },
+      { id: "mt", type: "motion_transfer", position: { x: 240, y: 80 }, data: { config: { mode: "move", resolution: "480p", steps: 6, precompress: false } } },
+    ],
+    edges: [
+      { id: "e1", source: "m_char", sourceHandle: "image", target: "mt", targetHandle: "character" },
+      { id: "e2", source: "v_drv", sourceHandle: "video", target: "mt", targetHandle: "drivingVideo" },
+      { id: "e3", source: "v_drv", sourceHandle: "video", target: "matte", targetHandle: "video" },
+      { id: "e4", source: "matte", sourceHandle: "mask", target: "mt", targetHandle: "mask" },
+    ],
+  });
+  let downloadedMaskPath = "";
+  const runnerWithMatte = new FlowWorkflowRunner({
+    store,
+    workflowStore: wfStore,
+    jobRunner: { enqueue() { throw new Error("unexpected flow job"); }, waitForJob: async () => ({}) },
+    videoPrecompressor: async ({ inputPath }) => ({ outputPath: inputPath }),
+    remoteWorkerClientFactory: () => ({
+      async healthCheck() {
+        return { ok: true, gpuName: "NVIDIA L4", capabilities: ["motion_transfer", "video_matting"] };
+      },
+      async submitJob({ taskType, params, files }) {
+        submitted.push({ taskType, params, files });
+        return { jobId: `job_matte_${submitted.length}`, status: "queued" };
+      },
+      async pollJobUntilDone(jobId) {
+        return { jobId, status: "completed", progress: 100, runtimeSec: 1.0, outputMeta: { hasMask: true } };
+      },
+      async downloadArtifact(_jobId, destPath, opts) {
+        fs.mkdirSync(path.dirname(destPath), { recursive: true });
+        fs.writeFileSync(destPath, Buffer.from("fake-mp4-out"));
+        if (opts?.kind === "mask") {
+          downloadedMaskPath = destPath;
+          // Immediately remove mask file after matte download to test mt does not stat/validate mask in move mode
+          fs.unlinkSync(destPath);
+        }
+        return { path: destPath, bytes: 12 };
+      },
+      async cancelJob() { return { ok: true, cancelled: true }; },
+      async shutdown() { return { ok: true, shuttingDown: true }; },
+    }),
+  });
+  const r5 = await runnerWithMatte.waitForRun(runnerWithMatte.startRun({ workflowId: wfDangling.id }).run.id, 5000);
+  assert.ok(downloadedMaskPath && !fs.existsSync(downloadedMaskPath));
+  assert.equal(r5.run.status, "completed", r5.run.error);
+});

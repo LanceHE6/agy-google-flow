@@ -377,12 +377,16 @@ export const BgmGenConfigSchema = z
 export const VideoUpscaleConfigSchema = z
   .object({
     scale: z.union([z.literal(2), z.literal(4)]).default(2),
-    targetFps: z.enum(["keep", "60"]).default("keep"),
+    modelPreset: z.enum(["general", "anime"]).default("general"),
+    targetFps: z.enum(["keep", "24", "30", "60"]).default("keep"),
+    interpolator: z.enum(["rife", "minterpolate"]).default("rife"),
     denoise: z.number().min(0).max(1).default(0.3),
   })
   .default({
     scale: 2,
+    modelPreset: "general",
     targetFps: "keep",
+    interpolator: "rife",
     denoise: 0.3,
   });
 
@@ -395,6 +399,10 @@ export const MotionTransferConfigSchema = z
     steps: z.number().int().min(4).max(50).default(6),
     poseStrengthSpatial: z.number().min(0.1).max(2.0).default(1.0),
     poseStrengthTemporal: z.number().min(0.1).max(2.0).default(1.0),
+    stylePreset: z.enum(["general", "anime"]).default("general"),
+    poseSmooth: z.boolean().default(true),
+    maskExpandPx: z.number().int().min(0).max(64).default(16),
+    useRelightLora: z.boolean().default(false),
     precompress: z.boolean().default(true),
     seed: z.number().int().nullable().default(null),
   })
@@ -406,6 +414,10 @@ export const MotionTransferConfigSchema = z
     steps: 6,
     poseStrengthSpatial: 1.0,
     poseStrengthTemporal: 1.0,
+    stylePreset: "general",
+    poseSmooth: true,
+    maskExpandPx: 16,
+    useRelightLora: false,
     precompress: true,
     seed: null,
   });
@@ -639,7 +651,9 @@ const STATIC_PORT_SPECS = Object.freeze({
   motion_transfer: {
     inputs: [
       { id: "character", type: "image", accepts: ["image", "images"], multiple: false },
+      { id: "auxCharacter", type: "image", accepts: ["image", "images"], multiple: false },
       { id: "drivingVideo", type: "video", accepts: ["video"], multiple: false },
+      { id: "mask", type: "video", accepts: ["video"], multiple: false },
     ],
     outputs: [{ id: "video", type: "video" }],
   },

@@ -307,3 +307,132 @@ test("motion_transfer supports pluggable engines (wan22_animate + steadydancer) 
   assert.ok(nbSrc.includes('engine != "steadydancer" and face_ratio < min_face_ratio'));
   assert.match(nbSrc, /"WanVideoImageToVideoEncode"[\s\S]{0,400}"tiled_vae":\s*True/);
 });
+
+test("motion_transfer, video_matting, and video_upscale support anime preset, RIFE scene-cut interpolation, SAM2 YOLO box, pixel maskVideo, auxReferenceImage, One-Euro smoothing, and T4 pose fallback", () => {
+  const root = path.resolve(__dirname, "..");
+  const schemaSrc = fs.readFileSync(path.join(root, "server/workflow-schemas.mjs"), "utf8");
+  const runnerSrc = fs.readFileSync(path.join(root, "server/workflow-runner.mjs"), "utf8");
+  const mtUiSrc = fs.readFileSync(path.join(root, "ui/src/components/workflow/nodes/MotionTransferNode.tsx"), "utf8");
+  const upUiSrc = fs.readFileSync(path.join(root, "ui/src/components/workflow/nodes/VideoUpscaleNode.tsx"), "utf8");
+  const nb = JSON.parse(fs.readFileSync(NOTEBOOK_PATH, "utf8"));
+  const nbSrc = nb.cells
+    .filter((c) => c.cell_type === "code")
+    .map((c) => (Array.isArray(c.source) ? c.source.join("") : String(c.source || "")))
+    .join("\n");
+
+  // Schema & UI invariants
+  assert.match(schemaSrc, /modelPreset:\s*z\.enum\(\["general",\s*"anime"\]\)\.default\("general"\)/);
+  assert.match(schemaSrc, /targetFps:\s*z\.enum\(\["keep",\s*"24",\s*"30",\s*"60"\]\)\.default\("keep"\)/);
+  assert.match(schemaSrc, /interpolator:\s*z\.enum\(\["rife",\s*"minterpolate"\]\)\.default\("rife"\)/);
+  assert.match(schemaSrc, /stylePreset:\s*z\.enum\(\["general",\s*"anime"\]\)\.default\("general"\)/);
+  assert.match(schemaSrc, /id:\s*"auxCharacter"/);
+  assert.match(schemaSrc, /id:\s*"mask"/);
+  assert.match(runnerSrc, /files\.auxReferenceImage/);
+  assert.match(runnerSrc, /files\.maskVideo/);
+  assert.match(mtUiSrc, /auxCharacter/);
+  assert.match(mtUiSrc, /useRelightLora/);
+  assert.match(mtUiSrc, /poseSmooth/);
+  assert.match(upUiSrc, /wfUpscaleModelAnime/);
+  assert.match(upUiSrc, /wfUpscaleInterpRife/);
+
+  // Colab worker invariants (verified mirrors, O(1) RIFE, box-only SAM2, ONNX+IP-Adapter T4 fallback)
+  assert.ok(nbSrc.includes("realesr-animevideov3.pth"));
+  assert.ok(nbSrc.includes("RealESRGAN_x4plus_anime_6B.pth"));
+  assert.ok(nbSrc.includes("marduk191/rife") && nbSrc.includes("rife49.pth"));
+  assert.ok(nbSrc.includes('rife_mod.IFNet(arch_ver="4.7")'));
+  assert.ok(nbSrc.includes("def _decide_fps_action("));
+  assert.ok(nbSrc.includes("def _is_scene_cut_frame("));
+  assert.ok(nbSrc.includes("def _interpolate_video_rife("));
+  assert.ok(nbSrc.includes("def _ensure_yolo_det_weight("));
+  assert.ok(nbSrc.includes("class _OneEuroScalarFilter"));
+  assert.ok(nbSrc.includes("def _smooth_and_interpolate_boxes("));
+  assert.ok(nbSrc.includes("def _expand_mask_fast("));
+  assert.ok(nbSrc.includes("def _prepare_custom_mask_video("));
+  assert.ok(nbSrc.includes('"auxReferenceImage"') && nbSrc.includes('"maskVideo"'));
+  assert.ok(nbSrc.includes('workflow["7"]["inputs"]["image_2"] = ["22", 0]'));
+  assert.ok(nbSrc.includes("WanAnimate_relight_lora_fp16_resized_from_128_to_dynamic_22.safetensors"));
+  assert.ok(nbSrc.includes("SAM2 使用 YOLOv10m 人物框定位 (box-only)"));
+  assert.ok(nbSrc.includes("AnimateDiffControlNetPipeline"));
+  assert.ok(nbSrc.includes("ip_adapter_image=t4_ref_image"));
+  assert.ok(nbSrc.includes("stable-diffusion-v1-5/stable-diffusion-v1-5"));
+  assert.equal(nbSrc.includes("from controlnet_aux import DWposeDetector\n            from diffusers import AnimateDiffControlNetPipeline"), false);
+  assert.equal(nbSrc.includes("while len(raw_masks) < 600:"), false);
+});
+
+test("colab worker pure Python helpers behave correctly (_decide_fps_action, _OneEuroScalarFilter, _smooth_and_interpolate_boxes)", () => {
+  const { nb } = loadNotebook();
+  const cell3 = nb.cells.find((c) => c.id === "cell-3-worker-app");
+  assert.ok(cell3, "cell-3-worker-app missing");
+  const cell3Src = getCellSource(cell3);
+
+  const testPy = `
+import ast, json, sys
+src = sys.stdin.read()
+tree = ast.parse(src)
+wanted = {"_decide_fps_action", "_OneEuroScalarFilter", "_smooth_and_interpolate_boxes", "_compute_timestamp_aligned_mask_indices"}
+ns = {}
+for node in tree.body:
+    if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in wanted:
+        seg = ast.get_source_segment(src, node)
+        exec(compile(seg, node.name, "exec"), ns)
+
+assert wanted.issubset(ns.keys()), f"Missing helpers: {wanted - set(ns.keys())}"
+
+# 0. _compute_timestamp_aligned_mask_indices: long mask (30s@24fps=720f) with 15s@16fps (240f) driving clip MUST align to first 15s (~360f), NOT stretch to 719
+align = ns["_compute_timestamp_aligned_mask_indices"]
+idxs_long = align(720, 24.0, 240, 16.0)
+assert len(idxs_long) == 240
+assert idxs_long[0] == 0
+assert 355 <= idxs_long[-1] <= 365, f"Mask stretched instead of timestamp-aligned: last={idxs_long[-1]}"
+# Short mask clamps safely to last frame
+idxs_short = align(100, 24.0, 240, 16.0)
+assert idxs_short[-1] == 99
+
+# 1. _decide_fps_action must never invoke minterpolate when downsampling or equal FPS
+decide = ns["_decide_fps_action"]
+assert decide(24.0, "keep", "rife") == "keep"
+assert decide(24.0, "24", "rife") == "keep"
+assert decide(30.0, "24", "rife") == "ffmpeg_fps"
+assert decide(30.0, "24", "minterpolate") == "ffmpeg_fps"
+assert decide(16.0, "24", "rife") == "rife"
+assert decide(16.0, "60", "minterpolate") == "minterpolate"
+
+# 2. _smooth_and_interpolate_boxes: short gap linear interpolation + long gap filter reset
+smooth = ns["_smooth_and_interpolate_boxes"]
+seq = [
+    (10.0, 20.0, 50.0, 80.0),
+    None,
+    None,
+    (40.0, 50.0, 80.0, 110.0),
+    None, None, None, None, None, None, None,  # 7-frame gap > max_gap=6
+    (500.0, 500.0, 600.0, 620.0),
+]
+res = smooth(seq, fps=16.0, max_gap=6)
+assert len(res) == len(seq)
+# Short gap (indices 1, 2) must be filled and monotonically between start & end
+assert res[1] is not None and res[2] is not None
+assert 10.0 < res[1][0] < res[2][0] < 40.0
+# Long gap must remain None
+assert all(res[i] is None for i in range(4, 11))
+# After long gap, filter MUST reset so first frame lands exactly on (500, 500, 600, 620)
+assert res[11] == (500.0, 500.0, 600.0, 620.0), f"Filter did not reset after gap: {res[11]}"
+print("BEHAVIOR_OK")
+`;
+
+  let stdout = "";
+  let lastErr = null;
+  for (const pyBin of ["python3", "python"]) {
+    try {
+      stdout = execFileSync(pyBin, ["-c", testPy], {
+        input: cell3Src,
+        encoding: "utf8",
+      });
+      lastErr = null;
+      break;
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  if (lastErr) throw lastErr;
+  assert.equal(stdout.trim(), "BEHAVIOR_OK");
+});

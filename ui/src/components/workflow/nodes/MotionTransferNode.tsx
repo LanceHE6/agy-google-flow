@@ -30,6 +30,13 @@ export const MotionTransferNode: React.FC<NodeProps<RfWorkflowNode>> = ({
     0.1,
     Math.min(2.0, Number.isFinite(Number(cfg.poseStrengthTemporal)) ? Number(cfg.poseStrengthTemporal) : 1.0)
   );
+  const stylePreset: "general" | "anime" = cfg.stylePreset === "anime" ? "anime" : "general";
+  const poseSmooth = cfg.poseSmooth !== false;
+  const maskExpandPx = Math.max(
+    0,
+    Math.min(64, Number.isFinite(Number(cfg.maskExpandPx)) ? Math.round(Number(cfg.maskExpandPx)) : 16)
+  );
+  const useRelightLora = mode === "mix" && Boolean(cfg.useRelightLora);
   const precompress = cfg.precompress !== false;
   const seedVal = cfg.seed === null || cfg.seed === undefined ? "" : String(cfg.seed);
 
@@ -58,7 +65,9 @@ export const MotionTransferNode: React.FC<NodeProps<RfWorkflowNode>> = ({
       icon={<UserCheck size={13} strokeWidth={2} />}
       inputs={[
         { id: "character", label: t("wfPortCharacter"), portType: "image" },
+        { id: "auxCharacter", label: t("wfPortAuxCharacter"), portType: "image" },
         { id: "drivingVideo", label: t("wfPortDrivingVideo"), portType: "video" },
+        { id: "mask", label: mode === "mix" ? t("wfPortMask") : t("wfPortMaskMixOnly"), portType: "video" },
       ]}
       outputs={[{ id: "video", label: t("wfPortVideo"), portType: "video" }]}
     >
@@ -220,6 +229,68 @@ export const MotionTransferNode: React.FC<NodeProps<RfWorkflowNode>> = ({
         </div>
 
         <div className="wf-field">
+          <label>{t("wfMotionTransferStyleLabel")}</label>
+          <div className="wf-seg-row" role="group" aria-label={t("wfMotionTransferStyleLabel")}>
+            {(
+              [
+                { id: "general", label: t("wfMotionTransferStyleGeneral") },
+                { id: "anime", label: t("wfMotionTransferStyleAnime") },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                disabled={runtime.isPreset}
+                className={cn("wf-seg-btn", stylePreset === opt.id && "active")}
+                onClick={() =>
+                  runtime.onUpdateNodeConfig(id, (prev) => ({ ...prev, stylePreset: opt.id }))
+                }
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {mode === "mix" ? (
+          <>
+            <div className="wf-field">
+              <div className="row-between">
+                <label>{t("wfMotionMaskExpandLabel")}</label>
+                <span className="wf-mini-label tabular-nums">{maskExpandPx}px</span>
+              </div>
+              <input
+                type="range"
+                className="flow-range-slider"
+                min={0}
+                max={64}
+                step={2}
+                value={maskExpandPx}
+                disabled={runtime.isPreset}
+                aria-label={t("wfMotionMaskExpandLabel")}
+                onChange={(e) => {
+                  const nextPx = Math.max(0, Math.min(64, Math.round(Number(e.target.value) || 0)));
+                  runtime.onUpdateNodeConfig(id, (prev) => ({ ...prev, maskExpandPx: nextPx }));
+                }}
+              />
+            </div>
+
+            <label className="wf-checkbox-row">
+              <input
+                type="checkbox"
+                checked={useRelightLora}
+                disabled={runtime.isPreset}
+                onChange={(e) => {
+                  const checked = e.target.checked;
+                  runtime.onUpdateNodeConfig(id, (prev) => ({ ...prev, useRelightLora: checked }));
+                }}
+              />
+              <span>{t("wfMotionRelightLora")}</span>
+            </label>
+          </>
+        ) : null}
+
+        <div className="wf-field">
           <div className="row-between">
             <label>{t("wfMotionStepsLabel")}</label>
             <span className="wf-mini-label tabular-nums">{steps}</span>
@@ -254,6 +325,19 @@ export const MotionTransferNode: React.FC<NodeProps<RfWorkflowNode>> = ({
             }}
           />
         </div>
+
+        <label className="wf-checkbox-row">
+          <input
+            type="checkbox"
+            checked={poseSmooth}
+            disabled={runtime.isPreset}
+            onChange={(e) => {
+              const checked = e.target.checked;
+              runtime.onUpdateNodeConfig(id, (prev) => ({ ...prev, poseSmooth: checked }));
+            }}
+          />
+          <span>{t("wfMotionPoseSmooth")}</span>
+        </label>
 
         <label className="wf-checkbox-row">
           <input

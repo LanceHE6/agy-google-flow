@@ -154,7 +154,9 @@ export interface BgmGenNodeConfig {
 
 export interface VideoUpscaleNodeConfig {
   scale: 2 | 4;
-  targetFps: "keep" | "60";
+  modelPreset?: "general" | "anime";
+  targetFps: "keep" | "24" | "30" | "60";
+  interpolator?: "rife" | "minterpolate";
   denoise: number;
 }
 
@@ -176,6 +178,10 @@ export interface MotionTransferNodeConfig {
   steps: number;
   poseStrengthSpatial?: number;
   poseStrengthTemporal?: number;
+  stylePreset?: "general" | "anime";
+  poseSmooth?: boolean;
+  maskExpandPx?: number;
+  useRelightLora?: boolean;
   precompress: boolean;
   seed: number | null;
 }
