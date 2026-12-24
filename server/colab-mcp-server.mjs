@@ -24,9 +24,20 @@ import {
   ListToolsRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
 
+export const COLAB_REPO_BLOB_BASE_URL =
+  "https://colab.research.google.com/github/LanceHE6/agy-google-flow/blob/feat/v1.2.0-remote-gpu-worker/colab";
+
+export const DEFAULT_COLAB_GPU_PRIORITY = Object.freeze(["G4", "A100", "L4"]);
+
+export const COLAB_NOTEBOOK_URLS_BY_GPU = Object.freeze({
+  G4: `${COLAB_REPO_BLOB_BASE_URL}/google_flow_worker_g4.ipynb`,
+  A100: `${COLAB_REPO_BLOB_BASE_URL}/google_flow_worker_a100.ipynb`,
+  L4: `${COLAB_REPO_BLOB_BASE_URL}/google_flow_worker.ipynb`,
+});
+
 export const DEFAULT_COLAB_NOTEBOOK_URL =
   String(process.env.GOOGLE_FLOW_COLAB_NOTEBOOK_URL || "").trim() ||
-  "https://colab.research.google.com/github/LanceHE6/agy-google-flow/blob/feat/v1.2.0-remote-gpu-worker/colab/google_flow_worker.ipynb";
+  COLAB_NOTEBOOK_URLS_BY_GPU.L4;
 
 export const ALLOWED_COLAB_ORIGINS = new Set([
   "https://colab.research.google.com",
@@ -60,8 +71,70 @@ function timingSafeEqualStr(expected, actual) {
   return crypto.timingSafeEqual(a, b);
 }
 
-export function resolveColabNotebookUrl(notebookUrl = "") {
-  const candidate = String(notebookUrl || "").trim() || DEFAULT_COLAB_NOTEBOOK_URL;
+export function normalizeColabGpuType(gpuType = "") {
+  const clean = String(gpuType || "").trim().toUpperCase().replace(/\s+/g, " ");
+  if (!clean) return "";
+  if (clean === "G4" || clean === "RTX PRO 6000" || clean === "RTX PRO 6000 BLACKWELL") return "G4";
+  if (clean === "A100") return "A100";
+  if (clean === "L4") return "L4";
+  throw new Error(`Unsupported gpu_type: "${gpuType}". Supported values: G4, A100, L4.`);
+}
+
+export function resolveColabGpuNotebookUrl(gpuType = "L4") {
+  const normalized = normalizeColabGpuType(gpuType) || "L4";
+  return COLAB_NOTEBOOK_URLS_BY_GPU[normalized];
+}
+
+export function buildColabFallbackCandidates(
+  allowedGpus = ["T4", "L4"],
+  configuredColabUrl = "",
+  priority = DEFAULT_COLAB_GPU_PRIORITY
+) {
+  const customUrl = String(configuredColabUrl || "").trim();
+  if (customUrl) {
+    return [{ gpuType: "CUSTOM", notebookUrl: customUrl }];
+  }
+  const normalizedAllowed = Array.isArray(allowedGpus)
+    ? allowedGpus.map((g) => String(g || "").trim().toUpperCase()).filter(Boolean)
+    : [];
+  const allowAll = normalizedAllowed.length === 0;
+  const allowedSet = new Set(normalizedAllowed);
+  if (allowedSet.has("RTX PRO 6000") || allowedSet.has("RTX PRO 6000 BLACKWELL")) {
+    allowedSet.add("G4");
+  }
+  const order = Array.isArray(priority) && priority.length > 0 ? priority : DEFAULT_COLAB_GPU_PRIORITY;
+  const candidates = [];
+  const seen = new Set();
+  for (const rawTier of order) {
+    let tier;
+    try {
+      tier = normalizeColabGpuType(rawTier);
+    } catch {
+      continue;
+    }
+    if (!tier || seen.has(tier)) continue;
+    if (!allowAll && !allowedSet.has(tier)) continue;
+    seen.add(tier);
+    candidates.push({
+      gpuType: tier,
+      notebookUrl: COLAB_NOTEBOOK_URLS_BY_GPU[tier],
+    });
+  }
+  if (candidates.length === 0) {
+    candidates.push({
+      gpuType: "L4",
+      notebookUrl: DEFAULT_COLAB_NOTEBOOK_URL,
+    });
+  }
+  return candidates;
+}
+
+export function resolveColabNotebookUrl(notebookUrl = "", gpuType = "") {
+  const explicitUrl = String(notebookUrl || "").trim();
+  const normalizedGpu = gpuType ? normalizeColabGpuType(gpuType) : "";
+  const candidate =
+    explicitUrl ||
+    (normalizedGpu ? COLAB_NOTEBOOK_URLS_BY_GPU[normalizedGpu] : DEFAULT_COLAB_NOTEBOOK_URL);
   let parsed;
   try {
     parsed = new URL(candidate);
@@ -348,9 +421,29 @@ export class ColabWebSocketBridge {
     return this.port;
   }
 
-  buildConnectionUrl(notebookUrl = "") {
-    const baseUrl = resolveColabNotebookUrl(notebookUrl);
+  buildConnectionUrl(notebookUrl = "", gpuType = "") {
+    const baseUrl = resolveColabNotebookUrl(notebookUrl, gpuType);
     return `${baseUrl}#mcpProxyToken=${encodeURIComponent(this.token)}&mcpProxyPort=${this.port}`;
+  }
+
+  async disconnectActiveClient(reason = "Reconnecting to another Colab notebook") {
+    // Rotate token first so the previous browser tab cannot steal the slot during reconnect.
+    this.token = crypto.randomBytes(16).toString("base64url");
+    const client = this.proxyClient;
+    const ws = this.activeWs;
+    this.proxyClient = null;
+    this.activeWs = null;
+    if (client) {
+      await client.close().catch(() => {});
+    }
+    if (ws) {
+      try {
+        ws.close(1000, reason);
+      } catch {
+        // ignore
+      }
+    }
+    this._notifyStateChange();
   }
 
   async waitForConnection(timeoutMs = UI_CONNECTION_TIMEOUT_MS) {
@@ -671,8 +764,9 @@ export function createColabMcpServer({
     name: OPEN_COLAB_TOOL_NAME,
     description:
       "Opens a connection to a Google Colab browser session and unlocks notebook editing tools. " +
-      "Optionally accepts `notebook_url` (https://colab.research.google.com/... or https://colab.google.com/...); " +
-      "defaults to Google Flow Studio's L4-GPU-preconfigured `google_flow_worker.ipynb` so Colab allocates L4 GPU automatically. " +
+      "Accepts optional `notebook_url`, `gpu_type` (`G4` | `A100` | `L4`), and `force_reconnect` (boolean). " +
+      "Recommended GPU priority when allowed: `G4` -> `A100` -> `L4`; if a GPU tier is unavailable or downgraded, " +
+      "call again with the next `gpu_type` and `force_reconnect: true`. " +
       "Returns a boolean representing whether the connection attempt succeeded.",
     inputSchema: {
       type: "object",
@@ -680,7 +774,18 @@ export function createColabMcpServer({
         notebook_url: {
           type: "string",
           description:
-            "Optional Google Colab notebook URL (https://colab.research.google.com/... or https://colab.google.com/...). Defaults to Google Flow Studio's L4-GPU worker notebook.",
+            "Optional Google Colab notebook URL (https://colab.research.google.com/... or https://colab.google.com/...). Overrides `gpu_type` when set.",
+        },
+        gpu_type: {
+          type: "string",
+          enum: ["G4", "A100", "L4"],
+          description:
+            "Optional Colab GPU tier notebook to open (`G4` = RTX PRO 6000 96GB, `A100` = 40/80GB, `L4` = 24GB). Ignored when `notebook_url` is set.",
+        },
+        force_reconnect: {
+          type: "boolean",
+          description:
+            "When true, disconnects any active Colab WebSocket session (rotating the proxy token) and opens the requested notebook URL/GPU tier.",
         },
       },
     },
@@ -769,22 +874,33 @@ export function createColabMcpServer({
     const { name, arguments: args = {} } = request.params;
 
     if (name === OPEN_COLAB_TOOL_NAME) {
-      if (bridge.isConnected()) {
-        return {
-          content: [{ type: "text", text: "true" }],
-          structuredContent: { result: true },
-        };
-      }
+      const requestedUrl = typeof args?.notebook_url === "string" ? args.notebook_url.trim() : "";
+      const requestedGpu = typeof args?.gpu_type === "string" ? args.gpu_type.trim() : "";
+      const forceReconnect = Boolean(args?.force_reconnect);
 
-      let targetUrl;
+      let resolvedBaseUrl;
+      let normalizedGpu = "";
       try {
-        targetUrl = bridge.buildConnectionUrl(args?.notebook_url || "");
+        normalizedGpu = requestedGpu ? normalizeColabGpuType(requestedGpu) : "";
+        resolvedBaseUrl = resolveColabNotebookUrl(requestedUrl, normalizedGpu);
       } catch (err) {
         return {
           isError: true,
           content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }],
         };
       }
+
+      if (bridge.isConnected()) {
+        if (!forceReconnect) {
+          return {
+            content: [{ type: "text", text: "true" }],
+            structuredContent: { result: true },
+          };
+        }
+        await bridge.disconnectActiveClient("Switching Colab GPU notebook");
+      }
+
+      const targetUrl = bridge.buildConnectionUrl(resolvedBaseUrl);
 
       try {
         openBrowser(targetUrl);
@@ -806,7 +922,11 @@ export function createColabMcpServer({
       }
       return {
         content: [{ type: "text", text: connected ? "true" : "false" }],
-        structuredContent: { result: connected },
+        structuredContent: {
+          result: connected,
+          notebookUrl: resolvedBaseUrl,
+          ...(normalizedGpu ? { gpuType: normalizedGpu } : {}),
+        },
       };
     }
 

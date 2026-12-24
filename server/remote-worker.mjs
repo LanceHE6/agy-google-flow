@@ -14,6 +14,7 @@ export const GPU_CU_RATES = Object.freeze({
   T4: 2,
   L4: 5,
   V100: 8,
+  G4: 10,
   A100: 12,
   H100: 20,
   DEFAULT: 5,
@@ -114,10 +115,17 @@ export function timingSafeTokenEqual(expected, actual) {
   return crypto.timingSafeEqual(a, b);
 }
 
+const GPU_TOKEN_ALIASES = Object.freeze({
+  g4: ["g4", "rtx pro 6000"],
+  "rtx pro 6000": ["rtx pro 6000", "g4"],
+  "rtx pro 6000 blackwell": ["rtx pro 6000", "g4"],
+});
+
 export function getGpuCuRatePerHour(gpuName = "") {
   const name = String(gpuName || "");
   if (/\bH100\b/i.test(name)) return GPU_CU_RATES.H100;
   if (/\bA100\b/i.test(name)) return GPU_CU_RATES.A100;
+  if (/\b(?:G4|RTX\s+PRO\s+6000)\b/i.test(name)) return GPU_CU_RATES.G4;
   if (/\bV100\b/i.test(name)) return GPU_CU_RATES.V100;
   if (/\bL4\b/i.test(name)) return GPU_CU_RATES.L4;
   if (/\bT4\b/i.test(name)) return GPU_CU_RATES.T4;
@@ -126,6 +134,15 @@ export function getGpuCuRatePerHour(gpuName = "") {
 
 function escapeRegExp(str) {
   return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function matchGpuToken(actual, actualLower, token) {
+  const tokLower = String(token || "").trim().toLowerCase().replace(/\s+/g, " ");
+  if (!tokLower) return false;
+  if (actualLower === tokLower) return true;
+  const pattern = escapeRegExp(tokLower).replace(/\\ /g, "\\s+");
+  const re = new RegExp(`(?:^|[^a-z0-9])${pattern}(?:$|[^a-z0-9])`, "i");
+  return re.test(actual);
 }
 
 export function isGpuAllowed(gpuName = "", allowedGpus = ["T4", "L4"]) {
@@ -140,13 +157,12 @@ export function isGpuAllowed(gpuName = "", allowedGpus = ["T4", "L4"]) {
   }
   const actual = String(gpuName || "").trim();
   if (!actual) return false;
-  const actualLower = actual.toLowerCase();
+  const actualLower = actual.toLowerCase().replace(/\s+/g, " ");
 
   return tokens.some((tok) => {
-    const tokLower = tok.toLowerCase();
-    if (actualLower === tokLower) return true;
-    const re = new RegExp(`(?:^|[^a-z0-9])${escapeRegExp(tokLower)}(?:$|[^a-z0-9])`, "i");
-    return re.test(actual);
+    const normalized = tok.toLowerCase().replace(/\s+/g, " ");
+    const candidates = GPU_TOKEN_ALIASES[normalized] || [normalized];
+    return candidates.some((cand) => matchGpuToken(actual, actualLower, cand));
   });
 }
 

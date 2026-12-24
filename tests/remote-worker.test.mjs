@@ -186,10 +186,13 @@ test("timingSafeTokenEqual, GPU CU helpers, and redactWorkerSecrets behave deter
 
   assert.equal(GPU_CU_RATES.T4, 2);
   assert.equal(GPU_CU_RATES.L4, 5);
+  assert.equal(GPU_CU_RATES.G4, 10);
   assert.equal(GPU_CU_RATES.A100, 12);
   assert.equal(getGpuCuRatePerHour("Tesla T4"), 2);
   assert.equal(getGpuCuRatePerHour("NVIDIA L4"), 5);
   assert.equal(getGpuCuRatePerHour("NVIDIA V100-SXM2"), 8);
+  assert.equal(getGpuCuRatePerHour("NVIDIA RTX PRO 6000 Blackwell Server Edition"), 10);
+  assert.equal(getGpuCuRatePerHour("Colab G4"), 10);
   assert.equal(getGpuCuRatePerHour("NVIDIA A100-SXM4-40GB"), 12);
   assert.equal(getGpuCuRatePerHour("NVIDIA H100"), 20);
   assert.equal(getGpuCuRatePerHour("Unknown GPU"), 5);
@@ -197,6 +200,10 @@ test("timingSafeTokenEqual, GPU CU helpers, and redactWorkerSecrets behave deter
   assert.equal(isGpuAllowed("Tesla T4", ["T4", "L4"]), true);
   assert.equal(isGpuAllowed("NVIDIA L4", ["T4", "L4"]), true);
   assert.equal(isGpuAllowed("NVIDIA A100-SXM4-40GB", ["T4", "L4"]), false);
+  assert.equal(isGpuAllowed("NVIDIA RTX PRO 6000 Blackwell Server Edition", ["T4", "L4"]), false);
+  assert.equal(isGpuAllowed("NVIDIA RTX PRO 6000 Blackwell Server Edition", ["T4", "L4", "G4", "A100"]), true);
+  assert.equal(isGpuAllowed("NVIDIA RTX PRO 6000 Blackwell Server Edition", ["RTX PRO 6000"]), true);
+  assert.equal(isGpuAllowed("Colab G4", ["G4"]), true);
   assert.equal(isGpuAllowed("", ["T4", "L4"]), false);
   assert.equal(isGpuAllowed("NVIDIA A100-SXM4-40GB", []), true);
 

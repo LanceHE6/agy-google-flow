@@ -12,9 +12,11 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 
 import {
   ColabWebSocketBridge,
+  DEFAULT_COLAB_GPU_PRIORITY,
   GET_ASYNC_CELL_TASK_TOOL_NAME,
   OPEN_COLAB_TOOL_NAME,
   RUN_CELL_ASYNC_TOOL_NAME,
+  buildColabFallbackCandidates,
   createColabMcpServer,
   resolveColabNotebookUrl,
 } from "../server/colab-mcp-server.mjs";
@@ -398,4 +400,105 @@ test("run_code_cell_async supports fast inline completion, --wait CLI wakeups, w
   assert.equal(hangOutcome.exitCode, 1);
   assert.equal(hangOutcome.data.status, "failed");
   assert.match(hangOutcome.data.error, /connection closed/i);
+});
+
+test("GPU tier notebook resolution, G4->A100->L4 fallback priority, and force_reconnect token rotation", async (t) => {
+  assert.deepEqual([...DEFAULT_COLAB_GPU_PRIORITY], ["G4", "A100", "L4"]);
+  assert.ok(resolveColabNotebookUrl("", "G4").endsWith("/google_flow_worker_g4.ipynb"));
+  assert.ok(resolveColabNotebookUrl("", "A100").endsWith("/google_flow_worker_a100.ipynb"));
+  assert.ok(resolveColabNotebookUrl("", "L4").endsWith("/google_flow_worker.ipynb"));
+  assert.throws(() => resolveColabNotebookUrl("", "H999"), /Unsupported gpu_type/);
+
+  // Priority filtering by allowedGpus
+  const allThree = buildColabFallbackCandidates(["T4", "L4", "G4", "A100"]);
+  assert.deepEqual(
+    allThree.map((c) => c.gpuType),
+    ["G4", "A100", "L4"]
+  );
+  assert.ok(allThree[0].notebookUrl.endsWith("/google_flow_worker_g4.ipynb"));
+
+  const l4Only = buildColabFallbackCandidates(["T4", "L4"]);
+  assert.deepEqual(
+    l4Only.map((c) => c.gpuType),
+    ["L4"]
+  );
+
+  const unrestricted = buildColabFallbackCandidates([]);
+  assert.deepEqual(
+    unrestricted.map((c) => c.gpuType),
+    ["G4", "A100", "L4"]
+  );
+
+  const customDrive = buildColabFallbackCandidates(
+    ["T4", "L4", "G4", "A100"],
+    "https://colab.research.google.com/drive/1customId"
+  );
+  assert.equal(customDrive.length, 1);
+  assert.equal(customDrive[0].gpuType, "CUSTOM");
+
+  // force_reconnect rotates proxy token and opens next GPU notebook
+  const openedUrls = [];
+  const sockets = [];
+  const { server, bridge } = createColabMcpServer({
+    host: "127.0.0.1",
+    connectionTimeoutMs: 5000,
+    openBrowser: (url) => {
+      openedUrls.push(url);
+      const hash = new URL(url).hash.replace(/^#/, "");
+      const params = new URLSearchParams(hash);
+      const token = params.get("mcpProxyToken");
+      const port = params.get("mcpProxyPort");
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/?access_token=${encodeURIComponent(token)}`, ["mcp"], {
+        headers: { Origin: "https://colab.research.google.com" },
+      });
+      sockets.push(ws);
+      ws.on("message", (raw) => {
+        const msg = JSON.parse(raw.toString("utf8"));
+        if (msg.method === "initialize") {
+          ws.send(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                protocolVersion: "2024-11-05",
+                capabilities: { tools: {} },
+                serverInfo: { name: "mock-colab", version: "1.0.0" },
+              },
+            })
+          );
+        }
+      });
+    },
+  });
+  await bridge.start();
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await server.connect(serverTransport);
+  const mcpClient = new Client({ name: "test-gpu-switch", version: "1.0.0" }, { capabilities: {} });
+  await mcpClient.connect(clientTransport);
+  t.after(async () => {
+    for (const s of sockets) {
+      try { s.close(); } catch {}
+    }
+    await mcpClient.close().catch(() => {});
+    await bridge.close().catch(() => {});
+  });
+
+  const first = await mcpClient.callTool({
+    name: OPEN_COLAB_TOOL_NAME,
+    arguments: { gpu_type: "G4" },
+  });
+  assert.equal(first.structuredContent.result, true);
+  assert.equal(first.structuredContent.gpuType, "G4");
+  assert.ok(openedUrls[0].includes("google_flow_worker_g4.ipynb"));
+  const firstToken = new URLSearchParams(new URL(openedUrls[0]).hash.slice(1)).get("mcpProxyToken");
+
+  const second = await mcpClient.callTool({
+    name: OPEN_COLAB_TOOL_NAME,
+    arguments: { gpu_type: "A100", force_reconnect: true },
+  });
+  assert.equal(second.structuredContent.result, true);
+  assert.equal(second.structuredContent.gpuType, "A100");
+  assert.ok(openedUrls[1].includes("google_flow_worker_a100.ipynb"));
+  const secondToken = new URLSearchParams(new URL(openedUrls[1]).hash.slice(1)).get("mcpProxyToken");
+  assert.notEqual(firstToken, secondToken, "force_reconnect must rotate proxy token");
 });

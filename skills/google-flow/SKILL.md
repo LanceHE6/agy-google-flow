@@ -52,7 +52,7 @@ description: >-
 - `flow_check_remote_worker({ url?, token? })`：探测 Remote GPU Worker（`GET /v1/health`），返回 GPU 型号、显存、已启用 `capabilities`、看门狗剩余倒计时、`gpuAllowed` 与月度 CU 预算状态（`remoteLedger`）；支持对未保存草稿 URL/Token 做预检，且绝不在返回值中回传明文 Bearer Token。
 - `flow_configure_remote_worker({ url, token, releaseAfterRun?, verify? })`：将 Remote GPU Worker URL 与 Bearer Token 写入本地配置并默认立即做 `/v1/health` 与机型锁/CU 校验（返回值绝不回传明文 Token），配合 `colab-mcp` 按需拉起 Colab 后无缝注入配置。
 - `flow_shutdown_remote_worker({})`：主动调用 `POST /v1/shutdown` 取消排队/运行中的远程任务并触发 Colab `google.colab.runtime.unassign()` 释放运行时，避免 Compute Units 空转。
-- 插件 `mcp_config.json` 同时集成纯 Node.js 版 `colab` MCP 服务（`node ${PLUGIN_ROOT}/server/colab-mcp-server.mjs`，零 `uv`/Python 依赖、零联网秒启），`open_colab_browser_connection({ notebook_url? })` 默认直接打开预设 **L4 GPU** 元数据的 `colab/google_flow_worker.ipynb`（或用户在设置 `remoteWorkerColabUrl` 中配置的个人 Google Drive 副本链接），无需手动从空白 CPU 笔记本切 GPU，自动按最小 `requiredCapabilities` 执行 Cell 1–4 并读取临时 URL/Token。
+- 插件 `mcp_config.json` 同时集成纯 Node.js 版 `colab` MCP 服务（`node ${PLUGIN_ROOT}/server/colab-mcp-server.mjs`，零 `uv`/Python 依赖、零联网秒启），`open_colab_browser_connection({ notebook_url?, gpu_type?, force_reconnect? })` 支持按 **`G4 → A100 → L4`** 优先级选择对应预设 GPU 元数据的 Worker Notebook（`google_flow_worker_g4.ipynb` / `google_flow_worker_a100.ipynb` / `google_flow_worker.ipynb`，或用户在设置 `remoteWorkerColabUrl` 中配置的个人 Google Drive 副本链接）；若高优先级卡型无货或被降级，使用下一档 `gpu_type` + `force_reconnect: true` 自动回退。
 
 ### 面板专用工具（`visibility: ["app"]`）
 - `get_state({})`、`update_settings(...)`（`remoteWorkerToken` 仅写不回传明文，仅返回 `remoteWorkerTokenSet` 与末 4 位 `remoteWorkerTokenMask`）、`delete_job({ jobId })`
@@ -123,5 +123,5 @@ description: >-
    - 将 URL 与 Token 填入侧边栏「设置 → 远程 GPU Worker」，调用 `flow_check_remote_worker` 核验连通性、GPU 型号与 `capabilities`。任务结束后如不再继续使用，可调用 `flow_shutdown_remote_worker`（或开启「运行后自动释放 GPU」）主动释放 Colab 运行时。
 2. **零额外付费与防算力浪费熔断边界**：
    - **Google Flow 积分保护**：工作流执行前自动预检 `maxCreditsPerRun`（超限返回 `CREDIT_CAP_EXCEEDED`）与 `minCreditsReserve`（默认 `50`，低于水位线返回 `CREDIT_RESERVE_REACHED`）；严禁点击任何付费/升级弹窗（`INSUFFICIENT_CREDITS`）。
-   - **Colab CU 与机型锁**：默认 `allowedGpus = ["T4", "L4"]`（拦截 A100 等高耗卡返回 `GPU_MODEL_BLOCKED`），本地月度 CU 估算账本默认安全上限 `160 / 200 CU`（超限返回 `CU_CAP_EXCEEDED`）。
+   - **Colab CU 与机型锁**：默认 `allowedGpus = ["T4", "L4"]`（拦截未放行的 A100/G4 等高耗卡返回 `GPU_MODEL_BLOCKED`；若用户放行 `G4`、`A100`、`L4`，按 `G4 (RTX PRO 6000, ~10 CU/h) → A100 (~12 CU/h) → L4 (~5 CU/h)` 优先级自动选卡并在无货时顺延回退），本地月度 CU 估算账本默认安全上限 `160 / 200 CU`（超限返回 `CU_CAP_EXCEEDED`）。
    - **Fail-Fast 与零重试**：远程任务提交前先本机预压缩、校验 Cloudflare ~95 MB 单次载荷上限与 Worker `capabilities`；远端失败或 OOM 时**绝不自动重试**；所有下载产物严格落盘在 `<dataDir>/workflow-remote/`；`get_state` / 日志 / 工作流导出中**绝不暴露明文 Token**。

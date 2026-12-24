@@ -439,3 +439,27 @@ print("BEHAVIOR_OK")
   if (lastErr) throw lastErr;
   assert.equal(stdout.trim(), "BEHAVIOR_OK");
 });
+
+test("GPU-variant notebooks (G4 / A100) stay byte-identical to base L4 cells and include G4/Blackwell guards", () => {
+  const baseNb = JSON.parse(fs.readFileSync(NOTEBOOK_PATH, "utf8"));
+  assert.equal(baseNb.metadata?.colab?.gpuType, "L4");
+
+  const cell1Src = baseNb.cells.find((c) => c.id === "cell-1-params").source.join("");
+  const cell2Src = baseNb.cells.find((c) => c.id === "cell-2-setup").source.join("");
+  assert.ok(cell1Src.includes("[Runtime GPU]"), "Cell 1 must probe and print [Runtime GPU]");
+  assert.ok(cell2Src.includes("RTX PRO 6000"), "Cell 2 must detect Colab G4 (RTX PRO 6000)");
+  assert.ok(cell2Src.includes('"isG4": is_g4'), "Cell 2 GPU_INFO must expose isG4");
+  assert.ok(cell2Src.includes("cc_major < 12"), "Cell 2 must guard Blackwell sm_120 from Triton SageAttention");
+
+  const colabDir = path.dirname(NOTEBOOK_PATH);
+  for (const { file, gpuType } of [
+    { file: "google_flow_worker_g4.ipynb", gpuType: "G4" },
+    { file: "google_flow_worker_a100.ipynb", gpuType: "A100" },
+  ]) {
+    const variantPath = path.join(colabDir, file);
+    assert.ok(fs.existsSync(variantPath), `Missing GPU variant notebook: ${file}`);
+    const variantNb = JSON.parse(fs.readFileSync(variantPath, "utf8"));
+    assert.equal(variantNb.metadata?.colab?.gpuType, gpuType);
+    assert.deepEqual(variantNb.cells, baseNb.cells, `${file} cells drifted from google_flow_worker.ipynb`);
+  }
+});

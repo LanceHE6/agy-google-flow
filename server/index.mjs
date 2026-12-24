@@ -1612,13 +1612,17 @@ async function awaitWorkflowRunResponse(initialRun, { wait, waitTimeoutMs } = {}
       typeof out.colabNotebookUrl === "string" && out.colabNotebookUrl
         ? out.colabNotebookUrl
         : "https://colab.research.google.com/github/LanceHE6/agy-google-flow/blob/feat/v1.2.0-remote-gpu-worker/colab/google_flow_worker.ipynb";
+    const colabFallbackCandidates = Array.isArray(out.colabFallbackCandidates)
+      ? out.colabFallbackCandidates
+      : [{ gpuType: "L4", notebookUrl: colabNotebookUrl }];
+    const gpuOrderText = colabFallbackCandidates.map((c) => c.gpuType).join(" -> ");
     const reasonCode = out.reasonCode || "REMOTE_WORKER_NOT_CONFIGURED";
     const reason = out.reason || "尚未连接 Remote GPU Worker";
     return {
       content: [
         {
           type: "text",
-          text: `工作流运行 ${run.id} 已暂停等待远程 GPU Worker（节点：${waitingNodeId}，原因：${reason}，本次所需能力：${requiredCapabilities.join(", ") || "无"}）。若已启用 colab-mcp，请按需调用 open_colab_browser_connection 打开 ${colabNotebookUrl}，仅勾选所需能力运行 Cell 1–4，拿到 Worker URL 与 Token 后调用 flow_configure_remote_worker({ url, token }) 并调用 flow_resume_workflow_run({ runId: "${run.id}" }) 继续执行。`,
+          text: `工作流运行 ${run.id} 已暂停等待远程 GPU Worker（节点：${waitingNodeId}，原因：${reason}，本次所需能力：${requiredCapabilities.join(", ") || "无"}，GPU 优先级：${gpuOrderText}）。若已启用 colab-mcp，请按优先级依次调用 open_colab_browser_connection 打开 ${colabNotebookUrl}（若当前卡型无货或被降级，使用下一档 gpu_type + force_reconnect: true 回退），仅勾选所需能力运行 Cell 1–4，拿到 Worker URL 与 Token 后调用 flow_configure_remote_worker({ url, token }) 并调用 flow_resume_workflow_run({ runId: "${run.id}" }) 继续执行。`,
         },
       ],
       structuredContent: {
@@ -1628,6 +1632,7 @@ async function awaitWorkflowRunResponse(initialRun, { wait, waitTimeoutMs } = {}
         waitingNodeId,
         requiredCapabilities,
         colabNotebookUrl,
+        colabFallbackCandidates,
         reasonCode,
         reason,
         run,

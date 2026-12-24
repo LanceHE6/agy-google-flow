@@ -16,6 +16,10 @@ import {
   RemoteWorkerClient,
 } from "./remote-worker.mjs";
 import {
+  DEFAULT_COLAB_GPU_PRIORITY,
+  buildColabFallbackCandidates,
+} from "./colab-mcp-server.mjs";
+import {
   compileMotionScript,
   getNodePortSpec,
   normalizeVideoConcatSlots,
@@ -1432,9 +1436,18 @@ export class FlowWorkflowRunner {
           }
         }
       }
-      const configuredColabUrl = String(
-        this.store.getState()?.settings?.remoteWorkerColabUrl || ""
-      ).trim();
+      const settings = this.store.getState()?.settings || {};
+      const configuredColabUrl = String(settings.remoteWorkerColabUrl || "").trim();
+      const allowedGpus = Array.isArray(settings.remoteWorkerAllowedGpus)
+        ? settings.remoteWorkerAllowedGpus
+        : ["T4", "L4"];
+      const colabFallbackCandidates = buildColabFallbackCandidates(
+        allowedGpus,
+        configuredColabUrl,
+        DEFAULT_COLAB_GPU_PRIORITY
+      );
+      const primaryNotebookUrl =
+        colabFallbackCandidates[0]?.notebookUrl || configuredColabUrl || DEFAULT_COLAB_NOTEBOOK_URL;
       return {
         kind: "waiting_worker",
         outputs: {
@@ -1442,7 +1455,8 @@ export class FlowWorkflowRunner {
           requiredCapabilities: [...requiredSet],
           reasonCode,
           reason: reasonMessage,
-          colabNotebookUrl: configuredColabUrl || DEFAULT_COLAB_NOTEBOOK_URL,
+          colabNotebookUrl: primaryNotebookUrl,
+          colabFallbackCandidates,
         },
       };
     };

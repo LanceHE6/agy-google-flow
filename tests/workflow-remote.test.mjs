@@ -1266,3 +1266,45 @@ test("motion_transfer precompresses maskVideo in mix mode, strips mask/relight i
   assert.ok(downloadedMaskPath && !fs.existsSync(downloadedMaskPath));
   assert.equal(r5.run.status, "completed", r5.run.error);
 });
+
+test("waiting_worker returns G4 -> A100 -> L4 fallback candidates filtered by remoteWorkerAllowedGpus", async (t) => {
+  const dir = makeTempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const store = new FlowStore(dir);
+  const wfStore = new FlowWorkflowStore(dir);
+  const wf = wfStore.saveWorkflow({
+    name: "GPU Priority Fallback Check",
+    nodes: [
+      { id: "p1", type: "prompt", position: { x: 0, y: 0 }, data: { config: { text: "chill beat" } } },
+      { id: "bgm", type: "bgm_gen", position: { x: 200, y: 0 }, data: { config: { durationSec: 15 } } },
+    ],
+    edges: [{ id: "e1", source: "p1", sourceHandle: "out", target: "bgm", targetHandle: "prompt" }],
+  });
+
+  // 1. Default allowedGpus ["T4", "L4"] -> L4 only
+  const runnerDefault = new FlowWorkflowRunner({
+    store,
+    workflowStore: wfStore,
+    jobRunner: { enqueue() { throw new Error("unexpected"); }, waitForJob: async () => ({}) },
+  });
+  const resDefault = await runnerDefault.waitForRun(runnerDefault.startRun({ workflowId: wf.id }).run.id, 5000);
+  assert.equal(resDefault.run.status, "waiting_worker");
+  const outDefault = resDefault.run.nodeStates.bgm.outputs;
+  assert.ok(outDefault.colabNotebookUrl.endsWith("/google_flow_worker.ipynb"));
+  assert.deepEqual(
+    outDefault.colabFallbackCandidates.map((c) => c.gpuType),
+    ["L4"]
+  );
+
+  // 2. Allowed ["T4", "L4", "G4", "A100"] -> G4 -> A100 -> L4 priority order
+  store.updateSettings({ remoteWorkerAllowedGpus: ["T4", "L4", "G4", "A100"] });
+  const resMulti = await runnerDefault.waitForRun(runnerDefault.startRun({ workflowId: wf.id }).run.id, 5000);
+  assert.equal(resMulti.run.status, "waiting_worker");
+  const outMulti = resMulti.run.nodeStates.bgm.outputs;
+  assert.ok(outMulti.colabNotebookUrl.endsWith("/google_flow_worker_g4.ipynb"));
+  assert.deepEqual(
+    outMulti.colabFallbackCandidates.map((c) => c.gpuType),
+    ["G4", "A100", "L4"]
+  );
+});
