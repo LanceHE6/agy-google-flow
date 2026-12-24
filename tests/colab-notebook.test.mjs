@@ -446,10 +446,49 @@ test("GPU-variant notebooks (G4 / A100) stay byte-identical to base L4 cells and
 
   const cell1Src = baseNb.cells.find((c) => c.id === "cell-1-params").source.join("");
   const cell2Src = baseNb.cells.find((c) => c.id === "cell-2-setup").source.join("");
+  const cell3Src = baseNb.cells.find((c) => c.id === "cell-3-worker-app").source.join("");
   assert.ok(cell1Src.includes("[Runtime GPU]"), "Cell 1 must probe and print [Runtime GPU]");
   assert.ok(cell2Src.includes("RTX PRO 6000"), "Cell 2 must detect Colab G4 (RTX PRO 6000)");
   assert.ok(cell2Src.includes('"isG4": is_g4'), "Cell 2 GPU_INFO must expose isG4");
   assert.ok(cell2Src.includes("cc_major < 12"), "Cell 2 must guard Blackwell sm_120 from Triton SageAttention");
+  assert.ok(cell3Src.includes("def _compute_aligned_frames_up("), "Cell 3 must upward-align 4n+1 frames");
+  assert.ok(
+    cell3Src.includes('_pad_mp4_tail_frames(Path(stage1["maskMp4"])'),
+    "Cell 3 must call _pad_mp4_tail_frames in mix mode when aligned_frames != num_frames"
+  );
+  assert.ok(cell3Src.includes('"-frames:v", str(int(num_frames))'), "Cell 3 must frame-accurately trim padded tail frames");
+
+  // Behavior test for _compute_aligned_frames_up
+  const alignTestPy = `
+import ast, sys
+src = sys.stdin.read()
+tree = ast.parse(src)
+ns = {}
+for node in tree.body:
+    if isinstance(node, ast.FunctionDef) and node.name == "_compute_aligned_frames_up":
+        mod = ast.Module(body=[node], type_ignores=[])
+        exec(compile(mod, "<nb>", "exec"), ns)
+fn = ns["_compute_aligned_frames_up"]
+assert fn(1) == 5
+assert fn(5) == 5
+assert fn(6) == 9
+assert fn(160) == 161
+assert fn(161) == 161
+assert fn(162) == 165
+assert fn(180) == 181
+assert fn(240) == 241
+assert fn(241) == 241
+assert fn(250) == 241
+print("ALIGN_UP_OK")
+`;
+  let alignOut = "";
+  for (const pyBin of ["python3", "python"]) {
+    try {
+      alignOut = execFileSync(pyBin, ["-c", alignTestPy], { input: cell3Src, encoding: "utf8" });
+      break;
+    } catch {}
+  }
+  assert.equal(alignOut.trim(), "ALIGN_UP_OK");
 
   const colabDir = path.dirname(NOTEBOOK_PATH);
   for (const { file, gpuType } of [

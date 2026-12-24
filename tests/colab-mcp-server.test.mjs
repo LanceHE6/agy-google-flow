@@ -443,6 +443,20 @@ test("GPU tier notebook resolution, ordered allowedGpus priority, and force_reco
     ["G4", "A100", "L4", "T4"]
   );
 
+  // P1-5 regression: full GPU names match via word-boundary regex, and non-Colab allowlists NEVER silently fall back to L4
+  const fullNames = buildColabFallbackCandidates([
+    "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+    "NVIDIA A100-SXM4-40GB",
+    "NVIDIA L4",
+    "Tesla T4",
+  ]);
+  assert.deepEqual(
+    fullNames.map((c) => c.gpuType),
+    ["G4", "A100", "L4", "T4"]
+  );
+  const h100Only = buildColabFallbackCandidates(["H100", "RTX 4090"]);
+  assert.deepEqual(h100Only, [], "Explicit non-Colab allowlist must not silently fall back to disallowed L4");
+
   const customDrive = buildColabFallbackCandidates(
     ["T4", "L4", "G4", "A100"],
     "https://colab.research.google.com/drive/1customId"
@@ -515,4 +529,29 @@ test("GPU tier notebook resolution, ordered allowedGpus priority, and force_reco
   assert.ok(openedUrls[1].includes("google_flow_worker_a100.ipynb"));
   const secondToken = new URLSearchParams(new URL(openedUrls[1]).hash.slice(1)).get("mcpProxyToken");
   assert.notEqual(firstToken, secondToken, "force_reconnect must rotate proxy token");
+
+  // P1-4 regression: half-open / disconnected state with force_reconnect=true MUST still rotate token & close stale WS
+  for (const s of sockets) {
+    try { s.close(); } catch {}
+  }
+  await new Promise((r) => setTimeout(r, 40));
+  const tokenBeforeHalfOpen = bridge.token;
+  // Open raw WS without completing MCP initialize handshake (bridge.isConnected() stays false while activeWs is open)
+  const halfOpenWs = new WebSocket(
+    `ws://127.0.0.1:${bridge.port}/?access_token=${encodeURIComponent(tokenBeforeHalfOpen)}`,
+    ["mcp"],
+    { headers: { Origin: "https://colab.research.google.com" } }
+  );
+  await new Promise((resolve) => halfOpenWs.once("open", resolve));
+  sockets.push(halfOpenWs);
+  assert.equal(bridge.isConnected(), false);
+
+  const third = await mcpClient.callTool({
+    name: OPEN_COLAB_TOOL_NAME,
+    arguments: { gpu_type: "L4", force_reconnect: true },
+  });
+  assert.equal(third.structuredContent.result, true);
+  assert.equal(third.structuredContent.gpuType, "L4");
+  const thirdToken = new URLSearchParams(new URL(openedUrls[2]).hash.slice(1)).get("mcpProxyToken");
+  assert.notEqual(tokenBeforeHalfOpen, thirdToken, "force_reconnect must rotate token even when previous WS was half-open");
 });

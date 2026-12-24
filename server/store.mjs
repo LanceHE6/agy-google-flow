@@ -654,7 +654,19 @@ export class FlowStore {
           ...base.settings,
           ...parsedSettings,
           remoteWorkerAllowedGpus: Array.isArray(parsedSettings.remoteWorkerAllowedGpus)
-            ? parsedSettings.remoteWorkerAllowedGpus.map((g) => String(g || "").trim()).filter(Boolean)
+            ? (() => {
+                const deduped = [];
+                const seen = new Set();
+                for (const raw of parsedSettings.remoteWorkerAllowedGpus) {
+                  const item = String(raw || "").trim();
+                  if (!item) continue;
+                  const key = item.toLowerCase();
+                  if (seen.has(key)) continue;
+                  seen.add(key);
+                  deduped.push(item);
+                }
+                return deduped;
+              })()
             : base.settings.remoteWorkerAllowedGpus,
           outputDir: parsedSettings.outputDir || this.defaultOutputDir,
         },

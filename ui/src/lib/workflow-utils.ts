@@ -426,6 +426,10 @@ export function getDefaultNodeConfig(type: WorkflowNodeType): WorkflowNodeConfig
         retargetPose: false,
         maskExpandPx: 16,
         useRelightLora: false,
+        autoSplit: true,
+        maxSegmentSec: 12,
+        sceneThreshold: 0.35,
+        preserveAudio: true,
         precompress: true,
         seed: null,
       };

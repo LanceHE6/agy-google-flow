@@ -1646,6 +1646,11 @@ test("Google Flow Studio Workflow Canvas UI acceptance suite", async (t) => {
           structuredContent: { path: args.path, mimeType: "image/png", previewable: true, dataUrl: TINY_PNG_DATA_URL },
         };
       }
+      if (name === "update_settings") {
+        const nextState = defaultStatePayload({ jobs: [] });
+        nextState.settings = { ...nextState.settings, ...args };
+        return { content: [{ type: "text", text: "ok" }], structuredContent: { ok: true, state: nextState } };
+      }
       if (name === "flow_shutdown_remote_worker") {
         return {
           content: [{ type: "text", text: "ok" }],
@@ -1764,7 +1769,7 @@ test("Google Flow Studio Workflow Canvas UI acceptance suite", async (t) => {
     const toolCalls = calls.filter((c) => c.method === "tools/call").map((c) => c.params);
     assert.ok(toolCalls.some((p) => p.name === "flow_shutdown_remote_worker"));
 
-    // 7.5 Settings -> Remote GPU priority list UI: add G4, move G4 up to #1, verify synced input value
+    // 7.5 Settings -> Remote GPU priority list UI: add G4, move G4 up to #1, save & verify update_settings payload
     await frame.locator("#btn-sidebar-settings").click();
     await frame.locator("#settings-tab-remote").click();
     await frame.locator("#settings-gpu-priority-list").waitFor({ state: "visible" });
@@ -1776,7 +1781,23 @@ test("Google Flow Studio Workflow Canvas UI acceptance suite", async (t) => {
     await g4Item.locator("button").first().click();
     const allowedVal = await frame.locator("#cfg-remote-allowed-gpus").inputValue();
     assert.equal(allowedVal, "G4, L4, T4");
-    await frame.locator("#btn-close-settings-drawer").click();
+    await frame.locator("#btn-save-settings").click();
+    await page.waitForFunction(
+      () =>
+        Array.isArray(window.__mcpCalls) &&
+        window.__mcpCalls.some(
+          (c) => c.method === "tools/call" && c.params?.name === "update_settings"
+        ),
+      null,
+      { timeout: 5000 }
+    );
+    const saveCalls = await page.evaluate(() =>
+      window.__mcpCalls
+        .filter((c) => c.method === "tools/call" && c.params?.name === "update_settings")
+        .map((c) => c.params.arguments)
+    );
+    assert.deepEqual(saveCalls[saveCalls.length - 1].remoteWorkerAllowedGpus, ["G4", "L4", "T4"]);
+    await frame.locator("#settings-drawer").waitFor({ state: "hidden" });
 
     // 8. Check light & dark theme + zero horizontal overflow / overlaps
     const invLight = await inspectFrameInvariants(contentFrame);

@@ -289,7 +289,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const parsedAllowedGpus = React.useMemo(() => {
     const out: string[] = [];
     const seen = new Set<string>();
-    for (const part of String(draftSettings.remoteWorkerAllowedGpus || "").split(",")) {
+    for (const part of String(draftSettings.remoteWorkerAllowedGpus || "").split(/[,，]/)) {
       const clean = part.trim();
       if (!clean) continue;
       const key = clean.toLowerCase();
@@ -299,6 +299,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
     return out;
   }, [draftSettings.remoteWorkerAllowedGpus]);
+
+  const gpuMatchesTier = React.useCallback((rawName: string, tierId: string) => {
+    const upper = String(rawName || "").trim().toUpperCase().replace(/\s+/g, " ");
+    if (!upper) return false;
+    if (tierId === "G4") return /(?:^|[^A-Z0-9])(?:G4|RTX\s+PRO\s+6000)(?:$|[^A-Z0-9])/.test(upper);
+    if (tierId === "A100") return /(?:^|[^A-Z0-9])A100(?:$|[^A-Z0-9])/.test(upper);
+    if (tierId === "L4") return /(?:^|[^A-Z0-9])L4(?:$|[^A-Z0-9])/.test(upper);
+    if (tierId === "T4") return /(?:^|[^A-Z0-9])T4(?:$|[^A-Z0-9])/.test(upper);
+    return upper === tierId.toUpperCase();
+  }, []);
 
   const setAllowedGpuList = React.useCallback(
     (nextList: string[]) => {
@@ -668,8 +678,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 {parsedAllowedGpus.length > 0 ? (
                   <ul className="settings-gpu-priority-list">
                     {parsedAllowedGpus.map((gpu, idx) => {
-                      const presetMeta = PRESET_GPU_OPTIONS.find(
-                        (p) => p.id.toLowerCase() === gpu.toLowerCase()
+                      const presetMeta = PRESET_GPU_OPTIONS.find((p) =>
+                        gpuMatchesTier(gpu, p.id)
                       );
                       return (
                         <li
@@ -726,8 +736,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     {t("remoteWorkerGpuAddPresetLabel")}
                   </span>
                   {PRESET_GPU_OPTIONS.map((opt) => {
-                    const alreadyAdded = parsedAllowedGpus.some(
-                      (g) => g.toLowerCase() === opt.id.toLowerCase()
+                    const alreadyAdded = parsedAllowedGpus.some((g) =>
+                      gpuMatchesTier(g, opt.id)
                     );
                     return (
                       <button

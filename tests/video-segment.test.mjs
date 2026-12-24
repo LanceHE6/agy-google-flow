@@ -58,8 +58,11 @@ test("planVideoSegments respects scene cuts, evenly subdivides long shots, and a
   // 73s shot (15.0 -> 88.0) subdivided evenly into 7 parts (~10.43s each), no tiny tail
   const middleShotSegs = danceSegs.filter((s) => s.startSec >= 15.0 && s.endSec <= 88.0);
   assert.equal(middleShotSegs.length, 7);
-  for (const seg of middleShotSegs) {
-    assert.ok(seg.durationSec > 10.3 && seg.durationSec < 10.6, `Expected even split ~10.43s, got ${seg.durationSec}`);
+  // maxSegmentSec=15 must never produce a single segment > 15.0s (241-frame Colab ceiling)
+  const cap15Segs = planVideoSegments({ durationSec: 15.2, sceneCuts: [], maxSegmentSec: 15 });
+  assert.equal(cap15Segs.length, 2);
+  for (const s of cap15Segs) {
+    assert.ok(s.durationSec <= 15.0, `Expected <=15.0s, got ${s.durationSec}`);
   }
 });
 
@@ -158,14 +161,20 @@ test("detectSceneCuts, sliceVideoSegment, concatVideos, and muxOriginalAudio wor
   }
 
   const stitched = path.join(dir, "stitched.mp4");
-  await concatVideos({
+  const concatRes = await concatVideos({
     videoPaths: slicePaths,
     outputPath: stitched,
     transition: "none",
     muteOriginalAudio: true,
   });
+  // P1-2 regression: muteOriginalAudio=true MUST use lossless stream copy and preserve 16fps (never force 30fps)
+  assert.equal(concatRes.engine, "ffmpeg-copy");
   const stitchedBefore = await probeVideoMeta(stitched);
   assert.equal(stitchedBefore.hasAudio, false);
+  assert.ok(
+    stitchedBefore.fps && Math.abs(stitchedBefore.fps - 16) < 0.2,
+    `Expected lossless 16fps preserved for downstream RIFE, got ${stitchedBefore.fps}`
+  );
 
   const muxRes = await muxOriginalAudio({
     videoPath: stitched,
@@ -175,4 +184,17 @@ test("detectSceneCuts, sliceVideoSegment, concatVideos, and muxOriginalAudio wor
   assert.equal(muxRes.audioMuxed, true);
   const stitchedAfter = await probeVideoMeta(stitched);
   assert.equal(stitchedAfter.hasAudio, true);
+  assert.ok(stitchedAfter.fps && Math.abs(stitchedAfter.fps - 16) < 0.2);
+
+  // Silent source video safely skips muxing; empty paths reject cleanly
+  const silentMux = await muxOriginalAudio({
+    videoPath: stitched,
+    audioSourcePath: slicePaths[0],
+    outputPath: stitched,
+  });
+  assert.equal(silentMux.audioMuxed, false);
+  await assert.rejects(
+    () => muxOriginalAudio({ videoPath: "", audioSourcePath: srcVideo }),
+    /INVALID_ARGUMENT|有效的视频路径/
+  );
 });

@@ -52,6 +52,7 @@ export function parseVideoMetaFromFfmpegStderr(stderr = "") {
   let height = null;
   let codec = "";
   let pixFmt = "";
+  let fps = null;
   const videoLineMatch = text.match(/Stream\s+#[^\n]*?Video:\s*([^\n]+)/i);
   if (videoLineMatch) {
     const line = videoLineMatch[1];
@@ -66,6 +67,13 @@ export function parseVideoMetaFromFfmpegStderr(stderr = "") {
     if (pixMatch) {
       pixFmt = pixMatch[1].toLowerCase();
     }
+    const fpsMatch = line.match(/,\s*(\d+(?:\.\d+)?)\s*fps\b/i);
+    if (fpsMatch) {
+      const parsedFps = Number(fpsMatch[1]);
+      if (Number.isFinite(parsedFps) && parsedFps > 0 && parsedFps <= 240) {
+        fps = parsedFps;
+      }
+    }
   }
 
   const hasAudio = /Stream\s+#[^\n]*?Audio:/i.test(text);
@@ -76,6 +84,7 @@ export function parseVideoMetaFromFfmpegStderr(stderr = "") {
     height,
     codec,
     pixFmt,
+    fps,
     hasAudio,
     probed,
   };
@@ -179,12 +188,36 @@ export async function probeVideoMeta(videoPath, { signal, execFileFn = nodeExecF
     const height = Number(vStream?.height) || null;
     const codec = typeof vStream?.codec_name === "string" ? vStream.codec_name : "";
     const pixFmt = typeof vStream?.pix_fmt === "string" ? vStream.pix_fmt : "";
+    let fps = null;
+    for (const candidateRate of [vStream?.r_frame_rate, vStream?.avg_frame_rate]) {
+      const rawRate = String(candidateRate || "").trim();
+      if (!rawRate) continue;
+      const fracMatch = rawRate.match(/^(\d+(?:\.\d+)?)\/(\d+(?:\.\d+)?)$/);
+      if (fracMatch) {
+        const num = Number(fracMatch[1]);
+        const den = Number(fracMatch[2]);
+        if (Number.isFinite(num) && Number.isFinite(den) && den > 0) {
+          const val = num / den;
+          if (val > 0 && val <= 240) {
+            fps = Math.round(val * 1000) / 1000;
+            break;
+          }
+        }
+      } else {
+        const val = Number(rawRate);
+        if (Number.isFinite(val) && val > 0 && val <= 240) {
+          fps = Math.round(val * 1000) / 1000;
+          break;
+        }
+      }
+    }
     return {
       duration,
       width,
       height,
       codec,
       pixFmt,
+      fps,
       hasAudio: Boolean(aStream),
       probed: true,
     };
@@ -218,12 +251,13 @@ export async function probeVideoMeta(videoPath, { signal, execFileFn = nodeExecF
     height: null,
     codec: "",
     pixFmt: "",
+    fps: null,
     hasAudio: false,
     probed: false,
   };
 }
 
-function canUseStreamCopy(metas) {
+function canUseStreamCopy(metas, { ignoreAudio = false } = {}) {
   if (!Array.isArray(metas) || metas.length < 2) return false;
   if (metas.some((m) => !m.probed)) return true; // optimistic try; auto-fallback to re-encode on failure
   const first = metas[0];
@@ -233,7 +267,8 @@ function canUseStreamCopy(metas) {
       m.height === first.height &&
       m.codec === first.codec &&
       m.pixFmt === first.pixFmt &&
-      m.hasAudio === first.hasAudio
+      (ignoreAudio || m.hasAudio === first.hasAudio) &&
+      (!first.fps || !m.fps || Math.abs(m.fps - first.fps) < 0.05)
   );
 }
 
@@ -253,6 +288,10 @@ export function buildConcatFilterComplex(
 ) {
   const n = metas.length;
   const firstWithDims = metas.find((m) => m.width && m.height) || { width: 1280, height: 720 };
+  const firstWithFps = metas.find((m) => typeof m.fps === "number" && Number.isFinite(m.fps) && m.fps > 0);
+  // Preserve source FPS when known (e.g. 16fps motion_transfer segments for downstream RIFE),
+  // falling back to 30fps only when FPS cannot be probed.
+  const targetFps = firstWithFps ? Math.round(firstWithFps.fps * 1000) / 1000 : 30;
   // Ensure even dimensions for libx264 yuv420p
   const targetW = Math.max(2, Math.floor(firstWithDims.width / 2) * 2);
   const targetH = Math.max(2, Math.floor(firstWithDims.height / 2) * 2);
@@ -274,7 +313,7 @@ export function buildConcatFilterComplex(
 
   if (n === 1) {
     filters.push(
-      `[0:v]scale=${targetW}:${targetH}:force_original_aspect_ratio=decrease,pad=${targetW}:${targetH}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,setpts=PTS-STARTPTS,fps=30,format=yuv420p[vout]`
+      `[0:v]scale=${targetW}:${targetH}:force_original_aspect_ratio=decrease,pad=${targetW}:${targetH}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,setpts=PTS-STARTPTS,fps=${targetFps},format=yuv420p[vout]`
     );
     if (anyOriginalAudio) {
       filters.push(
@@ -284,7 +323,7 @@ export function buildConcatFilterComplex(
   } else {
     for (let i = 0; i < n; i += 1) {
       filters.push(
-        `[${i}:v]scale=${targetW}:${targetH}:force_original_aspect_ratio=decrease,pad=${targetW}:${targetH}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,setpts=PTS-STARTPTS,fps=30,format=yuv420p[v${i}]`
+        `[${i}:v]scale=${targetW}:${targetH}:force_original_aspect_ratio=decrease,pad=${targetW}:${targetH}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,setpts=PTS-STARTPTS,fps=${targetFps},format=yuv420p[v${i}]`
       );
       if (anyOriginalAudio) {
         if (metas[i].hasAudio) {
@@ -445,7 +484,8 @@ export async function concatVideos({
   }
 
   // Fast path: lossless stream copy when no transition, no BGM, and specs appear compatible
-  if (effTransition === "none" && !hasBgm && !muteOriginalAudio && canUseStreamCopy(metas)) {
+  // (also supports muteOriginalAudio=true via `-c:v copy -an` so 16fps segments stay lossless)
+  if (effTransition === "none" && !hasBgm && canUseStreamCopy(metas, { ignoreAudio: muteOriginalAudio })) {
     const listFile = path.join(
       os.tmpdir(),
       `flow-concat-${process.pid}-${crypto.randomBytes(4).toString("hex")}.txt`
@@ -453,24 +493,20 @@ export async function concatVideos({
     try {
       const content = resolvedInputs.map((p) => `file '${escapeConcatListPath(p)}'`).join("\n") + "\n";
       fs.writeFileSync(listFile, content, "utf8");
-      await execFileAsync(
-        effectiveFfmpegBin,
-        [
-          "-y",
-          "-f",
-          "concat",
-          "-safe",
-          "0",
-          "-i",
-          listFile,
-          "-c",
-          "copy",
-          "-movflags",
-          "+faststart",
-          resolvedOut,
-        ],
-        { signal, timeout: 180000, execFileFn }
-      );
+      const copyArgs = [
+        "-y",
+        "-f",
+        "concat",
+        "-safe",
+        "0",
+        "-i",
+        listFile,
+        ...(muteOriginalAudio ? ["-c:v", "copy", "-an"] : ["-c", "copy"]),
+        "-movflags",
+        "+faststart",
+        resolvedOut,
+      ];
+      await execFileAsync(effectiveFfmpegBin, copyArgs, { signal, timeout: 180000, execFileFn });
       if (fs.existsSync(resolvedOut) && fs.statSync(resolvedOut).size > 0) {
         return {
           outputPath: resolvedOut,
@@ -740,7 +776,8 @@ export function planVideoSegments({
     const shotLen = shotEnd - shotStart;
     if (shotLen <= 0.05) continue;
 
-    if (shotLen <= effMax + 0.25) {
+    const singleShotLimit = Math.min(15.0, effMax + 0.25);
+    if (shotLen <= singleShotLimit) {
       segments.push({
         index: segments.length,
         startSec: Math.round(shotStart * 1000) / 1000,
@@ -1007,12 +1044,20 @@ export async function muxOriginalAudio({
   ffmpegBin,
 } = {}) {
   checkAborted(signal);
-  const resolvedVideo = path.resolve(String(videoPath || "").trim());
-  const resolvedAudioSrc = path.resolve(String(audioSourcePath || "").trim());
-  if (!fs.existsSync(resolvedVideo)) {
+  const rawVideo = String(videoPath || "").trim();
+  const rawAudioSrc = String(audioSourcePath || "").trim();
+  if (!rawVideo || rawVideo.includes("\0")) {
+    throw new FlowStoreError("INVALID_ARGUMENT", "回贴音轨需要有效的视频路径 videoPath。");
+  }
+  if (!rawAudioSrc || rawAudioSrc.includes("\0")) {
+    throw new FlowStoreError("INVALID_ARGUMENT", "回贴音轨需要有效的原音轨来源路径 audioSourcePath。");
+  }
+  const resolvedVideo = path.resolve(rawVideo);
+  const resolvedAudioSrc = path.resolve(rawAudioSrc);
+  if (!fs.existsSync(resolvedVideo) || !fs.statSync(resolvedVideo).isFile()) {
     throw new FlowStoreError("NOT_FOUND", `找不到待回贴音轨的视频：${resolvedVideo}`);
   }
-  if (!fs.existsSync(resolvedAudioSrc)) {
+  if (!fs.existsSync(resolvedAudioSrc) || !fs.statSync(resolvedAudioSrc).isFile()) {
     throw new FlowStoreError("NOT_FOUND", `找不到原音轨来源视频：${resolvedAudioSrc}`);
   }
 

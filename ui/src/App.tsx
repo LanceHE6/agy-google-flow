@@ -2241,7 +2241,7 @@ export const App: React.FC = () => {
         Math.round(Number(draftSettings.minCreditsReserve || 50))
       );
       const allowedGpus = draftSettings.remoteWorkerAllowedGpus
-        .split(",")
+        .split(/[,，]/)
         .map((s) => s.trim())
         .filter(Boolean);
 

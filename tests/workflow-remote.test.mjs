@@ -1444,4 +1444,86 @@ test("motion_transfer auto-splits long video on scene cuts, resumes cached segme
   // Verify CU ledger recorded all 3 completed segments (3 * 36s = 108s on L4 @ 5 CU/h = 0.15 CU)
   const ledger = store.getRemoteLedger();
   assert.equal(ledger.totalRuntimeSec, 108);
+
+  // P1-3 regression: force:true run interrupted mid-way MUST NOT reuse Run 1's disk cache on resume,
+  // and a second waiting_worker pause during healthCheck MUST preserve Run 2's completedSegments
+  let failForceSeg1Once = true;
+  let failHealthCheckOnce = true;
+  const forceSubmitted = [];
+  const forceRunner = new FlowWorkflowRunner({
+    store,
+    workflowStore: wfStore,
+    jobRunner: { enqueue() { throw new Error("unexpected"); }, waitForJob: async () => ({}) },
+    sceneCutDetector: async () => ({
+      duration: 26.0,
+      hasAudio: true,
+      width: 1280,
+      height: 720,
+      sceneCuts: [8.0],
+    }),
+    videoSlicer: async ({ outputPath, startSec, durationSec }) => {
+      fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+      fs.writeFileSync(outputPath, Buffer.from(`slice:${startSec}:${durationSec}`));
+      return { outputPath, startSec, durationSec, bytes: 20 };
+    },
+    videoConcatenator: async ({ videoPaths, outputPath }) => {
+      fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+      fs.writeFileSync(outputPath, Buffer.from(`concat:${videoPaths.length}`));
+      return { outputPath, engine: "mock", clipCount: videoPaths.length };
+    },
+    audioMuxer: async ({ outputPath }) => ({ outputPath, audioMuxed: true, audioCodec: "copy" }),
+    remoteWorkerClientFactory: () => ({
+      async healthCheck() {
+        if (!failForceSeg1Once && failHealthCheckOnce) {
+          failHealthCheckOnce = false;
+          throw new FlowStoreError("REMOTE_WORKER_TIMEOUT", "第二次暂停健康检查超时");
+        }
+        return { ok: true, gpuName: "NVIDIA L4", capabilities: ["motion_transfer"] };
+      },
+      async submitJob({ idempotencyKey }) {
+        forceSubmitted.push(idempotencyKey);
+        if (forceSubmitted.length === 2 && failForceSeg1Once) {
+          failForceSeg1Once = false;
+          throw new FlowStoreError("REMOTE_WORKER_TIMEOUT", "force run seg1 断线");
+        }
+        return { jobId: `job_force_${forceSubmitted.length}`, status: "queued" };
+      },
+      async pollJobUntilDone(jobId) {
+        return { jobId, status: "completed", progress: 100, runtimeSec: 10.0, outputMeta: { mimeType: "video/mp4" } };
+      },
+      async downloadArtifact(jobId, destPath) {
+        fs.mkdirSync(path.dirname(destPath), { recursive: true });
+        fs.writeFileSync(destPath, Buffer.from(`rendered:${jobId}`));
+        return { path: destPath, bytes: 20 };
+      },
+      async cancelJob() { return { ok: true, cancelled: true }; },
+      async shutdown() { return { ok: true, shuttingDown: true }; },
+    }),
+  });
+
+  const forceRun = forceRunner.startRun({ workflowId: wf.id, force: true }).run;
+  const forcePause1 = await forceRunner.waitForRun(forceRun.id, 5000);
+  assert.equal(forcePause1.run.status, "waiting_worker");
+  assert.equal(forcePause1.run.nodeStates.mt.outputs.forcedSegmentRun, true);
+  assert.equal(forceSubmitted.length, 2); // seg0 re-ran despite Run 1 disk cache, seg1 timed out
+
+  // Resume #1 fails in healthCheck -> second waiting_worker pause MUST preserve completedSegments + forcedSegmentRun
+  const forcePause2 = await forceRunner.waitForRun(forceRunner.resumeRun({ runId: forceRun.id }).run.id, 5000);
+  assert.equal(forcePause2.run.status, "waiting_worker");
+  assert.equal(forcePause2.run.nodeStates.mt.outputs.forcedSegmentRun, true);
+  assert.ok(forcePause2.run.nodeStates.mt.outputs.completedSegments["0"], "completedSegments must survive 2nd waiting_worker");
+
+  // Resume #2 completes: seg0 hits Run 2's completedSegments, seg1 & seg2 MUST re-run (NOT reuse Run 1 cache!)
+  const forceDone = await forceRunner.waitForRun(forceRunner.resumeRun({ runId: forceRun.id }).run.id, 5000);
+  assert.equal(forceDone.run.status, "completed", forceDone.run.error);
+  assert.equal(forceSubmitted.length, 4); // seg0(ok), seg1(fail), seg1(ok), seg2(ok)
+  assert.equal(forceDone.run.nodeStates.mt.outputs.cachedSegmentCount, 1);
+
+  // Mid-segment CU cap enforcement test
+  store.updateSettings({ remoteWorkerMonthlyCuCap: 1 });
+  store.recordRemoteUsage({ gpuName: "NVIDIA L4", runtimeSec: 720 }); // +1.0 CU -> exceeds cap=1
+  const overCapRun = forceRunner.startRun({ workflowId: wf.id, force: true }).run;
+  const overCapRes = await forceRunner.waitForRun(overCapRun.id, 5000);
+  assert.equal(overCapRes.run.status, "failed");
+  assert.equal(overCapRes.run.errorCode, "CU_CAP_EXCEEDED");
 });

@@ -75,10 +75,10 @@ function timingSafeEqualStr(expected, actual) {
 export function normalizeColabGpuType(gpuType = "") {
   const clean = String(gpuType || "").trim().toUpperCase().replace(/\s+/g, " ");
   if (!clean) return "";
-  if (clean === "G4" || clean === "RTX PRO 6000" || clean === "RTX PRO 6000 BLACKWELL") return "G4";
-  if (clean === "A100") return "A100";
-  if (clean === "L4") return "L4";
-  if (clean === "T4" || clean === "TESLA T4") return "T4";
+  if (/(?:^|[^A-Z0-9])(?:G4|RTX\s+PRO\s+6000)(?:$|[^A-Z0-9])/.test(clean)) return "G4";
+  if (/(?:^|[^A-Z0-9])A100(?:$|[^A-Z0-9])/.test(clean)) return "A100";
+  if (/(?:^|[^A-Z0-9])L4(?:$|[^A-Z0-9])/.test(clean)) return "L4";
+  if (/(?:^|[^A-Z0-9])T4(?:$|[^A-Z0-9])/.test(clean)) return "T4";
   throw new Error(`Unsupported gpu_type: "${gpuType}". Supported values: G4, A100, L4, T4.`);
 }
 
@@ -99,15 +99,15 @@ export function buildColabFallbackCandidates(
   const normalizedAllowed = Array.isArray(allowedGpus)
     ? allowedGpus.map((g) => String(g || "").trim()).filter(Boolean)
     : [];
+  const hasExplicitAllowlist = normalizedAllowed.length > 0;
 
   // List order of `allowedGpus` directly defines GPU startup priority;
   // when left empty (unrestricted), fall back to `defaultPriority`.
-  const sourceOrder =
-    normalizedAllowed.length > 0
-      ? normalizedAllowed
-      : Array.isArray(defaultPriority) && defaultPriority.length > 0
-        ? defaultPriority
-        : DEFAULT_COLAB_GPU_PRIORITY;
+  const sourceOrder = hasExplicitAllowlist
+    ? normalizedAllowed
+    : Array.isArray(defaultPriority) && defaultPriority.length > 0
+      ? defaultPriority
+      : DEFAULT_COLAB_GPU_PRIORITY;
 
   const candidates = [];
   const seen = new Set();
@@ -125,7 +125,9 @@ export function buildColabFallbackCandidates(
       notebookUrl: COLAB_NOTEBOOK_URLS_BY_GPU[tier],
     });
   }
-  if (candidates.length === 0) {
+  // Never silently fall back to L4 when the user explicitly configured an allowlist
+  // that excludes all built-in Colab GPU tiers (e.g. ["H100"] or ["RTX 4090"]).
+  if (candidates.length === 0 && !hasExplicitAllowlist) {
     candidates.push({
       gpuType: "L4",
       notebookUrl: DEFAULT_COLAB_NOTEBOOK_URL,
@@ -895,14 +897,14 @@ export function createColabMcpServer({
         };
       }
 
-      if (bridge.isConnected()) {
-        if (!forceReconnect) {
-          return {
-            content: [{ type: "text", text: "true" }],
-            structuredContent: { result: true },
-          };
-        }
+      if (forceReconnect) {
+        // Unconditionally rotate proxy token & close any active or half-open WS
         await bridge.disconnectActiveClient("Switching Colab GPU notebook");
+      } else if (bridge.isConnected()) {
+        return {
+          content: [{ type: "text", text: "true" }],
+          structuredContent: { result: true },
+        };
       }
 
       const targetUrl = bridge.buildConnectionUrl(resolvedBaseUrl);

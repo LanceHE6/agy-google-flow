@@ -264,17 +264,21 @@ function canonicalizeConfigForFingerprint(nodeType, rawConfig, { hasWiredBgm = f
     const autoSplit = cfg.autoSplit !== false;
     if (autoSplit) {
       delete cfg.autoSplit;
-      const clampedMaxSeg = Number.isFinite(Number(cfg.maxSegmentSec))
-        ? Math.max(4, Math.min(15, Math.round(Number(cfg.maxSegmentSec) * 10) / 10))
-        : 12;
+      const rawMaxSeg = cfg.maxSegmentSec;
+      const clampedMaxSeg =
+        rawMaxSeg !== null && rawMaxSeg !== undefined && rawMaxSeg !== "" && Number.isFinite(Number(rawMaxSeg))
+          ? Math.max(4, Math.min(15, Math.round(Number(rawMaxSeg) * 10) / 10))
+          : 12;
       if (clampedMaxSeg === 12) {
         delete cfg.maxSegmentSec;
       } else {
         cfg.maxSegmentSec = clampedMaxSeg;
       }
-      const clampedThr = Number.isFinite(Number(cfg.sceneThreshold))
-        ? Math.max(0.1, Math.min(0.8, Math.round(Number(cfg.sceneThreshold) * 100) / 100))
-        : 0.35;
+      const rawThr = cfg.sceneThreshold;
+      const clampedThr =
+        rawThr !== null && rawThr !== undefined && rawThr !== "" && Number.isFinite(Number(rawThr))
+          ? Math.max(0.1, Math.min(0.8, Math.round(Number(rawThr) * 100) / 100))
+          : 0.35;
       if (clampedThr === 0.35) {
         delete cfg.sceneThreshold;
       } else {
@@ -433,6 +437,7 @@ export class FlowWorkflowRunner {
     this.remoteWorkerClientFactory = remoteWorkerClientFactory;
     this.activeRuns = new Map();
     this.waiters = new Map();
+    this._sceneCutCache = new Map();
     this._shuttingDown = false;
   }
 
@@ -1259,6 +1264,78 @@ export class FlowWorkflowRunner {
     let params = {};
     let mtMeta = null;
 
+    const buildWaitingWorkerResult = (reasonCode, reasonMessage) => {
+      const requiredSet = new Set([taskType]);
+      if (graph?.nodeMap && Array.isArray(executionOrder) && executionOrder.length > 0) {
+        const startIdx = Math.max(0, executionOrder.indexOf(node.id));
+        for (let i = startIdx; i < executionOrder.length; i += 1) {
+          const n = graph.nodeMap.get(executionOrder[i]);
+          if (n && REMOTE_NODE_TYPES.has(n.type)) {
+            requiredSet.add(n.type);
+          }
+        }
+      }
+      const settings = this.store.getState()?.settings || {};
+      const configuredColabUrl = String(settings.remoteWorkerColabUrl || "").trim();
+      const allowedGpus = Array.isArray(settings.remoteWorkerAllowedGpus)
+        ? settings.remoteWorkerAllowedGpus
+        : ["L4", "T4"];
+      const colabFallbackCandidates = buildColabFallbackCandidates(
+        allowedGpus,
+        configuredColabUrl,
+        DEFAULT_COLAB_GPU_PRIORITY
+      );
+      const primaryNotebookUrl =
+        colabFallbackCandidates[0]?.notebookUrl || configuredColabUrl || "";
+      const prevOut =
+        nodeStates?.[node.id]?.outputs && typeof nodeStates[node.id].outputs === "object"
+          ? nodeStates[node.id].outputs
+          : {};
+      const preservedResumeMeta = {};
+      if (prevOut.completedSegments && typeof prevOut.completedSegments === "object") {
+        preservedResumeMeta.completedSegments = { ...prevOut.completedSegments };
+      }
+      if (
+        prevOut.completedSegmentCount !== null &&
+        prevOut.completedSegmentCount !== undefined &&
+        prevOut.completedSegmentCount !== "" &&
+        Number.isFinite(Number(prevOut.completedSegmentCount))
+      ) {
+        preservedResumeMeta.completedSegmentCount = Number(prevOut.completedSegmentCount);
+      }
+      if (
+        prevOut.totalSegmentCount !== null &&
+        prevOut.totalSegmentCount !== undefined &&
+        prevOut.totalSegmentCount !== "" &&
+        Number.isFinite(Number(prevOut.totalSegmentCount))
+      ) {
+        preservedResumeMeta.totalSegmentCount = Number(prevOut.totalSegmentCount);
+      }
+      if (prevOut.forcedSegmentRun || isForcedBypass) {
+        preservedResumeMeta.forcedSegmentRun = true;
+      }
+      return {
+        kind: "waiting_worker",
+        outputs: {
+          ...preservedResumeMeta,
+          taskType,
+          requiredCapabilities: [...requiredSet],
+          reasonCode,
+          reason: reasonMessage,
+          colabNotebookUrl: primaryNotebookUrl,
+          colabFallbackCandidates,
+        },
+      };
+    };
+
+    const { client, conn } = this._createRemoteWorkerClient();
+    if (!conn.url && typeof this.remoteWorkerClientFactory !== "function") {
+      return buildWaitingWorkerResult(
+        "REMOTE_WORKER_NOT_CONFIGURED",
+        "尚未连接 Remote GPU Worker，等待按需启动 Colab / 远程 GPU Worker 后继续执行。"
+      );
+    }
+
     const precompDir = path.resolve(
       this.workflowStore.workflowPrecompressedDir ||
         path.join(this.workflowStore.dataDir, "workflow-remote", "precompressed")
@@ -1337,25 +1414,38 @@ export class FlowWorkflowRunner {
       const targetRes = cfg.resolution === "720p" ? "720p" : "480p";
       const targetMaxDim = targetRes === "720p" ? 720 : 480;
       const autoSplit = cfg.autoSplit !== false;
-      const maxSegmentSec = Number.isFinite(Number(cfg.maxSegmentSec))
-        ? Math.max(4, Math.min(15, Number(cfg.maxSegmentSec)))
-        : 12;
-      const sceneThreshold = Number.isFinite(Number(cfg.sceneThreshold))
-        ? Math.max(0.1, Math.min(0.8, Number(cfg.sceneThreshold)))
-        : 0.35;
+      const rawMaxSeg = cfg.maxSegmentSec;
+      const maxSegmentSec =
+        rawMaxSeg !== null && rawMaxSeg !== undefined && rawMaxSeg !== "" && Number.isFinite(Number(rawMaxSeg))
+          ? Math.max(4, Math.min(15, Number(rawMaxSeg)))
+          : 12;
+      const rawSceneThr = cfg.sceneThreshold;
+      const sceneThreshold =
+        rawSceneThr !== null && rawSceneThr !== undefined && rawSceneThr !== "" && Number.isFinite(Number(rawSceneThr))
+          ? Math.max(0.1, Math.min(0.8, Number(rawSceneThr)))
+          : 0.35;
       const preserveAudio = cfg.preserveAudio !== false;
 
       let plannedSegments = [];
-      let detectedHasAudio = false;
       if (autoSplit && typeof this.sceneCutDetector === "function") {
         try {
-          const detected = await this.sceneCutDetector({
-            inputPath: drivingPath,
-            threshold: sceneThreshold,
-            minSegmentSec: 1.5,
-            signal,
-          });
-          detectedHasAudio = Boolean(detected?.hasAudio);
+          const scCacheKey = `${drivingPath}|${drivingSize}|${drivingMtime}|${sceneThreshold.toFixed(2)}`;
+          let detected = this._sceneCutCache.get(scCacheKey);
+          if (!detected) {
+            detected = await this.sceneCutDetector({
+              inputPath: drivingPath,
+              threshold: sceneThreshold,
+              minSegmentSec: 1.5,
+              signal,
+            });
+            if (detected && Number.isFinite(Number(detected.duration)) && Number(detected.duration) > 0) {
+              if (this._sceneCutCache.size >= 32) {
+                const oldestKey = this._sceneCutCache.keys().next().value;
+                if (oldestKey !== undefined) this._sceneCutCache.delete(oldestKey);
+              }
+              this._sceneCutCache.set(scCacheKey, detected);
+            }
+          }
           if (detected && Number.isFinite(Number(detected.duration)) && Number(detected.duration) > 0) {
             plannedSegments = planVideoSegments({
               durationSec: Number(detected.duration),
@@ -1464,7 +1554,6 @@ export class FlowWorkflowRunner {
         effectiveMode,
         targetRes,
         preserveAudio,
-        detectedHasAudio,
         plannedSegments,
         precompress: cfg.precompress !== false,
       };
@@ -1527,50 +1616,6 @@ export class FlowWorkflowRunner {
       };
     } else {
       throw new FlowStoreError("INVALID_ARGUMENT", `未知的远程节点类型: ${taskType}`);
-    }
-
-    const buildWaitingWorkerResult = (reasonCode, reasonMessage) => {
-      const requiredSet = new Set([taskType]);
-      if (graph?.nodeMap && Array.isArray(executionOrder) && executionOrder.length > 0) {
-        const startIdx = Math.max(0, executionOrder.indexOf(node.id));
-        for (let i = startIdx; i < executionOrder.length; i += 1) {
-          const n = graph.nodeMap.get(executionOrder[i]);
-          if (n && REMOTE_NODE_TYPES.has(n.type)) {
-            requiredSet.add(n.type);
-          }
-        }
-      }
-      const settings = this.store.getState()?.settings || {};
-      const configuredColabUrl = String(settings.remoteWorkerColabUrl || "").trim();
-      const allowedGpus = Array.isArray(settings.remoteWorkerAllowedGpus)
-        ? settings.remoteWorkerAllowedGpus
-        : ["L4", "T4"];
-      const colabFallbackCandidates = buildColabFallbackCandidates(
-        allowedGpus,
-        configuredColabUrl,
-        DEFAULT_COLAB_GPU_PRIORITY
-      );
-      const primaryNotebookUrl =
-        colabFallbackCandidates[0]?.notebookUrl || configuredColabUrl || DEFAULT_COLAB_NOTEBOOK_URL;
-      return {
-        kind: "waiting_worker",
-        outputs: {
-          taskType,
-          requiredCapabilities: [...requiredSet],
-          reasonCode,
-          reason: reasonMessage,
-          colabNotebookUrl: primaryNotebookUrl,
-          colabFallbackCandidates,
-        },
-      };
-    };
-
-    const { client, conn } = this._createRemoteWorkerClient();
-    if (!conn.url && typeof this.remoteWorkerClientFactory !== "function") {
-      return buildWaitingWorkerResult(
-        "REMOTE_WORKER_NOT_CONFIGURED",
-        "尚未连接 Remote GPU Worker，等待按需启动 Colab / 远程 GPU Worker 后继续执行。"
-      );
     }
 
     let isNonLoopback = false;
@@ -1653,7 +1698,9 @@ export class FlowWorkflowRunner {
       });
     }
 
-    const idempotencyKey = isForcedBypass ? `${fingerprint}:force:${run.id}` : fingerprint;
+    const effectiveSingleForced =
+      Boolean(isForcedBypass) || Boolean(nodeStates?.[node.id]?.outputs?.forcedSegmentRun);
+    const idempotencyKey = effectiveSingleForced ? `${fingerprint}:force:${run.id}` : fingerprint;
     const submitRes = await client.submitJob({
       taskType,
       idempotencyKey,
@@ -1892,6 +1939,8 @@ export class FlowWorkflowRunner {
         ? { ...nodeStates[node.id].outputs.completedSegments }
         : {};
     const runCompletedSegments = { ...prevRunCompleted };
+    const effectiveForcedBypass =
+      Boolean(isForcedBypass) || Boolean(nodeStates?.[node.id]?.outputs?.forcedSegmentRun);
 
     const updateNodeProgress = (pct, message, extraOutputs = null) => {
       if (signal.aborted) return;
@@ -1958,7 +2007,7 @@ export class FlowWorkflowRunner {
       }
 
       const canReuseDiskCache =
-        (!isForcedBypass || runCompletedSegments[String(i)] === segOutPath) &&
+        (!effectiveForcedBypass || runCompletedSegments[String(i)] === segOutPath) &&
         fs.existsSync(segOutPath) &&
         fs.statSync(segOutPath).size > 0;
 
@@ -1969,7 +2018,10 @@ export class FlowWorkflowRunner {
         updateNodeProgress(
           Math.round(((i + 1) / totalSegs) * 92),
           `${segPrefixLabel} 命中本地缓存，跳过`,
-          { completedSegments: { ...runCompletedSegments } }
+          {
+            completedSegments: { ...runCompletedSegments },
+            ...(effectiveForcedBypass ? { forcedSegmentRun: true } : {}),
+          }
         );
         continue;
       }
@@ -2054,7 +2106,7 @@ export class FlowWorkflowRunner {
         }
       }
 
-      const segIdempotencyKey = isForcedBypass
+      const segIdempotencyKey = effectiveForcedBypass
         ? `${fingerprint}:seg${i}:force:${run.id}`
         : `${fingerprint}:seg${i}:${segHash}`;
 
@@ -2145,7 +2197,10 @@ export class FlowWorkflowRunner {
         updateNodeProgress(
           Math.round(((i + 1) / totalSegs) * 92),
           `${segPrefixLabel} 已完成并缓存`,
-          { completedSegments: { ...runCompletedSegments } }
+          {
+            completedSegments: { ...runCompletedSegments },
+            ...(effectiveForcedBypass ? { forcedSegmentRun: true } : {}),
+          }
         );
       } catch (err) {
         try {
@@ -2173,6 +2228,9 @@ export class FlowWorkflowRunner {
           pauseRes.outputs.completedSegments = { ...runCompletedSegments };
           pauseRes.outputs.completedSegmentCount = i;
           pauseRes.outputs.totalSegmentCount = totalSegs;
+          if (effectiveForcedBypass) {
+            pauseRes.outputs.forcedSegmentRun = true;
+          }
           return pauseRes;
         }
         throw err;
