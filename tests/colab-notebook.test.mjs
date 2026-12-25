@@ -161,9 +161,9 @@ test("colab/google_flow_worker.ipynb implements all 6 taskTypes, profiles (Phase
   assert.ok(
     codeText.includes('"force_size": "Custom"') &&
       codeText.includes('"pix_fmt": "yuv420p"') &&
-      codeText.includes('"colormatch": "mkl" if aligned_frames > 77 else "disabled"') &&
+      codeText.includes('"colormatch": "mkl" if (aligned_frames > 77 and mode != "mix") else "disabled"') &&
       codeText.includes('det_root = LOCAL_CACHE_ROOT / "onnx_detection"'),
-    "ComfyUI workflow must set VHS force_size/pix_fmt, multi-window mkl colormatch, and keep 2.5GB ONNX weights on local NVMe"
+    "ComfyUI workflow must set VHS force_size/pix_fmt, multi-window mkl colormatch (disabled in mix mode), and keep 2.5GB ONNX weights on local NVMe"
   );
   assert.ok(
     codeText.includes("Wan2_2-Animate-14B_fp8_e4m3fn_scaled_KJ.safetensors") &&
@@ -456,7 +456,20 @@ test("GPU-variant notebooks (G4 / A100) stay byte-identical to base L4 cells and
     cell3Src.includes('_pad_mp4_tail_frames(Path(stage1["maskMp4"])'),
     "Cell 3 must call _pad_mp4_tail_frames in mix mode when aligned_frames != num_frames"
   );
-  assert.ok(cell3Src.includes('"-frames:v", str(int(num_frames))'), "Cell 3 must frame-accurately trim padded tail frames");
+  assert.ok(
+    cell3Src.includes('target_out_frames = max(1, num_frames - 1) if start_ref_applied else num_frames') &&
+      cell3Src.includes('"-frames:v", str(int(target_out_frames))'),
+    "Cell 3 must frame-accurately trim padded tail frames (and subtract 1 frame when start_ref_image is applied)"
+  );
+  assert.ok(
+    cell3Src.includes('else ["start_ref_image"]') &&
+      cell3Src.includes('"startRefImage"') &&
+      cell3Src.includes('params.get("targetOutFrames")') &&
+      cell3Src.includes('mode != "mix"') &&
+      cell3Src.includes('workflow["13"]["inputs"]["start_ref_image"] = ["23", 0]') &&
+      cell3Src.includes('"startRefApplied": bool(start_ref_applied)'),
+    "Cell 3 must gate start_ref_image workerFeature on >=20GB non-T4 GPUs, respect targetOutFrames, guard mix colormatch, wire node 23 into WanVideoAnimateEmbeds, and report startRefApplied"
+  );
   assert.ok(cell3Src.includes('"face_padding": 0'), "Cell 3 PoseAndFaceDetection must keep face_padding=0 for crisp face crops");
   assert.ok(cell3Src.includes('"hand_stick_width": -1'), "Cell 3 DrawViTPose must keep hand_stick_width=-1 (1px at 720p)");
   assert.ok(cell2Src.includes("def patch_wan_animate_hand_threshold("), "Cell 2 must provide dynamic anime hand threshold patch");

@@ -1002,6 +1002,9 @@ export class RemoteWorkerClient {
       capabilities: Array.isArray(data.capabilities)
         ? data.capabilities.map((c) => String(c || "").trim()).filter(Boolean)
         : [],
+      workerFeatures: Array.isArray(data.workerFeatures)
+        ? data.workerFeatures.map((f) => String(f || "").trim()).filter(Boolean)
+        : [],
       activeJobId: data.activeJobId ? String(data.activeJobId) : null,
     };
   }

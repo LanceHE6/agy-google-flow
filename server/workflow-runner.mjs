@@ -12,6 +12,7 @@ import { extractVideoFrame } from "./frame-extractor.mjs";
 import {
   concatVideos,
   detectSceneCuts,
+  extractLastVideoFrame,
   muxOriginalAudio,
   planVideoSegments,
   precompressVideo,
@@ -444,6 +445,7 @@ export class FlowWorkflowRunner {
     sceneCutDetector = detectSceneCuts,
     videoSlicer = sliceVideoSegment,
     videoHeadTrimmer = trimVideoHead,
+    lastFrameExtractor = extractLastVideoFrame,
     audioMuxer = muxOriginalAudio,
     remoteWorkerClientFactory = null,
   } = {}) {
@@ -461,6 +463,7 @@ export class FlowWorkflowRunner {
     this.sceneCutDetector = sceneCutDetector;
     this.videoSlicer = videoSlicer;
     this.videoHeadTrimmer = videoHeadTrimmer;
+    this.lastFrameExtractor = lastFrameExtractor;
     this.audioMuxer = audioMuxer;
     this.remoteWorkerClientFactory = remoteWorkerClientFactory;
     this.activeRuns = new Map();
@@ -1467,13 +1470,15 @@ export class FlowWorkflowRunner {
       let plannedSegments = [];
       if (autoSplit && typeof this.sceneCutDetector === "function") {
         try {
-          const scCacheKey = `${drivingPath}|${drivingSize}|${drivingMtime}|${sceneThreshold.toFixed(2)}`;
+          const scCacheKey = `${drivingPath}|${drivingSize}|${drivingMtime}|${sceneThreshold.toFixed(2)}|${maxSegmentSec}`;
           let detected = this._sceneCutCache.get(scCacheKey);
           if (!detected) {
             detected = await this.sceneCutDetector({
               inputPath: drivingPath,
               threshold: sceneThreshold,
               minSegmentSec: 1.5,
+              includeMotionCurve: true,
+              maxSegmentSec,
               signal,
             });
             if (detected && Number.isFinite(Number(detected.duration)) && Number(detected.duration) > 0) {
@@ -1490,6 +1495,7 @@ export class FlowWorkflowRunner {
               sceneCuts: Array.isArray(detected.sceneCuts) ? detected.sceneCuts : [],
               maxSegmentSec,
               minSegmentSec: 1.5,
+              motionCurve: Array.isArray(detected.motionCurve) ? detected.motionCurve : [],
             });
           }
         } catch (err) {
@@ -1585,6 +1591,7 @@ export class FlowWorkflowRunner {
         seed: cfg.seed ?? null,
       };
       mtMeta = {
+        engine,
         drivingPath,
         drivingSize,
         drivingMtime,
@@ -2026,6 +2033,10 @@ export class FlowWorkflowRunner {
     const completedSegmentPaths = [];
     let lastRemoteJobId = "";
     let cachedCount = 0;
+    let startRefContinuedCount = 0;
+    const workerSupportsStartRef =
+      Array.isArray(health?.workerFeatures) &&
+      health.workerFeatures.includes("start_ref_image");
 
     for (let i = 0; i < totalSegs; i += 1) {
       if (signal.aborted) {
@@ -2035,49 +2046,145 @@ export class FlowWorkflowRunner {
       const segTag = String(i + 1).padStart(3, "0");
       const segRangeLabel = `${seg.startSec.toFixed(1)}s-${seg.endSec.toFixed(1)}s`;
       const segPrefixLabel = `[分段 ${i + 1}/${totalSegs} · ${segRangeLabel}]`;
-      const rawOverlapLeadSec =
-        i > 0 && !seg.isSceneCutStart && Number(mtMeta.segmentOverlapSec) > 0
-          ? Math.round(
-              Math.min(
-                Number(mtMeta.segmentOverlapSec),
-                seg.startSec,
-                Math.max(0, 14.5 - seg.durationSec)
-              ) * 1000
-            ) / 1000
-          : 0;
-      const overlapLeadSec = rawOverlapLeadSec >= 0.0625 ? rawOverlapLeadSec : 0;
-      const sliceStartSec = Math.max(0, Math.round((seg.startSec - overlapLeadSec) * 1000) / 1000);
-      const sliceDurationSec = Math.round((seg.durationSec + overlapLeadSec) * 1000) / 1000;
-      const segHash = sha256Json({
-        fingerprint,
-        index: i,
-        startSec: seg.startSec,
-        endSec: seg.endSec,
-        overlapLeadSec,
-      }).slice(0, 10);
-      const segOutPath = path.resolve(segDir, `seg_${segTag}_${segHash}.mp4`);
-      if (!segOutPath.startsWith(segPrefix)) {
-        throw new FlowStoreError("INVALID_ARGUMENT", "单段输出路径越界");
+
+      const prevSegPath = i > 0 ? completedSegmentPaths[i - 1] || "" : "";
+      const canAttemptPixelLock =
+        i > 0 &&
+        !seg.isSceneCutStart &&
+        (mtMeta.engine || params?.engine || "wan22_animate") === "wan22_animate" &&
+        Number(mtMeta.segmentOverlapSec) > 0 &&
+        workerSupportsStartRef &&
+        typeof this.lastFrameExtractor === "function" &&
+        seg.startSec >= 0.0625 &&
+        seg.durationSec <= 14.9375 &&
+        Boolean(prevSegPath) &&
+        fs.existsSync(prevSegPath) &&
+        fs.statSync(prevSegPath).size > 0;
+
+      let useStartRefContinue = false;
+      let startRefPath = "";
+      let overlapLeadSec = 0;
+      let sliceStartSec = seg.startSec;
+      let sliceDurationSec = seg.durationSec;
+      let segHash = "";
+      let segOutPath = "";
+
+      if (canAttemptPixelLock) {
+        const prevSegSha256 = crypto
+          .createHash("sha256")
+          .update(fs.readFileSync(prevSegPath))
+          .digest("hex")
+          .slice(0, 16);
+        const pixelLockSegHash = sha256Json({
+          fingerprint,
+          index: i,
+          startSec: seg.startSec,
+          endSec: seg.endSec,
+          startRefMode: "pixel_lock",
+          prevSegSha256,
+        }).slice(0, 10);
+        const pixelLockOutPath = path.resolve(segDir, `seg_${segTag}_${pixelLockSegHash}.mp4`);
+        if (!pixelLockOutPath.startsWith(segPrefix)) {
+          throw new FlowStoreError("INVALID_ARGUMENT", "单段输出路径越界");
+        }
+        const canReusePixelLockCache =
+          (!effectiveForcedBypass || runCompletedSegments[String(i)] === pixelLockOutPath) &&
+          fs.existsSync(pixelLockOutPath) &&
+          fs.statSync(pixelLockOutPath).size > 0;
+
+        if (canReusePixelLockCache) {
+          cachedCount += 1;
+          startRefContinuedCount += 1;
+          runCompletedSegments[String(i)] = pixelLockOutPath;
+          completedSegmentPaths.push(pixelLockOutPath);
+          updateNodeProgress(
+            Math.round(((i + 1) / totalSegs) * 92),
+            `${segPrefixLabel} 命中本地像素续拍缓存，跳过`,
+            {
+              completedSegments: { ...runCompletedSegments },
+              ...(effectiveForcedBypass ? { forcedSegmentRun: true } : {}),
+            }
+          );
+          continue;
+        }
+
+        fs.mkdirSync(precompDir, { recursive: true });
+        const candidateStartRef = path.resolve(
+          precompDir,
+          `mt_startref_${segTag}_${prevSegSha256}.png`
+        );
+        try {
+          if (!fs.existsSync(candidateStartRef) || fs.statSync(candidateStartRef).size === 0) {
+            await this.lastFrameExtractor({
+              inputPath: prevSegPath,
+              outputPath: candidateStartRef,
+              signal,
+            });
+          }
+          if (fs.existsSync(candidateStartRef) && fs.statSync(candidateStartRef).size > 0) {
+            useStartRefContinue = true;
+            startRefPath = candidateStartRef;
+            // Prepend exactly 1 frame at 16fps (0.0625s) to align pose_images[0] with prevSeg's last frame
+            sliceStartSec = Math.max(0, Math.round((seg.startSec - 0.0625) * 10000) / 10000);
+            sliceDurationSec = Math.round((seg.durationSec + 0.0625) * 10000) / 10000;
+            segHash = pixelLockSegHash;
+            segOutPath = pixelLockOutPath;
+          }
+        } catch (extractErr) {
+          if (extractErr instanceof FlowStoreError && extractErr.code === "CANCELLED") {
+            throw extractErr;
+          }
+          // Non-fatal fallback to standard leading overlap mode
+          useStartRefContinue = false;
+          startRefPath = "";
+        }
       }
 
-      const canReuseDiskCache =
-        (!effectiveForcedBypass || runCompletedSegments[String(i)] === segOutPath) &&
-        fs.existsSync(segOutPath) &&
-        fs.statSync(segOutPath).size > 0;
+      if (!useStartRefContinue) {
+        const rawOverlapLeadSec =
+          i > 0 && !seg.isSceneCutStart && Number(mtMeta.segmentOverlapSec) > 0
+            ? Math.round(
+                Math.min(
+                  Number(mtMeta.segmentOverlapSec),
+                  seg.startSec,
+                  Math.max(0, 14.5 - seg.durationSec)
+                ) * 1000
+              ) / 1000
+            : 0;
+        overlapLeadSec = rawOverlapLeadSec >= 0.0625 ? rawOverlapLeadSec : 0;
+        sliceStartSec = Math.max(0, Math.round((seg.startSec - overlapLeadSec) * 1000) / 1000);
+        sliceDurationSec = Math.round((seg.durationSec + overlapLeadSec) * 1000) / 1000;
+        segHash = sha256Json({
+          fingerprint,
+          index: i,
+          startSec: seg.startSec,
+          endSec: seg.endSec,
+          overlapLeadSec,
+        }).slice(0, 10);
+        segOutPath = path.resolve(segDir, `seg_${segTag}_${segHash}.mp4`);
+        if (!segOutPath.startsWith(segPrefix)) {
+          throw new FlowStoreError("INVALID_ARGUMENT", "单段输出路径越界");
+        }
 
-      if (canReuseDiskCache) {
-        cachedCount += 1;
-        runCompletedSegments[String(i)] = segOutPath;
-        completedSegmentPaths.push(segOutPath);
-        updateNodeProgress(
-          Math.round(((i + 1) / totalSegs) * 92),
-          `${segPrefixLabel} 命中本地缓存，跳过`,
-          {
-            completedSegments: { ...runCompletedSegments },
-            ...(effectiveForcedBypass ? { forcedSegmentRun: true } : {}),
-          }
-        );
-        continue;
+        const canReuseDiskCache =
+          (!effectiveForcedBypass || runCompletedSegments[String(i)] === segOutPath) &&
+          fs.existsSync(segOutPath) &&
+          fs.statSync(segOutPath).size > 0;
+
+        if (canReuseDiskCache) {
+          cachedCount += 1;
+          runCompletedSegments[String(i)] = segOutPath;
+          completedSegmentPaths.push(segOutPath);
+          updateNodeProgress(
+            Math.round(((i + 1) / totalSegs) * 92),
+            `${segPrefixLabel} 命中本地缓存，跳过`,
+            {
+              completedSegments: { ...runCompletedSegments },
+              ...(effectiveForcedBypass ? { forcedSegmentRun: true } : {}),
+            }
+          );
+          continue;
+        }
       }
 
       if (typeof this.store.assertRemoteBudget === "function") {
@@ -2117,7 +2224,15 @@ export class FlowWorkflowRunner {
       const segFiles = {
         ...baseFiles,
         drivingVideo: segDrivingPath,
+        ...(useStartRefContinue && startRefPath ? { startRefImage: startRefPath } : {}),
       };
+      const targetOutFrames = useStartRefContinue
+        ? Math.max(1, Math.min(240, Math.round(seg.durationSec * 16)))
+        : Math.max(1, Math.min(241, Math.round(sliceDurationSec * 16)));
+      const segParams =
+        useStartRefContinue && startRefPath
+          ? { ...params, hasStartRefImage: true, targetOutFrames }
+          : { ...params, targetOutFrames };
 
       if (mtMeta.maskPath && mtMeta.effectiveMode === "mix") {
         const segMaskKey = sha256Json({
@@ -2191,7 +2306,7 @@ export class FlowWorkflowRunner {
         const submitRes = await client.submitJob({
           taskType: "motion_transfer",
           idempotencyKey: segIdempotencyKey,
-          params,
+          params: segParams,
           files: segFiles,
           signal,
         });
@@ -2243,20 +2358,35 @@ export class FlowWorkflowRunner {
         if (!fs.existsSync(tmpSegOut) || fs.statSync(tmpSegOut).size === 0) {
           throw new FlowStoreError("REMOTE_WORKER_ERROR", `${segPrefixLabel} 下载产物为空`);
         }
-        if (overlapLeadSec >= 0.0625 && typeof this.videoHeadTrimmer === "function") {
+        const needStartRefFallbackTrim =
+          useStartRefContinue && jobStatus?.outputMeta?.startRefApplied !== true;
+        const effectiveHeadTrimSec = needStartRefFallbackTrim
+          ? 0.0625
+          : !useStartRefContinue && overlapLeadSec >= 0.0625
+            ? overlapLeadSec
+            : 0;
+        // When Worker falls back (startRefApplied !== true), write to a separate fallback filename
+        // so downgraded T4 artifacts never pollute the pixel_lock disk cache for subsequent L4/A100 runs.
+        const finalSegOutPath = needStartRefFallbackTrim
+          ? path.resolve(segDir, `seg_${segTag}_${segHash}_fallback.mp4`)
+          : segOutPath;
+        if (!finalSegOutPath.startsWith(segPrefix)) {
+          throw new FlowStoreError("INVALID_ARGUMENT", "单段回退输出路径越界");
+        }
+        if (effectiveHeadTrimSec >= 0.0625 && typeof this.videoHeadTrimmer === "function") {
           const tmpTrimOut = path.resolve(
             segDir,
-            `.trim_${crypto.randomBytes(3).toString("hex")}_${path.basename(segOutPath)}`
+            `.trim_${crypto.randomBytes(3).toString("hex")}_${path.basename(finalSegOutPath)}`
           );
           try {
             await this.videoHeadTrimmer({
               inputPath: tmpSegOut,
               outputPath: tmpTrimOut,
-              trimStartSec: overlapLeadSec,
+              trimStartSec: effectiveHeadTrimSec,
               targetDurationSec: seg.durationSec,
               signal,
             });
-            fs.renameSync(tmpTrimOut, segOutPath);
+            fs.renameSync(tmpTrimOut, finalSegOutPath);
           } finally {
             try {
               if (fs.existsSync(tmpSegOut)) fs.unlinkSync(tmpSegOut);
@@ -2266,12 +2396,15 @@ export class FlowWorkflowRunner {
             }
           }
         } else {
-          fs.renameSync(tmpSegOut, segOutPath);
+          fs.renameSync(tmpSegOut, finalSegOutPath);
         }
 
         recordSegUsageSafe(finalSegRuntimeSec, true);
-        runCompletedSegments[String(i)] = segOutPath;
-        completedSegmentPaths.push(segOutPath);
+        if (useStartRefContinue && !needStartRefFallbackTrim) {
+          startRefContinuedCount += 1;
+        }
+        runCompletedSegments[String(i)] = finalSegOutPath;
+        completedSegmentPaths.push(finalSegOutPath);
         updateNodeProgress(
           Math.round(((i + 1) / totalSegs) * 92),
           `${segPrefixLabel} 已完成并缓存`,
@@ -2362,6 +2495,7 @@ export class FlowWorkflowRunner {
         jobId: lastRemoteJobId || `segmented_${fpPrefix}`,
         segmentCount: totalSegs,
         cachedSegmentCount: cachedCount,
+        startRefContinuedCount,
         audioMuxed,
         segments: segments.map((s) => ({
           index: s.index,
@@ -2369,6 +2503,7 @@ export class FlowWorkflowRunner {
           endSec: s.endSec,
           durationSec: s.durationSec,
           isSceneCutStart: s.isSceneCutStart,
+          isLowMotionCut: Boolean(s.isLowMotionCut),
         })),
       },
     };

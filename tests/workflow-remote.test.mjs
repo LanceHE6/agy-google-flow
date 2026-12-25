@@ -10,7 +10,15 @@ import { FlowStore, FlowStoreError, estimateJobCredits } from "../server/store.m
 import { detectBillingOrUpgradePrompt } from "../server/flow-driver.mjs";
 import { FlowJobRunner } from "../server/job-runner.mjs";
 import { CLOUDFLARE_MAX_UPLOAD_BYTES } from "../server/remote-worker.mjs";
-import { concatVideos, precompressVideo, resolveFfmpegBinary } from "../server/video-concat.mjs";
+import {
+  concatVideos,
+  detectMotionCurve,
+  extractLastVideoFrame,
+  parseMotionCurveFromFfmpegOutput,
+  planVideoSegments,
+  precompressVideo,
+  resolveFfmpegBinary,
+} from "../server/video-concat.mjs";
 import { getPresetById } from "../server/workflow-presets.mjs";
 import { FlowWorkflowRunner } from "../server/workflow-runner.mjs";
 import {
@@ -1571,4 +1579,389 @@ test("motion_transfer auto-splits long video on scene cuts, resumes cached segme
   const overCapRes = await forceRunner.waitForRun(overCapRun.id, 5000);
   assert.equal(overCapRes.run.status, "failed");
   assert.equal(overCapRes.run.errorCode, "CU_CAP_EXCEEDED");
+});
+
+test("planVideoSegments places continuous-shot splits on low-motion valleys while enforcing min/max bounds and preserving scene cuts", () => {
+  const sampleLog = [
+    "frame:0    pts:1       pts_time:0.125",
+    "lavfi.signalstats.YAVG=2.500",
+    "frame:1    pts:2       pts_time:0.25",
+    "lavfi.signalstats.YAVG=1.250",
+    "frame:2    pts:2       pts_time:0.25",
+    "lavfi.signalstats.YAVG=9.999", // duplicate timestamp < 0.005s ignored
+    "frame:3    pts:3       pts_time:0.375",
+    "lavfi.signalstats.YAVG=4.000",
+  ].join("\n");
+  const parsed = parseMotionCurveFromFfmpegOutput(sampleLog);
+  assert.equal(parsed.length, 3);
+  assert.equal(parsed[0].timeSec, 0.125);
+  assert.equal(parsed[1].energy, 1.25);
+  assert.equal(parsed[2].timeSec, 0.375);
+
+  // Build a 30s timeline with a hard scene cut at 22.0s; the first 22.0s shot splits into 2 parts (ideal cut = 11.0s).
+  // Put a high-motion spin peak around 10.5..11.8s (energy=28) and a calm pause valley around 9.75s (energy=0.6).
+  const curve = [];
+  for (let t = 0.125; t <= 30.0; t += 0.125) {
+    let energy = 10.0;
+    if (t >= 10.5 && t <= 11.8) energy = 28.0;
+    else if (t >= 9.5 && t <= 10.0) energy = 0.6;
+    curve.push({ timeSec: Math.round(t * 1000) / 1000, energy });
+  }
+
+  const segs = planVideoSegments({
+    durationSec: 30.0,
+    sceneCuts: [22.0],
+    maxSegmentSec: 12,
+    minSegmentSec: 1.5,
+    motionCurve: curve,
+  });
+
+  assert.equal(segs.length, 3);
+  assert.equal(segs[0].startSec, 0);
+  assert.equal(segs[1].isSceneCutStart, false);
+  assert.equal(segs[1].isLowMotionCut, true);
+  // Valley pick must land inside the calm 9.5..10.0s window (not the 11.0s spin peak)
+  assert.ok(
+    segs[1].startSec >= 9.5 && segs[1].startSec <= 10.1,
+    `expected low-motion cut near 9.75s, got ${segs[1].startSec}`
+  );
+  // Hard scene cut at 22.0s must remain untouched
+  assert.equal(segs[2].startSec, 22.0);
+  assert.equal(segs[2].isSceneCutStart, true);
+  assert.equal(segs[2].isLowMotionCut, false);
+  // Every segment must strictly obey min/max duration bounds and tile [0, 30.0] seamlessly
+  let cursor = 0;
+  for (const s of segs) {
+    assert.ok(Math.abs(s.startSec - cursor) <= 0.002);
+    assert.ok(s.durationSec >= 1.5 - 0.002 && s.durationSec <= 12.0 + 0.002);
+    cursor = s.endSec;
+  }
+  assert.ok(Math.abs(cursor - 30.0) <= 0.002);
+
+  // P1-4 regression: all-zero motion energy curve MUST center around ideal cuts (10s, 20s) instead of left-biasing to loSec (8s)
+  const zeroCurve = [];
+  for (let t = 0.125; t <= 30.0; t += 0.125) {
+    zeroCurve.push({ timeSec: Math.round(t * 1000) / 1000, energy: 0 });
+  }
+  const zeroSegs = planVideoSegments({
+    durationSec: 30.0,
+    sceneCuts: [],
+    maxSegmentSec: 12,
+    minSegmentSec: 1.5,
+    motionCurve: zeroCurve,
+  });
+  assert.equal(zeroSegs.length, 3);
+  assert.ok(Math.abs(zeroSegs[0].durationSec - 10.0) <= 0.25, `expected ~10s, got ${zeroSegs[0].durationSec}`);
+  assert.ok(Math.abs(zeroSegs[1].durationSec - 10.0) <= 0.25, `expected ~10s, got ${zeroSegs[1].durationSec}`);
+  assert.ok(Math.abs(zeroSegs[2].durationSec - 10.0) <= 0.25, `expected ~10s, got ${zeroSegs[2].durationSec}`);
+
+  // P2-2 regression: arbitrary fractional maxSegmentSec (e.g. 5.374494) must never exceed effMax on tail segment
+  for (const fracMax of [5.374494, 6.123456, 7.777777, 11.491234]) {
+    const fSegs = planVideoSegments({
+      durationSec: 30.0,
+      sceneCuts: [],
+      maxSegmentSec: fracMax,
+      minSegmentSec: 1.5,
+      motionCurve: zeroCurve,
+    });
+    for (const fsItem of fSegs) {
+      assert.ok(
+        fsItem.durationSec <= fracMax + 0.0011,
+        `fractional max=${fracMax}: seg ${fsItem.index} duration ${fsItem.durationSec} exceeded bound`
+      );
+      assert.ok(fsItem.durationSec >= 1.5 - 0.0011);
+    }
+  }
+});
+
+test("motion_transfer uses start_ref_image pixel-locked continuation on continuous shots, skips scene cuts, invalidates cache on upstream change, and handles T4 fallback", async (t) => {
+  const dir = makeTempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const store = new FlowStore(dir);
+  store.updateSettings({
+    remoteWorkerUrl: "http://127.0.0.1:8788",
+    remoteWorkerToken: "startref_tok_1234",
+    remoteWorkerAllowedGpus: ["L4", "A100"],
+    remoteWorkerMonthlyCuCap: 160,
+    remoteWorkerReleaseAfterRun: false,
+  });
+  const wfStore = new FlowWorkflowStore(dir);
+
+  const charImg = path.join(dir, "char.png");
+  const drvVid = path.join(dir, "long_dance.mp4");
+  fs.writeFileSync(charImg, Buffer.from("char-img"));
+  fs.writeFileSync(drvVid, Buffer.from("long-dance-video"));
+
+  const wf = wfStore.saveWorkflow({
+    name: "StartRef Pixel-Lock Segmented Test",
+    nodes: [
+      { id: "c1", type: "media", position: { x: 0, y: 0 }, data: { config: { mediaPaths: [charImg] } } },
+      { id: "v1", type: "video_input", position: { x: 0, y: 120 }, data: { config: { videoPath: drvVid, precompress: false } } },
+      {
+        id: "mt",
+        type: "motion_transfer",
+        position: { x: 260, y: 60 },
+        data: {
+          config: {
+            engine: "wan22_animate",
+            resolution: "720p",
+            steps: 10,
+            autoSplit: true,
+            maxSegmentSec: 12,
+            segmentOverlapSec: 0.5,
+            preserveAudio: false,
+            precompress: false,
+          },
+        },
+      },
+    ],
+    edges: [
+      { id: "e1", source: "c1", sourceHandle: "image", target: "mt", targetHandle: "character" },
+      { id: "e2", source: "v1", sourceHandle: "video", target: "mt", targetHandle: "drivingVideo" },
+    ],
+  });
+
+  const slicedCalls = [];
+  const trimmedCalls = [];
+  const lastFrameCalls = [];
+  const submittedCalls = [];
+  let segRenderEpoch = 1;
+  let forceStartRefAppliedFalse = false;
+
+  const runner = new FlowWorkflowRunner({
+    store,
+    workflowStore: wfStore,
+    jobRunner: { enqueue() { throw new Error("unexpected"); }, waitForJob: async () => ({}) },
+    sceneCutDetector: async ({ includeMotionCurve }) => {
+      assert.equal(includeMotionCurve, true);
+      // 26s total with hard cut at 8.0s -> seg0: 0..8 (start), seg1: 8..17 (scene cut), seg2: 17..26 (continuous!)
+      return {
+        duration: 26.0,
+        hasAudio: false,
+        width: 1280,
+        height: 720,
+        sceneCuts: [8.0],
+        motionCurve: [],
+      };
+    },
+    videoSlicer: async ({ inputPath, outputPath, startSec, durationSec }) => {
+      slicedCalls.push({ inputPath, startSec, durationSec });
+      fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+      fs.writeFileSync(outputPath, Buffer.from(`slice:${startSec}:${durationSec}`));
+      return { outputPath, startSec, durationSec, bytes: 24 };
+    },
+    videoHeadTrimmer: async ({ inputPath, outputPath, trimStartSec, targetDurationSec }) => {
+      trimmedCalls.push({ trimStartSec, targetDurationSec });
+      fs.copyFileSync(inputPath, outputPath);
+      return { outputPath, trimmedSec: trimStartSec, targetFrames: 144 };
+    },
+    lastFrameExtractor: async ({ inputPath, outputPath }) => {
+      lastFrameCalls.push({ inputPath, outputPath });
+      fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+      fs.writeFileSync(outputPath, Buffer.from(`tail-png:${path.basename(inputPath)}:${fs.readFileSync(inputPath).toString()}`));
+      return { outputPath, bytes: 32 };
+    },
+    videoConcatenator: async ({ videoPaths, outputPath }) => {
+      fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+      fs.writeFileSync(outputPath, Buffer.from(`concat:${videoPaths.length}`));
+      return { outputPath, engine: "mock", clipCount: videoPaths.length };
+    },
+    remoteWorkerClientFactory: () => ({
+      async healthCheck() {
+        return {
+          ok: true,
+          gpuName: "NVIDIA A100-SXM4-40GB",
+          capabilities: ["motion_transfer"],
+          workerFeatures: ["start_ref_image"],
+        };
+      },
+      async submitJob({ idempotencyKey, params, files }) {
+        submittedCalls.push({
+          idempotencyKey,
+          hasStartRefParam: Boolean(params.hasStartRefImage),
+          targetOutFrames: params.targetOutFrames,
+          startRefFile: files.startRefImage || null,
+          maskFile: files.maskVideo || null,
+        });
+        return { jobId: `job_sr_${submittedCalls.length}`, status: "queued" };
+      },
+      async pollJobUntilDone(jobId) {
+        return {
+          jobId,
+          status: "completed",
+          progress: 100,
+          runtimeSec: 12.0,
+          outputMeta: {
+            mimeType: "video/mp4",
+            startRefApplied: !forceStartRefAppliedFalse,
+          },
+        };
+      },
+      async downloadArtifact(jobId, destPath) {
+        fs.mkdirSync(path.dirname(destPath), { recursive: true });
+        fs.writeFileSync(destPath, Buffer.from(`rendered:${jobId}:epoch${segRenderEpoch}`));
+        return { path: destPath, bytes: 32 };
+      },
+      async cancelJob() { return { ok: true, cancelled: true }; },
+      async shutdown() { return { ok: true, shuttingDown: true }; },
+    }),
+  });
+
+  // Run 1: seg0 (no startRef), seg1 (hard scene cut -> MUST NOT pass startRef), seg2 (continuous -> MUST pass startRef + 1-frame 0.0625s lead + skip trimVideoHead!)
+  const run1 = await runner.waitForRun(runner.startRun({ workflowId: wf.id }).run.id, 5000);
+  assert.equal(run1.run.status, "completed", run1.run.error);
+  assert.equal(run1.run.nodeStates.mt.outputs.startRefContinuedCount, 1);
+  assert.equal(submittedCalls.length, 3);
+  assert.equal(submittedCalls[0].startRefFile, null);
+  assert.equal(submittedCalls[0].targetOutFrames, 128);
+  assert.equal(submittedCalls[1].startRefFile, null, "hard scene-cut seg1 must NOT receive startRefImage");
+  assert.ok(submittedCalls[2].startRefFile, "continuous seg2 MUST receive startRefImage from seg1");
+  assert.equal(submittedCalls[2].hasStartRefParam, true);
+  assert.equal(submittedCalls[2].targetOutFrames, 144);
+  assert.equal(lastFrameCalls.length, 1);
+  assert.equal(slicedCalls[2].startSec, 16.9375); // exact 4-decimal 17.0 - 0.0625
+  assert.equal(slicedCalls[2].durationSec, 9.0625); // exact 4-decimal 9.0 + 0.0625
+  assert.equal(trimmedCalls.length, 0, "Colab already strips refert_num=1 frame when startRefApplied=true");
+
+  // Run 2 (force:true, epoch=2, T4 fallback startRefApplied=false):
+  // Seg2 MUST invalidate disk cache because seg1 content changed, MUST NOT count as startRefContinuedCount,
+  // MUST invoke videoHeadTrimmer(0.0625s), and MUST NOT pollute the pixel_lock cache file.
+  segRenderEpoch = 2;
+  forceStartRefAppliedFalse = true;
+  const run2 = await runner.waitForRun(runner.startRun({ workflowId: wf.id, force: true }).run.id, 5000);
+  assert.equal(run2.run.status, "completed", run2.run.error);
+  assert.equal(run2.run.nodeStates.mt.outputs.startRefContinuedCount, 0, "fallback seg must not increment startRefContinuedCount");
+  assert.equal(submittedCalls.length, 6);
+  assert.equal(lastFrameCalls.length, 2, "changed upstream seg1 must extract a fresh tail frame");
+  assert.equal(trimmedCalls.length, 1, "when Worker reports startRefApplied=false, runner must trim the 1-frame lead");
+  assert.equal(trimmedCalls[0].trimStartSec, 0.0625);
+
+  // Run 3 (normal non-force run after removing Run 1 & Run 2's concatenated node outputs and switching back to capable worker):
+  // Must enter segmented execution, reuse seg0/seg1 caches, and NOT reuse Run 2's fallback artifact for seg2!
+  fs.unlinkSync(run1.run.nodeStates.mt.outputs.video);
+  fs.unlinkSync(run2.run.nodeStates.mt.outputs.video);
+  forceStartRefAppliedFalse = false;
+  const run3 = await runner.waitForRun(runner.startRun({ workflowId: wf.id }).run.id, 5000);
+  assert.equal(run3.run.status, "completed", run3.run.error);
+  assert.equal(submittedCalls.length, 7, "only seg2 should run (seg0/seg1 cached, Run 2 fallback did not pollute seg2 pixel_lock cache)");
+  assert.equal(run3.run.nodeStates.mt.outputs.cachedSegmentCount, 2);
+  assert.equal(run3.run.nodeStates.mt.outputs.startRefContinuedCount, 1);
+
+  // Mix mode + SteadyDancer isolation + lastFrameExtractor failure fallback verification
+  const maskVid = path.join(dir, "mask.mp4");
+  fs.writeFileSync(maskVid, Buffer.from("mask-video"));
+  const wfMix = wfStore.saveWorkflow({
+    name: "Mix StartRef Alignment Test",
+    nodes: [
+      { id: "c1", type: "media", position: { x: 0, y: 0 }, data: { config: { mediaPaths: [charImg] } } },
+      { id: "v1", type: "video_input", position: { x: 0, y: 120 }, data: { config: { videoPath: drvVid, precompress: false } } },
+      { id: "m1", type: "video_input", position: { x: 0, y: 240 }, data: { config: { videoPath: maskVid, precompress: false } } },
+      {
+        id: "mt",
+        type: "motion_transfer",
+        position: { x: 260, y: 60 },
+        data: {
+          config: {
+            engine: "wan22_animate",
+            mode: "mix",
+            resolution: "720p",
+            steps: 6,
+            autoSplit: true,
+            maxSegmentSec: 12,
+            segmentOverlapSec: 0.5,
+            preserveAudio: false,
+            precompress: false,
+          },
+        },
+      },
+    ],
+    edges: [
+      { id: "e1", source: "c1", sourceHandle: "image", target: "mt", targetHandle: "character" },
+      { id: "e2", source: "v1", sourceHandle: "video", target: "mt", targetHandle: "drivingVideo" },
+      { id: "e3", source: "m1", sourceHandle: "video", target: "mt", targetHandle: "mask" },
+    ],
+  });
+  const mixSlicesBefore = slicedCalls.length;
+  const subBeforeMix = submittedCalls.length;
+  const runMix = await runner.waitForRun(runner.startRun({ workflowId: wfMix.id }).run.id, 5000);
+  assert.equal(runMix.run.status, "completed", runMix.run.error);
+  const mixMaskSeg2 = slicedCalls
+    .slice(mixSlicesBefore)
+    .filter((s) => s.inputPath === maskVid && s.startSec === 16.9375 && s.durationSec === 9.0625);
+  assert.equal(mixMaskSeg2.length, 1, "maskVideo for seg2 must slice with exact 1-frame 0.0625s lead");
+  const mixSubs = submittedCalls.slice(subBeforeMix);
+  assert.ok(mixSubs[2].startRefFile && mixSubs[2].maskFile, "mix seg2 must upload both startRefImage and maskVideo");
+
+  // SteadyDancer must NOT use startRefImage even when Worker advertises start_ref_image
+  const wfSteady = wfStore.saveWorkflow({
+    name: "SteadyDancer Isolation Test",
+    nodes: [
+      { id: "c1", type: "media", position: { x: 0, y: 0 }, data: { config: { mediaPaths: [charImg] } } },
+      { id: "v1", type: "video_input", position: { x: 0, y: 120 }, data: { config: { videoPath: drvVid, precompress: false } } },
+      {
+        id: "mt",
+        type: "motion_transfer",
+        position: { x: 260, y: 60 },
+        data: {
+          config: {
+            engine: "steadydancer",
+            resolution: "720p",
+            steps: 6,
+            autoSplit: true,
+            maxSegmentSec: 12,
+            segmentOverlapSec: 0.5,
+            preserveAudio: false,
+            precompress: false,
+          },
+        },
+      },
+    ],
+    edges: [
+      { id: "e1", source: "c1", sourceHandle: "image", target: "mt", targetHandle: "character" },
+      { id: "e2", source: "v1", sourceHandle: "video", target: "mt", targetHandle: "drivingVideo" },
+    ],
+  });
+  const subBeforeSteady = submittedCalls.length;
+  const trimBeforeSteady = trimmedCalls.length;
+  const runSteady = await runner.waitForRun(runner.startRun({ workflowId: wfSteady.id }).run.id, 5000);
+  assert.equal(runSteady.run.status, "completed", runSteady.run.error);
+  const steadySubs = submittedCalls.slice(subBeforeSteady);
+  assert.ok(steadySubs.every((c) => c.startRefFile === null), "steadydancer must never upload startRefImage");
+  assert.equal(steadySubs[2].targetOutFrames, 152, "0.5s overlap fallback must request (9.0+0.5)*16 = 152 frames");
+  assert.equal(trimmedCalls.length - trimBeforeSteady, 1);
+  assert.equal(trimmedCalls[trimmedCalls.length - 1].trimStartSec, 0.5);
+});
+
+test("real ffmpeg detectMotionCurve and extractLastVideoFrame work end-to-end on a synthetic video", async (t) => {
+  const dir = makeTempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const ffmpegBin = resolveFfmpegBinary();
+  const clipPath = path.join(dir, "synth_3s.mp4");
+  const pngPath = path.join(dir, "last_frame.png");
+  execFileSync(ffmpegBin, [
+    "-y",
+    "-v",
+    "error",
+    "-f",
+    "lavfi",
+    "-i",
+    "testsrc2=size=320x180:rate=16:duration=3",
+    "-c:v",
+    "libx264",
+    "-pix_fmt",
+    "yuv420p",
+    clipPath,
+  ]);
+
+  const curve = await detectMotionCurve({ inputPath: clipPath, sampleFps: 8, ffmpegBin });
+  assert.ok(curve.length >= 10, `expected >=10 motion samples, got ${curve.length}`);
+  assert.ok(curve.every((p) => Number.isFinite(p.timeSec) && Number.isFinite(p.energy)));
+
+  const frameRes = await extractLastVideoFrame({ inputPath: clipPath, outputPath: pngPath, ffmpegBin });
+  assert.equal(frameRes.outputPath, pngPath);
+  assert.ok(frameRes.bytes > 500, "extracted last-frame PNG must be non-empty");
+  const header = fs.readFileSync(pngPath).subarray(0, 8);
+  assert.equal(header.toString("hex"), "89504e470d0a1a0a", "output must be a valid PNG file");
 });

@@ -735,15 +735,104 @@ export async function precompressVideo({
   };
 }
 
+export function parseMotionCurveFromFfmpegOutput(output = "") {
+  const text = String(output || "");
+  if (!text) return [];
+  const samples = [];
+  const lines = text.split(/\r?\n/);
+  let currentTime = null;
+  for (const line of lines) {
+    const ptsMatch = line.match(/pts_time:\s*([0-9]+(?:\.[0-9]+)?)/);
+    if (ptsMatch) {
+      const t = Number(ptsMatch[1]);
+      currentTime = Number.isFinite(t) && t >= 0 ? t : null;
+      continue;
+    }
+    if (currentTime !== null) {
+      const yavgMatch = line.match(/lavfi\.signalstats\.YAVG=\s*([0-9]+(?:\.[0-9]+)?)/);
+      if (yavgMatch) {
+        const energy = Number(yavgMatch[1]);
+        if (Number.isFinite(energy) && energy >= 0) {
+          samples.push({
+            timeSec: Math.round(currentTime * 1000) / 1000,
+            energy: Math.round(energy * 10000) / 10000,
+          });
+        }
+        currentTime = null;
+      }
+    }
+  }
+  samples.sort((a, b) => a.timeSec - b.timeSec);
+  const deduped = [];
+  for (const s of samples) {
+    if (deduped.length === 0 || s.timeSec - deduped[deduped.length - 1].timeSec >= 0.005) {
+      deduped.push(s);
+    }
+  }
+  return deduped;
+}
+
+function buildSmoothedMotionCurve(motionCurve = []) {
+  if (!Array.isArray(motionCurve)) return [];
+  const valid = motionCurve
+    .map((pt) => ({
+      timeSec: Number(pt?.timeSec),
+      energy: Number(pt?.energy),
+    }))
+    .filter((pt) => Number.isFinite(pt.timeSec) && pt.timeSec >= 0 && Number.isFinite(pt.energy) && pt.energy >= 0)
+    .sort((a, b) => a.timeSec - b.timeSec);
+  if (valid.length < 3) return [];
+  return valid.map((pt, idx) => {
+    const prev = idx > 0 ? valid[idx - 1].energy : pt.energy;
+    const next = idx < valid.length - 1 ? valid[idx + 1].energy : pt.energy;
+    const count = idx > 0 && idx < valid.length - 1 ? 3 : 2;
+    const sum = idx > 0 && idx < valid.length - 1 ? prev + pt.energy + next : pt.energy + (idx === 0 ? next : prev);
+    return {
+      timeSec: pt.timeSec,
+      energy: sum / count,
+    };
+  });
+}
+
+function pickLowMotionCutPoint(smoothedCurve, { idealSec, loSec, hiSec, searchRadius }) {
+  if (!Array.isArray(smoothedCurve) || smoothedCurve.length === 0 || loSec > hiSec) {
+    return { cutSec: idealSec, isLowMotionCut: false };
+  }
+  const denom = Math.max(0.5, Number(searchRadius) || 1.5);
+  let best = null;
+  let bestScore = Infinity;
+  let bestDist = Infinity;
+  for (const pt of smoothedCurve) {
+    if (pt.timeSec < loSec - 1e-6 || pt.timeSec > hiSec + 1e-6) continue;
+    const dist = Math.abs(pt.timeSec - idealSec);
+    const distPenalty = 1 + 0.15 * (dist / denom);
+    const score = (pt.energy + 1e-4) * distPenalty;
+    if (score < bestScore - 1e-9 || (Math.abs(score - bestScore) <= 1e-9 && dist < bestDist)) {
+      bestScore = score;
+      bestDist = dist;
+      best = pt;
+    }
+  }
+  if (!best) {
+    return { cutSec: idealSec, isLowMotionCut: false };
+  }
+  const clamped = Math.max(loSec, Math.min(hiSec, best.timeSec));
+  return {
+    cutSec: Math.round(clamped * 1000) / 1000,
+    isLowMotionCut: true,
+  };
+}
+
 /**
  * Pure planner that splits a video timeline into segments without crossing detected scene cuts,
- * evenly subdividing any single long shot that exceeds `maxSegmentSec`.
+ * subdividing any long shot exceeding `maxSegmentSec` onto low-motion valleys when `motionCurve` is supplied.
  */
 export function planVideoSegments({
   durationSec,
   sceneCuts = [],
   maxSegmentSec = 12,
   minSegmentSec = 1.5,
+  motionCurve = [],
 } = {}) {
   const total = Number(durationSec);
   if (!Number.isFinite(total) || total <= 0) {
@@ -768,6 +857,9 @@ export function planVideoSegments({
     }
   }
 
+  const smoothedMotion = buildSmoothedMotionCurve(motionCurve);
+  const searchRadius = Math.min(2.0, Math.max(0.5, (effMax - effMin) * 0.25));
+
   const shotBounds = [0, ...filteredCuts, total];
   const segments = [];
   for (let i = 0; i < shotBounds.length - 1; i += 1) {
@@ -784,13 +876,40 @@ export function planVideoSegments({
         endSec: Math.round(shotEnd * 1000) / 1000,
         durationSec: Math.round(shotLen * 1000) / 1000,
         isSceneCutStart: i > 0,
+        isLowMotionCut: false,
       });
     } else {
       const numParts = Math.max(2, Math.ceil(shotLen / effMax));
-      const partLen = shotLen / numParts;
+      const cutPoints = [shotStart];
+      const cutIsLowMotion = [false];
+      let curStart = shotStart;
+      for (let p = 1; p < numParts; p += 1) {
+        const remParts = numParts - p;
+        const idealSec = curStart + (shotEnd - curStart) / (remParts + 1);
+        const hardLo = Math.max(curStart + effMin, shotEnd - remParts * effMax);
+        const hardHi = Math.min(curStart + effMax, shotEnd - remParts * effMin);
+        const loBound = Math.ceil(hardLo * 1000 - 1e-9) / 1000;
+        const hiBound = Math.floor(hardHi * 1000 + 1e-9) / 1000;
+        const loSec = Math.max(loBound, Math.round((idealSec - searchRadius) * 1000) / 1000);
+        const hiSec = Math.min(hiBound, Math.round((idealSec + searchRadius) * 1000) / 1000);
+        const picked =
+          smoothedMotion.length >= 3 && loSec <= hiSec
+            ? pickLowMotionCutPoint(smoothedMotion, { idealSec, loSec, hiSec, searchRadius })
+            : { cutSec: Math.round(idealSec * 1000) / 1000, isLowMotionCut: false };
+        const clampedCut =
+          loBound <= hiBound
+            ? Math.max(loBound, Math.min(hiBound, picked.cutSec))
+            : Math.max(hardLo, Math.min(hardHi, idealSec));
+        const roundedCut = Math.round(clampedCut * 1000) / 1000;
+        cutPoints.push(roundedCut);
+        cutIsLowMotion.push(Boolean(picked.isLowMotionCut));
+        curStart = roundedCut;
+      }
+      cutPoints.push(shotEnd);
+
       for (let p = 0; p < numParts; p += 1) {
-        const s = shotStart + p * partLen;
-        const e = p === numParts - 1 ? shotEnd : shotStart + (p + 1) * partLen;
+        const s = cutPoints[p];
+        const e = cutPoints[p + 1];
         const d = Math.max(0.1, e - s);
         segments.push({
           index: segments.length,
@@ -798,6 +917,7 @@ export function planVideoSegments({
           endSec: Math.round(e * 1000) / 1000,
           durationSec: Math.round(d * 1000) / 1000,
           isSceneCutStart: i > 0 && p === 0,
+          isLowMotionCut: p > 0 && Boolean(cutIsLowMotion[p]),
         });
       }
     }
@@ -821,12 +941,74 @@ export function parseSceneCutsFromFfmpegStderr(stderr = "") {
 }
 
 /**
+ * Samples per-frame inter-frame luminance difference (`tblend=difference + signalstats YAVG`)
+ * to build a lightweight motion-energy curve for placing continuous-shot splits on low-motion valleys.
+ */
+export async function detectMotionCurve({
+  inputPath,
+  sampleFps = 8,
+  signal,
+  execFileFn = nodeExecFile,
+  ffmpegBin,
+} = {}) {
+  checkAborted(signal);
+  const cleanIn = String(inputPath || "").trim();
+  if (!cleanIn || cleanIn.includes("\0")) {
+    throw new FlowStoreError("INVALID_ARGUMENT", "运动曲线检测需要有效的输入视频路径 inputPath。");
+  }
+  const resolvedIn = path.resolve(cleanIn);
+  if (!fs.existsSync(resolvedIn)) {
+    throw new FlowStoreError("NOT_FOUND", `找不到要检测运动曲线的视频文件：${resolvedIn}`);
+  }
+  const effFps = Math.max(2, Math.min(16, Math.round(Number(sampleFps) || 8)));
+  const effectiveFfmpegBin =
+    typeof ffmpegBin === "string" && ffmpegBin.trim()
+      ? ffmpegBin.trim()
+      : execFileFn === nodeExecFile
+        ? resolveFfmpegBinary()
+        : "ffmpeg";
+
+  const args = [
+    "-hide_banner",
+    "-loglevel",
+    "error",
+    "-i",
+    resolvedIn,
+    "-an",
+    "-vf",
+    `fps=${effFps},scale=160:90,tblend=all_mode=difference,signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-`,
+    "-f",
+    "null",
+    "-",
+  ];
+
+  try {
+    const res = await execFileAsync(effectiveFfmpegBin, args, {
+      signal,
+      timeout: 300000,
+      execFileFn,
+    });
+    const combined = `${res?.stdout || ""}\n${res?.stderr || ""}`;
+    return parseMotionCurveFromFfmpegOutput(combined);
+  } catch (err) {
+    if (err instanceof FlowStoreError) throw err;
+    if (isFfmpegMissingError(err)) {
+      return [];
+    }
+    const combined = `${err?.stdout || ""}\n${err?.stderr || ""}`;
+    return parseMotionCurveFromFfmpegOutput(combined);
+  }
+}
+
+/**
  * Detects hard scene-cut timestamps via FFmpeg `select='gt(scene,threshold)',showinfo`.
  */
 export async function detectSceneCuts({
   inputPath,
   threshold = 0.35,
   minSegmentSec = 1.5,
+  includeMotionCurve = false,
+  maxSegmentSec = null,
   signal,
   execFileFn = nodeExecFile,
   ffmpegBin,
@@ -907,13 +1089,145 @@ export async function detectSceneCuts({
     }
   }
 
+  let motionCurve = [];
+  let needsSubdivision = meta.duration > 4;
+  if (includeMotionCurve && needsSubdivision && Number.isFinite(Number(maxSegmentSec)) && Number(maxSegmentSec) > 0) {
+    const effMaxSeg = Math.max(4, Math.min(15, Number(maxSegmentSec)));
+    const singleLimit = Math.min(15.0, effMaxSeg + 0.25);
+    const bounds = [0, ...filtered, meta.duration];
+    needsSubdivision = false;
+    for (let bi = 0; bi < bounds.length - 1; bi += 1) {
+      if (bounds[bi + 1] - bounds[bi] > singleLimit) {
+        needsSubdivision = true;
+        break;
+      }
+    }
+  }
+  if (includeMotionCurve && needsSubdivision) {
+    try {
+      motionCurve = await detectMotionCurve({
+        inputPath: resolvedIn,
+        sampleFps: 8,
+        signal,
+        execFileFn,
+        ffmpegBin: effectiveFfmpegBin,
+      });
+    } catch (err) {
+      if (err instanceof FlowStoreError && err.code === "CANCELLED") {
+        throw err;
+      }
+      motionCurve = [];
+    }
+  }
+
   return {
     duration: meta.duration,
     hasAudio: Boolean(meta.hasAudio),
     width: meta.width,
     height: meta.height,
     sceneCuts: filtered,
+    ...(includeMotionCurve ? { motionCurve } : {}),
   };
+}
+
+/**
+ * Extracts the exact final decoded frame of a video to a lossless PNG file
+ * (used as `start_ref_image` pixel-locked continuation anchor for the next segment).
+ */
+export async function extractLastVideoFrame({
+  inputPath,
+  outputPath,
+  signal,
+  execFileFn = nodeExecFile,
+  ffmpegBin,
+} = {}) {
+  checkAborted(signal);
+  const rawIn = String(inputPath || "").trim();
+  if (!rawIn || rawIn.includes("\0")) {
+    throw new FlowStoreError("INVALID_ARGUMENT", "提取尾帧需要有效的输入视频路径 inputPath。");
+  }
+  const resolvedIn = path.resolve(rawIn);
+  if (!fs.existsSync(resolvedIn) || !fs.statSync(resolvedIn).isFile()) {
+    throw new FlowStoreError("NOT_FOUND", `找不到要提取尾帧的视频文件：${resolvedIn}`);
+  }
+  const rawOut = String(outputPath || "").trim();
+  if (!rawOut || rawOut.includes("\0")) {
+    throw new FlowStoreError("INVALID_ARGUMENT", "提取尾帧需要有效的输出图片路径 outputPath。");
+  }
+  const resolvedOut = path.resolve(rawOut);
+  fs.mkdirSync(path.dirname(resolvedOut), { recursive: true });
+
+  const effectiveFfmpegBin =
+    typeof ffmpegBin === "string" && ffmpegBin.trim()
+      ? ffmpegBin.trim()
+      : execFileFn === nodeExecFile
+        ? resolveFfmpegBinary()
+        : "ffmpeg";
+
+  const tmpOut = path.join(
+    path.dirname(resolvedOut),
+    `.lastframe_${crypto.randomBytes(4).toString("hex")}_${path.basename(resolvedOut)}`
+  );
+
+  const runExtract = async (useFastSeek) => {
+    const args = [
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-y",
+      ...(useFastSeek ? ["-sseof", "-0.5"] : []),
+      "-i",
+      resolvedIn,
+      "-vsync",
+      "0",
+      "-update",
+      "1",
+      tmpOut,
+    ];
+    await execFileAsync(effectiveFfmpegBin, args, { signal, timeout: 60000, execFileFn });
+  };
+
+  try {
+    try {
+      await runExtract(true);
+    } catch (fastErr) {
+      if (fastErr instanceof FlowStoreError || isFfmpegMissingError(fastErr)) {
+        throw fastErr;
+      }
+      try {
+        if (fs.existsSync(tmpOut)) fs.unlinkSync(tmpOut);
+      } catch {
+        // ignore
+      }
+      await runExtract(false);
+    }
+    if (!fs.existsSync(tmpOut) || fs.statSync(tmpOut).size === 0) {
+      await runExtract(false);
+    }
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpOut)) fs.unlinkSync(tmpOut);
+    } catch {
+      // ignore
+    }
+    if (err instanceof FlowStoreError) throw err;
+    if (isFfmpegMissingError(err)) {
+      throw new FlowStoreError("FFMPEG_NOT_FOUND", "未检测到内置或系统 ffmpeg，无法提取视频尾帧。");
+    }
+    const detail = String(err?.stderr || err?.message || "ffmpeg 尾帧提取失败").trim().slice(-300);
+    throw new FlowStoreError("VIDEO_FRAME_EXTRACT_FAILED", `提取视频尾帧失败：${detail}`);
+  }
+
+  if (!fs.existsSync(tmpOut) || fs.statSync(tmpOut).size === 0) {
+    try {
+      if (fs.existsSync(tmpOut)) fs.unlinkSync(tmpOut);
+    } catch {
+      // ignore
+    }
+    throw new FlowStoreError("VIDEO_FRAME_EXTRACT_FAILED", "ffmpeg 未生成有效的尾帧图片文件。");
+  }
+  fs.renameSync(tmpOut, resolvedOut);
+  return { outputPath: resolvedOut, bytes: fs.statSync(resolvedOut).size };
 }
 
 /**
@@ -977,11 +1291,11 @@ export async function sliceVideoSegment({
     "error",
     "-y",
     "-ss",
-    effStart.toFixed(3),
+    effStart.toFixed(4),
     "-i",
     resolvedIn,
     "-t",
-    effDur.toFixed(3),
+    effDur.toFixed(4),
     "-vf",
     vfFilter,
     "-c:v",

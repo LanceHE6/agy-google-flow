@@ -31,6 +31,7 @@ test("planVideoSegments respects scene cuts, evenly subdivides long shots, and a
     endSec: 10,
     durationSec: 10,
     isSceneCutStart: false,
+    isLowMotionCut: false,
   });
 
   // 97.6s Chika-dance-like structure: intro cuts at 4.5s, 9.2s, 15.0s, then 73s continuous shot to 88.0s, then outro
