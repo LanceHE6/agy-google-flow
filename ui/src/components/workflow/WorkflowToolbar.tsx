@@ -431,8 +431,8 @@ export const WorkflowToolbar: React.FC<WorkflowToolbarProps> = ({
         cached: Boolean(ns?.cached),
         error: ns?.error || "",
         progressPercent:
-          typeof ns?.progressPercent === "number" && Number.isFinite(ns.progressPercent)
-            ? Math.max(0, Math.min(100, Math.round(ns.progressPercent)))
+          typeof ns?.progress === "number" && Number.isFinite(ns.progress)
+            ? Math.max(0, Math.min(100, Math.round(ns.progress)))
             : null,
         progressMessage: typeof ns?.progressMessage === "string" ? ns.progressMessage.trim() : "",
       };

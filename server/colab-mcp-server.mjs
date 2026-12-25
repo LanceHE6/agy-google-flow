@@ -25,7 +25,7 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 
 export const COLAB_REPO_BLOB_BASE_URL =
-  "https://colab.research.google.com/github/LanceHE6/agy-google-flow/blob/feat/v1.2.0-remote-gpu-worker/colab";
+  "https://colab.research.google.com/github/LanceHE6/agy-google-flow/blob/main/colab";
 
 export const DEFAULT_COLAB_GPU_PRIORITY = Object.freeze(["G4", "A100", "L4", "T4"]);
 

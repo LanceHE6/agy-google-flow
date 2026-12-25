@@ -88,7 +88,7 @@ export const VideoInputNode: React.FC<NodeProps<RfWorkflowNode>> = ({ id, data, 
         </label>
 
         {precompress ? (
-          <div className="wf-field-row-2">
+          <>
             <div className="wf-field">
               <label>{t("wfVideoInputResolutionLabel")}</label>
               <div className="wf-seg-row" role="group" aria-label={t("wfVideoInputResolutionLabel")}>
@@ -137,7 +137,7 @@ export const VideoInputNode: React.FC<NodeProps<RfWorkflowNode>> = ({ id, data, 
                 }}
               />
             </div>
-          </div>
+          </>
         ) : null}
       </div>
     </WorkflowNodeShell>

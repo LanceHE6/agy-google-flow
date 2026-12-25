@@ -61,7 +61,7 @@ const WORKER_PAUSE_ERROR_CODES = new Set([
 ]);
 export const DEFAULT_COLAB_NOTEBOOK_URL =
   process.env.GOOGLE_FLOW_COLAB_NOTEBOOK_URL ||
-  "https://colab.research.google.com/github/LanceHE6/agy-google-flow/blob/feat/v1.2.0-remote-gpu-worker/colab/google_flow_worker.ipynb";
+  "https://colab.research.google.com/github/LanceHE6/agy-google-flow/blob/main/colab/google_flow_worker.ipynb";
 const SUPPORTED_VIDEO_INPUT_EXTS = new Set([".mp4", ".webm", ".mov", ".m4v", ".mkv", ".avi"]);
 const REMOTE_EXT_BY_MIME = Object.freeze({
   "audio/wav": ".wav",

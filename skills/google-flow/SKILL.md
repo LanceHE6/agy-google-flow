@@ -10,7 +10,7 @@ description: >-
 
 # Google Flow Studio 工作流
 
-本 Skill 配合 `google-flow` 插件的独立无头 Playwright MCP 服务（`google-flow_studio`）与侧边栏工作台（`ui://google-flow/studio.html`）协同工作，直接复用持久化会话目录（`${PLUGIN_DATA}`，默认 `/home/hycer/.gemini/antigravity/plugin_data/google-flow/`）中的 `chrome-profile/`、`state.json` 与 `outputs/`。
+本 Skill 配合 `google-flow` 插件的独立无头 Playwright MCP 服务（`google-flow_studio`）与侧边栏工作台（`ui://google-flow/studio.html`）协同工作，直接复用持久化会话目录（`${PLUGIN_DATA}`，默认 `~/.gemini/antigravity/plugin_data/google-flow/`）中的 `chrome-profile/`、`state.json` 与 `outputs/`。
 
 ## 真实运行机制与关键约束
 
@@ -107,7 +107,7 @@ description: >-
    - **端口体系（5 种强类型端口）**：`text`、`image`、`images`、`video`、`audio`（`#ec4899` 玫红色；其中 `images` 连入 `image` 口会自动取第 1 张降级）。
    - **全部支持节点**：
      - 本地 / Flow 节点：`prompt`、`template`、`media`、`video_input`（本地视频路径选择 + 本机 `ffmpeg` 预压缩至 `480p`/`720p`/`original`）、`motion_script`、`image_gen`、`video_gen`、`picker`、`frame_extract`、`video_concat`（新增可选 `bgm` (`audio`) 输入端口，支持**单视频 + BGM/音效混音**）、`output`（支持图片/视频/音频 `<audio controls>` 试听与另存）。
-     - Remote GPU 节点：`bgm_gen`（ACE-Step 1.5）、`video_upscale`（Real-ESRGAN + RIFE）、`motion_transfer`（Wan 2.2 Animate-14B / T4 轻量回退）、`sfx_gen`（MMAudio 纯音轨输出）、`tts_lipsync`（CosyVoice/Kokoro + LatentSync）、`video_matting`（SAM2 + MatAnyone / DWPose，输出主视频 + 可选 `mask` 端口）。
+     - Remote GPU 节点：`bgm_gen`（ACE-Step 1.5）、`video_upscale`（Real-ESRGAN 通用/动漫超分 + GPU RIFE 4.9 流式切镜防重影补帧）、`motion_transfer`（Wan 2.2 Animate-14B / SteadyDancer-14B 双引擎，支持自动切镜 + 低运动谷点避转身智能分段、跨段 `start_ref_image` 像素级锁帧续拍、16fps 无损拼接 + 无损原声回贴、动漫手部动态阈值补丁、T4 ONNX OpenPose + AnimateDiff + IP-Adapter 轻量回退）、`sfx_gen`（MMAudio 纯音轨输出）、`tts_lipsync`（CosyVoice/Kokoro + LatentSync）、`video_matting`（YOLOv10m + SAM2 + MatAnyone，输出主视频 + 可选 `mask` 端口）。
    - 调用 `open_studio({ view: "workflow", workflowId })` 可在侧边栏工作台直接打开并聚焦对应画布。
 2. **执行、选图卡点（`picker`）与跨运行断点续跑**：
    - 调用 `flow_run_workflow({ workflowId, granularity?, startNodeId?, wait: true })` 启动执行。
@@ -118,11 +118,11 @@ description: >-
    - `video_concat` 节点支持动态多路有序 `video` 输入（`clip_1`, `clip_2`, ...）、可选 `bgm`（`audio`）音轨输入与转场效果（`none` / `fade` / `fadeblack`，时长 `0.2–2.0s`），支持「单段视频 + BGM/静音」混音，拼接落盘 MP4 至 `<dataDir>/workflow-videos/`。
    - 若工作流执行期间遇到 `AUTH_REQUIRED`、`NEEDS_ATTENTION` 或 `CAPTCHA_OR_CHALLENGE`，工作流会立即失败/中止并保留上游缓存，**绝不尝试绕过**，应提示用户手动完成验证后恢复运行。
 
-### 4. Remote GPU Worker（Colab L4/T4）部署与算力/积分熔断
-1. **Colab Notebook 启动流程（`colab/google_flow_worker.ipynb`）**：
-   - 用户在 Google Colab 打开 `colab/google_flow_worker.ipynb`，在 **Cell 1** 选择 Profile（`Phase1_BGM_Upscale`、`Phase2_MotionTransfer`、`Phase3_Audio_Matting` 或 `Custom`；其中 `Phase2_MotionTransfer` 默认同时启用 `motion_transfer` 与 `bgm_gen`，开箱支持 `preset_mmd_motion_bgm`），保持 `USE_GOOGLE_DRIVE_CACHE = True` 与双定时器参数（默认 `IDLE_TIMEOUT_MINUTES = 15`、`MAX_SESSION_MINUTES = 60`）。
-   - **Cell 2** 自动挂载 Google Drive 缓存 HuggingFace / PyTorch 权重、探测 GPU 算力（L4 `sm_89` 启用 FP8 + SageAttention；T4 `sm_75` / `< 20 GB` 自动关闭 FP8/bfloat16/SageAttention v2 并走 `float16 + sdpa` 回退；A100 发出高 CU 消耗警告）、按 Profile 独立装包并注入 `basicsr`/`torchvision` 兼容垫片，然后下载 `cloudflared`。
-   - **Cell 3–4** 启动 FastAPI 服务（256-bit 随机 Bearer Token + 常量时间比对 + 1 MiB 流式上传 + HTTP Range 下载 + 双定时器 `unassign()` 看门狗）并输出临时 `https://....trycloudflare.com` Worker URL 与 Bearer Token。
+### 4. Remote GPU Worker（Colab G4 / A100 / L4 / T4）部署与算力/积分熔断
+1. **Colab Notebook 启动流程（`colab/google_flow_worker*.ipynb`）**：
+   - 仓库提供 4 档 GPU 元数据预设笔记本（`google_flow_worker_g4.ipynb`、`google_flow_worker_a100.ipynb`、`google_flow_worker.ipynb` [L4]、`google_flow_worker_t4.ipynb`）。在 **Cell 1** 选择 Profile（`Phase1_BGM_Upscale`、`Phase2_MotionTransfer`、`Phase3_Audio_Matting` 或 `Custom`），保持 `USE_GOOGLE_DRIVE_CACHE = True` 与双定时器参数（默认 `IDLE_TIMEOUT_MINUTES = 15`、`MAX_SESSION_MINUTES = 180`），并按需选择 `TUNNEL_PROVIDER`（`cloudflared` 零配置快启或 `ngrok` v3）。
+   - **Cell 2** 自动挂载 Google Drive 缓存增量 Python 环境（`EnvCache`，同构 GPU 约 45 秒恢复跳过重装）与轻量权重、将重型 HuggingFace 模型锁定在本地 NVMe 避免 FUSE mmap 损坏、自动探测 GPU 算力（G4 `sm_120` 跳过 Triton SageAttention 走原生 CUDA SDPA；A100 `sm_80` / L4 `sm_89` 启用无头 ComfyUI + Kijai WanVideoWrapper；T4 `sm_75` / `< 20 GB` 自动切换 ONNX OpenPose + AnimateDiff + IP-Adapter 轻量回退）、并注入动漫手部阈值动态补丁。
+   - **Cell 3–4** 启动 FastAPI 服务（256-bit 随机 Bearer Token + 常量时间比对 + 1 MiB 流式上传 + HTTP Range 下载 + `workerFeatures` 能力上报 + 双定时器 `unassign()` 看门狗）并输出临时 Worker URL 与 Bearer Token。
    - 将 URL 与 Token 填入侧边栏「设置 → 远程 GPU Worker」，调用 `flow_check_remote_worker` 核验连通性、GPU 型号与 `capabilities`。任务结束后如不再继续使用，可调用 `flow_shutdown_remote_worker`（或开启「运行后自动释放 GPU」）主动释放 Colab 运行时。
 2. **零额外付费与防算力浪费熔断边界**：
    - **Google Flow 积分保护**：工作流执行前自动预检 `maxCreditsPerRun`（超限返回 `CREDIT_CAP_EXCEEDED`）与 `minCreditsReserve`（默认 `50`，低于水位线返回 `CREDIT_RESERVE_REACHED`）；严禁点击任何付费/升级弹窗（`INSUFFICIENT_CREDITS`）。
