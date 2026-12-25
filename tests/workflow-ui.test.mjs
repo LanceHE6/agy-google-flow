@@ -61,6 +61,7 @@ function buildHostHarnessHtml(studioHtml) {
     window.__hostConfig = {
       capabilities: {
         message: {},
+        updateModelContext: {},
         openLinks: {},
         serverTools: {},
       },
@@ -73,6 +74,12 @@ function buildHostHarnessHtml(studioHtml) {
     window.__setMockConfig = function(cfg) {
       if (cfg.capabilities !== undefined) window.__hostConfig.capabilities = cfg.capabilities;
       if (cfg.context !== undefined) window.__hostConfig.context = cfg.context;
+      if (cfg.rejectStructuredModelContext !== undefined) {
+        window.__hostConfig.rejectStructuredModelContext = Boolean(cfg.rejectStructuredModelContext);
+      }
+      if (cfg.failSendMessage !== undefined) {
+        window.__hostConfig.failSendMessage = Boolean(cfg.failSendMessage);
+      }
     };
 
     window.__pushToolResult = function(structuredContent) {
@@ -139,7 +146,12 @@ function buildHostHarnessHtml(studioHtml) {
             result = { content: [{ type: "text", text: "ok" }], structuredContent: {} };
           }
         } else if (msg.method === "ui/message") {
-          result = { isError: false };
+          result = window.__hostConfig.failSendMessage ? { isError: true } : { isError: false };
+        } else if (msg.method === "ui/update-model-context") {
+          if (window.__hostConfig.rejectStructuredModelContext && msg.params?.structuredContent) {
+            throw new Error("Host rejects structuredContent on ui/update-model-context");
+          }
+          result = {};
         } else if (msg.method === "ui/open-link") {
           result = { isError: false };
         } else if (msg.method === "com.google.antigravity/toggle-aux-pane") {
@@ -1938,5 +1950,336 @@ test("Google Flow Studio Workflow Canvas UI acceptance suite", async (t) => {
 
     assert.deepEqual(errors, []);
     await context.close();
+  });
+
+  await t.test("Canvas <-> AI bidirectional sync (updateModelContext, sendMessage), auto-layout, dirty external-update banner, and global-view capability gating", async () => {
+    const context = await browser.newContext({ viewport: { width: 1280, height: 820 } });
+    const page = await context.newPage();
+    const errors = [];
+    page.on("pageerror", (err) => errors.push(err.message));
+
+    let serverWf = {
+      id: "wf_ai_sync_1",
+      name: "AI Sync Canvas",
+      description: "",
+      isPreset: false,
+      nodes: [
+        { id: "p1", type: "prompt", position: { x: 0, y: 0 }, data: { label: "主提示词", config: { text: "initial prompt" } } },
+        { id: "img1", type: "image_gen", position: { x: 0, y: 0 }, data: { label: "生图", config: { prompt: "", model: "Nano Banana 3", aspectRatio: "16:9", count: 1 } } },
+        { id: "out1", type: "output", position: { x: 0, y: 0 }, data: { label: "输出", config: { label: "Out" } } },
+      ],
+      edges: [
+        { id: "e1", source: "p1", sourceHandle: "out", target: "img1", targetHandle: "prompt" },
+        { id: "e2", source: "img1", sourceHandle: "images", target: "out1", targetHandle: "media" },
+      ],
+      createdAt: "2026-12-25T01:00:00.000Z",
+      updatedAt: "2026-12-25T01:00:00.000Z",
+    };
+    let wfRev = 1;
+    let runsRev = 1;
+
+    await page.goto(server.url);
+    await page.exposeFunction("__handleToolCall", async (name, args) => {
+      if (name === "get_state") {
+        return { content: [{ type: "text", text: "ok" }], structuredContent: defaultStatePayload({ jobs: [] }) };
+      }
+      if (name === "flow_list_models") return defaultModelsResponse();
+      if (name === "flow_list_workflows") {
+        return {
+          content: [{ type: "text", text: "ok" }],
+          structuredContent: { ok: true, presets: PRESETS, workflows: serverWf ? [serverWf] : [] },
+        };
+      }
+      if (name === "flow_get_workflow") {
+        if (!serverWf) {
+          return {
+            content: [{ type: "text", text: "not found" }],
+            structuredContent: { ok: false, code: "NOT_FOUND", error: "workflow deleted" },
+            isError: true,
+          };
+        }
+        return { content: [{ type: "text", text: "ok" }], structuredContent: { ok: true, workflow: serverWf } };
+      }
+      if (name === "list_workflow_runs") {
+        return { content: [{ type: "text", text: "ok" }], structuredContent: { ok: true, runs: [] } };
+      }
+      if (name === "studio_check_revision") {
+        const wfChanged = args?.workflowsRevision !== undefined && args.workflowsRevision !== wfRev;
+        const runsChanged = args?.runsRevision !== undefined && args.runsRevision !== runsRev;
+        return {
+          content: [{ type: "text", text: "ok" }],
+          structuredContent: {
+            ok: true,
+            stateRevision: 1,
+            workflowsRevision: wfRev,
+            runsRevision: runsRev,
+            stateChanged: false,
+            workflowsChanged: wfChanged,
+            runsChanged,
+            changed: wfChanged || runsChanged,
+          },
+        };
+      }
+      return { content: [{ type: "text", text: "ok" }], structuredContent: { ok: true } };
+    });
+
+    await page.evaluate(() => window.__mountStudio());
+    const frame = page.frameLocator("#studio-frame");
+
+    await frame.locator("#btn-view-workflow").click();
+    await frame.locator("#workflow-workspace").waitFor({ state: "visible" });
+
+    // 1. Passive mount must NOT emit ui/update-model-context automatically
+    const initialCtxCalls = await page.evaluate(() =>
+      window.__mcpCalls.filter((c) => c.method === "ui/update-model-context")
+    );
+    assert.equal(initialCtxCalls.length, 0, "Must not attach model context before user action");
+
+    // 2. Auto-layout separates stacked (0,0) nodes cleanly and supports Undo
+    await frame.locator("#btn-wf-auto-layout").click();
+    await page.waitForTimeout(120);
+    const afterLayoutXs = await frame.locator(".react-flow__node").evaluateAll((els) =>
+      els.map((el) => ({
+        id: el.getAttribute("data-id"),
+        transform: el.style.transform,
+      }))
+    );
+    const parseX = (tr) => {
+      const m = /translate\(([-\d.]+)px,\s*([-\d.]+)px\)/.exec(tr || "");
+      return m ? Number(m[1]) : NaN;
+    };
+    const posMap = Object.fromEntries(afterLayoutXs.map((item) => [item.id, parseX(item.transform)]));
+    assert.ok(posMap.p1 < posMap.img1 && posMap.img1 < posMap.out1, `Expected layered x order, got ${JSON.stringify(posMap)}`);
+
+    // Verify Auto-Layout truly supports Undo -> restores (0,0), and Redo -> restores layered layout
+    await frame.locator("#btn-wf-undo").click();
+    await page.waitForTimeout(100);
+    const afterUndoXs = await frame.locator(".react-flow__node").evaluateAll((els) =>
+      els.map((el) => ({ id: el.getAttribute("data-id"), transform: el.style.transform }))
+    );
+    const undoPosMap = Object.fromEntries(afterUndoXs.map((item) => [item.id, parseX(item.transform)]));
+    assert.equal(undoPosMap.p1, 0);
+    assert.equal(undoPosMap.img1, 0);
+    assert.equal(undoPosMap.out1, 0);
+    await frame.locator("#btn-wf-redo").click();
+    await page.waitForTimeout(100);
+    const afterRedoXs = await frame.locator(".react-flow__node").evaluateAll((els) =>
+      els.map((el) => ({ id: el.getAttribute("data-id"), transform: el.style.transform }))
+    );
+    const redoPosMap = Object.fromEntries(afterRedoXs.map((item) => [item.id, parseX(item.transform)]));
+    assert.ok(redoPosMap.p1 < redoPosMap.img1 && redoPosMap.img1 < redoPosMap.out1);
+
+    // 2a. Deleting an edge via Backspace and clicking Undo must restore the deleted edge
+    const edgeCountBefore = await frame.locator(".react-flow__edge").count();
+    assert.equal(edgeCountBefore, 2);
+    await frame.locator(".react-flow__edge").first().click({ force: true });
+    await page.keyboard.press("Backspace");
+    await page.waitForTimeout(120);
+    assert.equal(await frame.locator(".react-flow__edge").count(), 1, "Deleting selected edge should leave 1 edge");
+    await frame.locator("#btn-wf-undo").click();
+    await page.waitForTimeout(120);
+    assert.equal(await frame.locator(".react-flow__edge").count(), 2, "Undo after edge deletion must restore all 2 edges");
+
+    // 2b. Ask AI when sync is OFF & nothing selected must NOT emit ghost updateModelContext, and MUST inline canvas context in ui/message
+    await frame.locator("#btn-wf-ask-ai").click();
+    await frame.locator("#wf-ask-ai-input").fill("检查当前画布结构");
+    await frame.locator("#btn-wf-ask-ai-send").click();
+    await page.waitForTimeout(150);
+    const ctxAfterUnsyncedAsk = await page.evaluate(() =>
+      window.__mcpCalls.filter((c) => c.method === "ui/update-model-context")
+    );
+    assert.equal(ctxAfterUnsyncedAsk.length, 0, "Ask AI without active sync must not leave a ghost pending context pill");
+    const unsyncedMsgs = await page.evaluate(() =>
+      window.__mcpCalls.filter((c) => c.method === "ui/message")
+    );
+    assert.equal(unsyncedMsgs.length, 1);
+    assert.ok(unsyncedMsgs[0].params.content[0].text.includes("检查当前画布结构"));
+    assert.ok(unsyncedMsgs[0].params.content[0].text.includes("wf_ai_sync_1"));
+    assert.ok(unsyncedMsgs[0].params.content[0].text.includes("initial prompt"));
+
+    // 2c. Ask AI failure keeps popover open and preserves user draft without leaving ghost context
+    await page.evaluate(() => window.__setMockConfig({ failSendMessage: true }));
+    await frame.locator("#btn-wf-ask-ai").click();
+    await frame.locator("#wf-ask-ai-input").fill("失败重试草稿");
+    await frame.locator("#btn-wf-ask-ai-send").click();
+    await page.waitForTimeout(150);
+    assert.equal(await frame.locator("#wf-ask-ai-popover").isVisible(), true);
+    assert.equal(await frame.locator("#wf-ask-ai-input").inputValue(), "失败重试草稿");
+    // Escape while IME composing must NOT close popover; plain Escape closes and restores focus to #btn-wf-ask-ai
+    await frame.locator("#wf-ask-ai-input").evaluate((el) => {
+      el.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", keyCode: 229, bubbles: true, cancelable: true }));
+    });
+    await page.waitForTimeout(80);
+    assert.equal(await frame.locator("#wf-ask-ai-popover").isVisible(), true, "IME Escape must not close Ask AI popover");
+    await frame.locator("#wf-ask-ai-input").press("Escape");
+    await frame.locator("#wf-ask-ai-popover").waitFor({ state: "detached", timeout: 3000 });
+    const activeIdAfterEsc = await frame.locator(":focus").getAttribute("id");
+    assert.equal(activeIdAfterEsc, "btn-wf-ask-ai", "Escape must restore focus to Ask AI button");
+    await page.evaluate(() => window.__setMockConfig({ failSendMessage: false }));
+
+    // 3. Selecting node p1 triggers ui/update-model-context with pill _meta + selected node + unsaved draft
+    await frame.locator('.react-flow__node[data-id="p1"] .wf-node-header').click();
+    await page.waitForTimeout(150);
+    const ctxAfterSelect = await page.evaluate(() =>
+      window.__mcpCalls.filter((c) => c.method === "ui/update-model-context")
+    );
+    assert.ok(ctxAfterSelect.length >= 1, "Selecting node should trigger ui/update-model-context");
+    const lastCtx = ctxAfterSelect[ctxAfterSelect.length - 1].params;
+    assert.equal(lastCtx.structuredContent.workflowId, "wf_ai_sync_1");
+    assert.deepEqual(lastCtx.structuredContent.selectedNodeIds, ["p1"]);
+    assert.equal(lastCtx.structuredContent.isDirty, true);
+    assert.ok(lastCtx.content[0].text.includes("initial prompt"));
+    assert.ok(lastCtx.content[0]._meta?.["com.google.antigravity/ui"]?.label.includes("已选 1 节点"));
+
+    // 4. Ask AI popover triggers ui/message with user instruction
+    await frame.locator("#btn-wf-ask-ai").click();
+    await frame.locator("#wf-ask-ai-input").fill("把选中提示词改成赛博朋克风格");
+    await frame.locator("#btn-wf-ask-ai-send").click();
+    await page.waitForTimeout(150);
+    const msgCalls = await page.evaluate(() =>
+      window.__mcpCalls.filter((c) => c.method === "ui/message")
+    );
+    assert.equal(msgCalls.length, 3);
+    assert.ok(msgCalls[msgCalls.length - 1].params.content[0].text.includes("把选中提示词改成赛博朋克风格"));
+    assert.ok(msgCalls[msgCalls.length - 1].params.content[0].text.includes("p1"));
+
+    // 5. Clicking btn-wf-sync-context toggles off with empty content []
+    await frame.locator("#btn-wf-sync-context").click();
+    await page.waitForTimeout(120);
+    const ctxAfterClear = await page.evaluate(() =>
+      window.__mcpCalls.filter((c) => c.method === "ui/update-model-context")
+    );
+    assert.deepEqual(ctxAfterClear[ctxAfterClear.length - 1].params.content, []);
+
+    // 5a. Host rejecting structuredContent on ui/update-model-context automatically falls back to text-only retry
+    await page.evaluate(() => window.__setMockConfig({ rejectStructuredModelContext: true }));
+    await frame.locator("#btn-wf-sync-context").click();
+    await page.waitForTimeout(150);
+    const ctxAfterFallback = await page.evaluate(() =>
+      window.__mcpCalls.filter((c) => c.method === "ui/update-model-context")
+    );
+    const lastFallbackParams = ctxAfterFallback[ctxAfterFallback.length - 1].params;
+    assert.equal(lastFallbackParams.structuredContent, undefined, "Retry call must omit structuredContent");
+    assert.ok(Array.isArray(lastFallbackParams.content) && lastFallbackParams.content.length === 1);
+    await page.evaluate(() => window.__setMockConfig({ rejectStructuredModelContext: false }));
+    await frame.locator("#btn-wf-sync-context").click();
+    await page.waitForTimeout(120);
+
+    // 5b. Ghost-selection regression: select node -> switch to Gallery -> switch back to Canvas -> selection must be cleared
+    await frame.locator('.react-flow__node[data-id="p1"] .wf-node-header').click();
+    await page.waitForTimeout(120);
+    await frame.locator("#btn-view-gallery").click();
+    await page.waitForTimeout(120);
+    await frame.locator("#btn-view-workflow").click();
+    await frame.locator("#workflow-workspace").waitFor({ state: "visible" });
+    const syncBtnTextAfterReturn = (await frame.locator("#btn-wf-sync-context").textContent())?.trim() || "";
+    assert.equal(syncBtnTextAfterReturn.includes("1"), false, `Expected cleared selection after gallery switch, got: ${syncBtnTextAfterReturn}`);
+
+    // 5c. Keep Draft suppresses repeated banner on unrelated rev bump, but re-opens on newer updatedAt
+    await frame.locator('.react-flow__node[data-id="p1"] textarea').fill("local unsaved edit");
+    serverWf = {
+      ...serverWf,
+      nodes: serverWf.nodes.map((n) =>
+        n.id === "p1" ? { ...n, data: { ...n.data, config: { text: "ai update v1" } } } : n
+      ),
+      updatedAt: "2026-12-25T01:03:00.000Z",
+    };
+    wfRev += 1;
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await frame.locator("#wf-external-update-banner").waitFor({ state: "visible", timeout: 5000 });
+    await frame.locator("#btn-wf-keep-draft").click();
+    await frame.locator("#wf-external-update-banner").waitFor({ state: "detached", timeout: 5000 });
+    // Unrelated rev bump (same updatedAt) must NOT re-open dismissed banner
+    wfRev += 1;
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await page.waitForTimeout(250);
+    assert.equal(await frame.locator("#wf-external-update-banner").count(), 0);
+
+    // 6. Newer external workflow update while dirty re-opens conflict banner; clicking Load Latest applies it
+    serverWf = {
+      ...serverWf,
+      nodes: serverWf.nodes.map((n) =>
+        n.id === "p1" ? { ...n, data: { ...n.data, config: { text: "ai updated cyberpunk prompt" } } } : n
+      ),
+      updatedAt: "2026-12-25T01:05:00.000Z",
+    };
+    wfRev += 1;
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await frame.locator("#wf-external-update-banner").waitFor({ state: "visible", timeout: 5000 });
+    await frame.locator("#btn-wf-load-external").click();
+    await frame.locator("#wf-external-update-banner").waitFor({ state: "detached", timeout: 5000 });
+    const promptVal = await frame.locator('.react-flow__node[data-id="p1"] textarea').inputValue();
+    assert.equal(promptVal, "ai updated cyberpunk prompt");
+
+    // 6b. Narrow side pane (400px): Ask AI popover & Send button must remain fully inside viewport (no clipping)
+    await page.setViewportSize({ width: 400, height: 800 });
+    await frame.locator("#btn-wf-ask-ai").click();
+    await frame.locator("#wf-ask-ai-popover").waitFor({ state: "visible", timeout: 3000 });
+    const popBox = await frame.locator("#wf-ask-ai-popover").boundingBox();
+    const sendBox = await frame.locator("#btn-wf-ask-ai-send").boundingBox();
+    assert.ok(popBox && sendBox, "Ask AI popover and send button should have bounding boxes");
+    assert.ok(popBox.x >= 0 && popBox.x + popBox.width <= 400.5, `Popover clipped at narrow viewport: ${JSON.stringify(popBox)}`);
+    assert.ok(sendBox.x + sendBox.width <= 400.5, `Send button clipped at narrow viewport: ${JSON.stringify(sendBox)}`);
+
+    // 6c. IME composition Enter must NOT send message
+    await frame.locator("#wf-ask-ai-input").fill("nihao");
+    const msgCountBeforeIme = await page.evaluate(() =>
+      window.__mcpCalls.filter((c) => c.method === "ui/message").length
+    );
+    await frame.locator("#wf-ask-ai-input").evaluate((el) => {
+      el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", keyCode: 229, bubbles: true, cancelable: true }));
+    });
+    await page.waitForTimeout(100);
+    const msgCountAfterIme = await page.evaluate(() =>
+      window.__mcpCalls.filter((c) => c.method === "ui/message").length
+    );
+    assert.equal(msgCountAfterIme, msgCountBeforeIme, "IME keyCode=229 Enter must not submit Ask AI");
+
+    // 6d. External deletion (flow_get_workflow -> NOT_FOUND) downgrades active workflow to unsaved draft and skips stale run fetch
+    await page.setViewportSize({ width: 1280, height: 820 });
+    await frame.locator("#wf-ask-ai-input").press("Escape");
+    await frame.locator("#wf-ask-ai-popover").waitFor({ state: "detached", timeout: 3000 });
+    const runCallsBeforeDelete = await page.evaluate(() =>
+      window.__mcpCalls.filter((c) => c.method === "tools/call" && c.params?.name === "list_workflow_runs").length
+    );
+    serverWf = null;
+    wfRev += 1;
+    runsRev += 1;
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await frame.locator('#wf-selector[data-value="__draft__"]').waitFor({ state: "visible", timeout: 5000 });
+    const runCallsAfterDelete = await page.evaluate(() =>
+      window.__mcpCalls.filter((c) => c.method === "tools/call" && c.params?.name === "list_workflow_runs").length
+    );
+    assert.equal(runCallsAfterDelete, runCallsBeforeDelete, "NOT_FOUND delete must skip stale list_workflow_runs fetch");
+    const saveBtnTextAfterDelete = (await frame.locator("#btn-wf-save").textContent()) || "";
+    assert.ok(saveBtnTextAfterDelete.includes("*"), `Expected dirty save indicator '*' after NOT_FOUND downgrade, got: ${saveBtnTextAfterDelete}`);
+
+    assert.deepEqual(errors, []);
+    await context.close();
+
+    // 7. Global view (no updateModelContext/message host capabilities) must hide AI context/chat buttons
+    const globalCtx = await browser.newContext({ viewport: { width: 1280, height: 820 } });
+    const globalPage = await globalCtx.newPage();
+    const globalErrors = [];
+    globalPage.on("pageerror", (err) => globalErrors.push(err.message));
+    await globalPage.goto(server.url);
+    await globalPage.evaluate(() => {
+      window.__setMockConfig({ capabilities: { serverTools: {}, openLinks: {} } });
+    });
+    await globalPage.exposeFunction("__handleToolCall", async (name) => {
+      if (name === "get_state") return { content: [{ type: "text", text: "ok" }], structuredContent: defaultStatePayload({ jobs: [] }) };
+      if (name === "flow_list_models") return defaultModelsResponse();
+      if (name === "flow_list_workflows") return { content: [{ type: "text", text: "ok" }], structuredContent: { ok: true, presets: PRESETS, workflows: [] } };
+      if (name === "list_workflow_runs") return { content: [{ type: "text", text: "ok" }], structuredContent: { ok: true, runs: [] } };
+      return { content: [{ type: "text", text: "ok" }], structuredContent: { ok: true } };
+    });
+    await globalPage.evaluate(() => window.__mountStudio());
+    const globalFrame = globalPage.frameLocator("#studio-frame");
+    await globalFrame.locator("#btn-view-workflow").click();
+    await globalFrame.locator("#workflow-workspace").waitFor({ state: "visible" });
+    assert.equal(await globalFrame.locator("#btn-wf-sync-context").count(), 0);
+    assert.equal(await globalFrame.locator("#btn-wf-ask-ai").count(), 0);
+    assert.deepEqual(globalErrors, []);
+    await globalCtx.close();
   });
 });

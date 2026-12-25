@@ -75,6 +75,62 @@ export async function openExternalUrl(
   window.open(url, "_blank", "noopener,noreferrer");
 }
 
+export interface ModelContextTextBlock {
+  type: "text";
+  text: string;
+  _meta?: {
+    "com.google.antigravity/ui"?: {
+      label?: string;
+      description?: string;
+      group?: { label: string };
+    };
+  };
+}
+
+export async function updateModelContext(
+  app: App,
+  content: ModelContextTextBlock[],
+  structuredContent?: Record<string, unknown>
+): Promise<boolean> {
+  const typedContent = content as unknown as Parameters<App["updateModelContext"]>[0]["content"];
+  try {
+    await app.updateModelContext({
+      content: typedContent,
+      ...(structuredContent ? { structuredContent } : {}),
+    });
+    return true;
+  } catch {
+    // Fallback for hosts that strictly enforce text/resource_link modalities and reject structuredContent
+    if (structuredContent) {
+      try {
+        await app.updateModelContext({ content: typedContent });
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+}
+
+export async function sendChatMessage(
+  app: App,
+  text: string
+): Promise<{ ok: boolean; isError: boolean }> {
+  const clean = String(text || "").trim();
+  if (!clean) return { ok: false, isError: true };
+  try {
+    const res = await app.sendMessage({
+      role: "user",
+      content: [{ type: "text", text: clean }],
+    });
+    const isError = Boolean(res?.isError);
+    return { ok: !isError, isError };
+  } catch {
+    return { ok: false, isError: true };
+  }
+}
+
 export async function toggleAuxPane(app: App, filePath: string): Promise<void> {
   const uri = filePath.startsWith("file://") ? filePath : `file://${filePath}`;
   const req = {

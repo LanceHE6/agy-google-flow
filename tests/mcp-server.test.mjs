@@ -44,6 +44,7 @@ const EXPECTED_TOOLS = [
   "flow_list_workflows",
   "flow_get_workflow",
   "flow_save_workflow",
+  "flow_patch_workflow",
   "flow_delete_workflow",
   "flow_run_workflow",
   "flow_resume_workflow_run",
@@ -133,6 +134,7 @@ test("MCP stdio server exposes resource + all 24 tools with unified error envelo
   const exportWfTool = toolsRes.tools.find((tool) => tool.name === "export_workflow");
   const importWfTool = toolsRes.tools.find((tool) => tool.name === "import_workflow");
   const listRunsTool = toolsRes.tools.find((tool) => tool.name === "list_workflow_runs");
+  const patchWfTool = toolsRes.tools.find((tool) => tool.name === "flow_patch_workflow");
   const runWfTool = toolsRes.tools.find((tool) => tool.name === "flow_run_workflow");
   assert.deepEqual(delMediaTool._meta?.ui?.visibility, ["app"]);
   assert.deepEqual(uploadRefTool._meta?.ui?.visibility, ["app"]);
@@ -140,9 +142,10 @@ test("MCP stdio server exposes resource + all 24 tools with unified error envelo
   assert.deepEqual(openLoginTool._meta?.ui?.visibility, ["app"]);
   assert.deepEqual(checkUpdateTool._meta?.ui?.visibility, ["app"]);
   assert.deepEqual(applyUpdateTool._meta?.ui?.visibility, ["app"]);
-  assert.deepEqual(exportWfTool._meta?.ui?.visibility, ["app"]);
-  assert.deepEqual(importWfTool._meta?.ui?.visibility, ["app"]);
-  assert.deepEqual(listRunsTool._meta?.ui?.visibility, ["app"]);
+  assert.equal(exportWfTool._meta?.ui?.visibility, undefined);
+  assert.equal(importWfTool._meta?.ui?.visibility, undefined);
+  assert.equal(listRunsTool._meta?.ui?.visibility, undefined);
+  assert.equal(patchWfTool._meta?.ui?.visibility, undefined);
   assert.equal(runWfTool._meta?.ui?.visibility, undefined);
 
   // Verify browse_directories lists and creates subdirectories safely
@@ -651,6 +654,48 @@ test("MCP stdio server exposes resource + all 24 tools with unified error envelo
   });
   assert.equal(listRunsRes.isError, undefined);
   assert.equal(listRunsRes.structuredContent.runs.length, 1);
+  assert.equal(listRunsRes.structuredContent.runs[0].nodeStates, undefined, "compact list omits nodeStates by default when limit > 1");
+  assert.ok(
+    listRunsRes.content[0].text.includes(pausedRunId),
+    "list_workflow_runs text summary should expose runId to model"
+  );
+
+  // limit=1 includes full nodeStates for Studio canvas sync
+  const listLatestRunRes = await client.callTool({
+    name: "list_workflow_runs",
+    arguments: { workflowId: pickerWfId, limit: 1 },
+  });
+  assert.equal(listLatestRunRes.isError, undefined);
+  assert.ok(listLatestRunRes.structuredContent.runs[0].nodeStates?.pick1);
+
+  // Patch workflow incrementally via flow_patch_workflow (without sending full graph)
+  const patchRes = await client.callTool({
+    name: "flow_patch_workflow",
+    arguments: {
+      id: pickerWfId,
+      updateNodes: [{ id: "out1", label: "最终成果", configPatch: { label: "Updated Final" } }],
+      autoLayout: true,
+    },
+  });
+  assert.equal(patchRes.isError, undefined);
+  assert.equal(patchRes.structuredContent.ok, true);
+  assert.equal(patchRes.structuredContent.summary.autoLayoutApplied, true);
+  assert.deepEqual(patchRes.structuredContent.summary.updatedNodeIds, ["out1"]);
+  assert.equal(
+    patchRes.structuredContent.workflow.nodes.find((n) => n.id === "out1").data.config.label,
+    "Updated Final"
+  );
+
+  // Patch read-only preset without autoDuplicate -> ACCESS_DENIED
+  const patchPresetErr = await client.callTool({
+    name: "flow_patch_workflow",
+    arguments: {
+      id: "preset_t2i_pick_i2v",
+      updateNodes: [{ id: "p1", configPatch: { text: "blocked" } }],
+    },
+  });
+  assert.equal(patchPresetErr.isError, true);
+  assert.equal(patchPresetErr.structuredContent.code, "ACCESS_DENIED");
 
   // Resume with second candidate -> completes immediately
   const resumeRes = await client.callTool({
@@ -711,6 +756,10 @@ test("MCP stdio server exposes resource + all 24 tools with unified error envelo
   assert.equal(exportRes.structuredContent.ok, true);
   assert.equal(exportRes.structuredContent.format, "google-flow-workflow");
   assert.equal(exportRes.structuredContent.version, 1);
+  assert.ok(
+    exportRes.content[0].text.includes('"format": "google-flow-workflow"'),
+    "export_workflow text content should include sanitized JSON for model callers"
+  );
   const exportedMediaNode = exportRes.structuredContent.workflow.nodes.find((n) => n.id === "m1");
   assert.deepEqual(exportedMediaNode.data.config.mediaPaths, []);
   assert.equal(exportedMediaNode.data.config.placeholderFilenames.length, 2);

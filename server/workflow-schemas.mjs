@@ -866,6 +866,7 @@ export function validateWorkflowGraph(workflow) {
   }
 
   const edgeIds = new Set();
+  const edgeTuples = new Set();
   const incomingByNodeTarget = new Map();
   const outgoingByNode = new Map();
   const adj = new Map();
@@ -923,6 +924,15 @@ export function validateWorkflowGraph(workflow) {
         `端口类型不兼容: ${edge.source}.${edge.sourceHandle} (${srcPort.type}) -> ${edge.target}.${edge.targetHandle} (仅接受 ${dstPort.accepts.join("/")})`
       );
     }
+
+    const tupleKey = `${edge.source}::${edge.sourceHandle}->${edge.target}::${edge.targetHandle}`;
+    if (edgeTuples.has(tupleKey)) {
+      throw new FlowStoreError(
+        "INVALID_ARGUMENT",
+        `工作流存在重复连线: ${edge.source}.${edge.sourceHandle} -> ${edge.target}.${edge.targetHandle}`
+      );
+    }
+    edgeTuples.add(tupleKey);
 
     const targetKey = `${edge.target}::${edge.targetHandle}`;
     const existingList = incomingByNodeTarget.get(targetKey) || [];

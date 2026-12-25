@@ -6,7 +6,9 @@ import {
   createStudioApp,
   extractToolError,
   openExternalUrl,
+  sendChatMessage,
   toggleAuxPane,
+  updateModelContext,
 } from "./lib/mcp-client";
 import {
   basenameOf,
@@ -34,6 +36,7 @@ import {
 } from "./lib/studio-utils";
 import { releaseVideoDataUrls, setPreviewCacheEntry } from "./lib/preview-cache";
 import {
+  I18N_MESSAGES,
   I18nProvider,
   loadInitialLanguage,
   normalizeLanguage,
@@ -73,6 +76,7 @@ import type {
   WorkflowRun,
 } from "./lib/workflow-types";
 import {
+  buildWorkflowModelContextPayload,
   createEmptyDraftWorkflow,
   createWorkflowNode,
   isAudioPath,
@@ -245,6 +249,12 @@ export const App: React.FC = () => {
   const [busyWorkflowRun, setBusyWorkflowRun] = React.useState(false);
   const [presetsModalOpen, setPresetsModalOpen] = React.useState(false);
   const [galleryPickerNodeId, setGalleryPickerNodeId] = React.useState<string | null>(null);
+  const [canUpdateModelContext, setCanUpdateModelContext] = React.useState(false);
+  const [canSendMessage, setCanSendMessage] = React.useState(false);
+  const [selectedWorkflowNodeIds, setSelectedWorkflowNodeIds] = React.useState<string[]>([]);
+  const [contextSyncedToAi, setContextSyncedToAi] = React.useState(false);
+  const [externalWorkflowUpdate, setExternalWorkflowUpdate] =
+    React.useState<WorkflowDefinition | null>(null);
 
   const [showAuthDrawer, setShowAuthDrawer] = React.useState(false);
   const [showSettingsDrawer, setShowSettingsDrawer] = React.useState(false);
@@ -309,6 +319,8 @@ export const App: React.FC = () => {
   const canOpenLinkRef = React.useRef(false);
   const stateRef = React.useRef(state);
   stateRef.current = state;
+  const languageRef = React.useRef(language);
+  languageRef.current = language;
   const activeFilterRef = React.useRef(activeFilter);
   activeFilterRef.current = activeFilter;
   const isNarrowRef = React.useRef(isNarrow);
@@ -345,7 +357,24 @@ export const App: React.FC = () => {
   isWorkflowDirtyRef.current = isWorkflowDirty;
   const activeWorkflowRunRef = React.useRef(activeWorkflowRun);
   activeWorkflowRunRef.current = activeWorkflowRun;
+  const activeViewRef = React.useRef(activeView);
+  activeViewRef.current = activeView;
   const latestRunReqIdRef = React.useRef(0);
+  const workflowLoadSeqRef = React.useRef(0);
+  const dismissedExternalVersionRef = React.useRef<string>("");
+  const canUpdateModelContextRef = React.useRef(canUpdateModelContext);
+  canUpdateModelContextRef.current = canUpdateModelContext;
+  const canSendMessageRef = React.useRef(canSendMessage);
+  canSendMessageRef.current = canSendMessage;
+  const selectedWorkflowNodeIdsRef = React.useRef<string[]>(selectedWorkflowNodeIds);
+  selectedWorkflowNodeIdsRef.current = selectedWorkflowNodeIds;
+  const contextSyncedToAiRef = React.useRef(contextSyncedToAi);
+  contextSyncedToAiRef.current = contextSyncedToAi;
+  const contextPinnedToAiRef = React.useRef(false);
+  const contextSyncSeqRef = React.useRef(0);
+  const contextSyncInFlightRef = React.useRef(0);
+  const lastContextSignatureRef = React.useRef<string>("");
+  const contextSyncTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const previewCacheRef = React.useRef(previewCache);
   previewCacheRef.current = previewCache;
@@ -537,7 +566,7 @@ export const App: React.FC = () => {
         { workflowId, limit: 1 }
       );
       if (reqId !== latestRunReqIdRef.current) return;
-      if (activeWorkflowRef.current?.id && activeWorkflowRef.current.id !== workflowId) {
+      if (activeWorkflowRef.current?.id !== workflowId) {
         return;
       }
       if (res.ok && Array.isArray(res.data?.runs) && res.data.runs.length > 0) {
@@ -618,26 +647,72 @@ export const App: React.FC = () => {
       }
       if (typeof raw.workflowId === "string" && raw.workflowId.trim()) {
         const targetWfId = raw.workflowId.trim();
+        const curWf = activeWorkflowRef.current;
+        const isSameDirtyWorkflow = Boolean(
+          curWf?.id && curWf.id === targetWfId && !curWf.isPreset && isWorkflowDirtyRef.current
+        );
         const found =
           workflowsRef.current.find((w) => w.id === targetWfId) ||
           presetsRef.current.find((p) => p.id === targetWfId);
-        if (found) {
+        const reqSeq = ++workflowLoadSeqRef.current;
+
+        if (!isSameDirtyWorkflow && found) {
           setActiveWorkflow(structuredClone(found));
           setWorkflowRevision((r) => r + 1);
           setIsWorkflowDirty(false);
+          setExternalWorkflowUpdate(null);
+          dismissedExternalVersionRef.current = "";
+          selectedWorkflowNodeIdsRef.current = [];
+          setSelectedWorkflowNodeIds([]);
           loadLatestRunForWorkflow(targetWfId);
-        } else if (appRef.current) {
+        }
+
+        if (appRef.current && (!found || !found.isPreset)) {
+          const baselineUpdatedAt = found?.updatedAt || (isSameDirtyWorkflow ? curWf.updatedAt : "");
           callServerTool<{ workflow?: WorkflowDefinition }>(
             appRef.current,
             "flow_get_workflow",
             { id: targetWfId }
           )
             .then((res) => {
-              if (res.ok && res.data?.workflow) {
-                setActiveWorkflow(res.data.workflow);
-                setWorkflowRevision((r) => r + 1);
-                setIsWorkflowDirty(false);
-                loadLatestRunForWorkflow(res.data.workflow.id || targetWfId);
+              if (reqSeq !== workflowLoadSeqRef.current) return;
+              if (!res.ok || !res.data?.workflow) return;
+              const incomingWf = res.data.workflow;
+              if (
+                activeWorkflowRef.current?.id === targetWfId &&
+                isWorkflowDirtyRef.current
+              ) {
+                if (incomingWf.updatedAt !== activeWorkflowRef.current.updatedAt) {
+                  setExternalWorkflowUpdate(incomingWf);
+                }
+                return;
+              }
+              if (
+                found &&
+                activeWorkflowRef.current?.id === targetWfId &&
+                incomingWf.updatedAt === baselineUpdatedAt
+              ) {
+                return;
+              }
+              setActiveWorkflow(incomingWf);
+              setWorkflowRevision((r) => r + 1);
+              setIsWorkflowDirty(false);
+              setExternalWorkflowUpdate(null);
+              dismissedExternalVersionRef.current = "";
+              selectedWorkflowNodeIdsRef.current = [];
+              setSelectedWorkflowNodeIds([]);
+              loadLatestRunForWorkflow(incomingWf.id || targetWfId);
+              if (!found) {
+                void callServerTool<{ presets?: WorkflowDefinition[]; workflows?: WorkflowDefinition[] }>(
+                  appRef.current!,
+                  "flow_list_workflows",
+                  {}
+                ).then((listRes) => {
+                  if (listRes.ok && listRes.data) {
+                    if (Array.isArray(listRes.data.presets)) setPresets(listRes.data.presets);
+                    if (Array.isArray(listRes.data.workflows)) setWorkflows(listRes.data.workflows);
+                  }
+                }).catch(() => {});
               }
             })
             .catch(() => {});
@@ -795,6 +870,9 @@ export const App: React.FC = () => {
       if (toastTimerRef.current) {
         clearTimeout(toastTimerRef.current);
       }
+      if (contextSyncTimerRef.current) {
+        clearTimeout(contextSyncTimerRef.current);
+      }
     };
   }, [stopAllPolling]);
 
@@ -824,6 +902,12 @@ export const App: React.FC = () => {
         if (!mounted) return;
         const caps = app.getHostCapabilities();
         canOpenLinkRef.current = Boolean(caps?.openLinks);
+        const supportsCtx = Boolean(caps?.updateModelContext);
+        const supportsMsg = Boolean(caps?.message);
+        canUpdateModelContextRef.current = supportsCtx;
+        canSendMessageRef.current = supportsMsg;
+        setCanUpdateModelContext(supportsCtx);
+        setCanSendMessage(supportsMsg);
         const ctx = app.getHostContext();
         applyInitialHostContext(ctx);
         await refreshState({ silent: true });
@@ -3009,23 +3093,60 @@ export const App: React.FC = () => {
           await refreshState({ silent: true });
         }
 
+        let currentWorkflowDeleted = false;
         if (res.data.workflowsChanged) {
           await loadWorkflows({ selectFirstIfEmpty: false });
           const curWf = activeWorkflowRef.current;
-          if (curWf?.id && !curWf.isPreset && !isWorkflowDirtyRef.current) {
-            const wfRes = await callServerTool<{ workflow?: WorkflowDefinition }>(
+          if (curWf?.id && !curWf.isPreset) {
+            const curWfId = curWf.id;
+            const curUpdatedAt = curWf.updatedAt;
+            const loadSeq = workflowLoadSeqRef.current;
+            const wfRes = await callServerTool<{ workflow?: WorkflowDefinition; code?: string }>(
               app,
               "flow_get_workflow",
-              { id: curWf.id }
+              { id: curWfId }
             ).catch(() => null);
-            if (!disposed && wfRes?.ok && wfRes.data?.workflow) {
-              setActiveWorkflow(wfRes.data.workflow);
-              setWorkflowRevision((r) => r + 1);
+            if (
+              disposed ||
+              loadSeq !== workflowLoadSeqRef.current ||
+              activeWorkflowRef.current?.id !== curWfId
+            ) {
+              return;
+            }
+            if (wfRes && !wfRes.ok && wfRes.data?.code === "NOT_FOUND") {
+              currentWorkflowDeleted = true;
+              latestRunReqIdRef.current += 1;
+              activeWorkflowRef.current = { ...activeWorkflowRef.current, id: "" };
+              setActiveWorkflow((prev) =>
+                prev.id === curWfId ? { ...prev, id: "" } : prev
+              );
+              setIsWorkflowDirty(true);
+              setExternalWorkflowUpdate(null);
+              dismissedExternalVersionRef.current = "";
+              setActiveWorkflowRun(null);
+              setBanner(I18N_MESSAGES[languageRef.current].wfExternalDeletedToast, "warn");
+            } else if (wfRes?.ok && wfRes.data?.workflow) {
+              const incomingWf = wfRes.data.workflow;
+              if (incomingWf.updatedAt !== curUpdatedAt) {
+                if (!isWorkflowDirtyRef.current) {
+                  setActiveWorkflow(incomingWf);
+                  setWorkflowRevision((r) => r + 1);
+                  setExternalWorkflowUpdate(null);
+                  dismissedExternalVersionRef.current = "";
+                  selectedWorkflowNodeIdsRef.current = [];
+                  setSelectedWorkflowNodeIds([]);
+                } else {
+                  const versionKey = `${incomingWf.id}@${incomingWf.updatedAt}`;
+                  if (dismissedExternalVersionRef.current !== versionKey) {
+                    setExternalWorkflowUpdate(incomingWf);
+                  }
+                }
+              }
             }
           }
         }
 
-        if (res.data.runsChanged) {
+        if (res.data.runsChanged && !currentWorkflowDeleted) {
           const curWfId = activeWorkflowRef.current?.id;
           if (curWfId) {
             await loadLatestRunForWorkflow(curWfId);
@@ -3068,27 +3189,304 @@ export const App: React.FC = () => {
   }, [loadLatestRunForWorkflow, loadWorkflows, refreshState, stopRevisionWatch]);
 
   // Workflow CRUD & Execution Handlers
+  const pushCanvasContextToModel = React.useCallback(
+    async (
+      wf: WorkflowDefinition,
+      dirty: boolean,
+      selIds: string[],
+      run: WorkflowRun | null,
+      options: { force?: boolean } = {}
+    ): Promise<boolean> => {
+      const app = appRef.current;
+      if (!app || !canUpdateModelContextRef.current || activeViewRef.current !== "workflow") {
+        return false;
+      }
+      const payload = buildWorkflowModelContextPayload({
+        workflow: wf,
+        isDirty: dirty,
+        selectedNodeIds: selIds,
+        activeRun: run,
+        lang: language,
+      });
+      const uiMeta = payload.content[0]?._meta?.["com.google.antigravity/ui"];
+      const sig = `${language}|${uiMeta?.label || ""}|${uiMeta?.description || ""}|${payload.content[0]?.text || ""}`;
+      if (!options.force && sig === lastContextSignatureRef.current && contextSyncedToAiRef.current) {
+        return true;
+      }
+      const seq = ++contextSyncSeqRef.current;
+      contextSyncInFlightRef.current += 1;
+      let ok = false;
+      try {
+        ok = await updateModelContext(app, payload.content, payload.structuredContent);
+      } finally {
+        contextSyncInFlightRef.current = Math.max(0, contextSyncInFlightRef.current - 1);
+      }
+      if (seq !== contextSyncSeqRef.current) {
+        if (ok && activeViewRef.current !== "workflow") {
+          void updateModelContext(app, []);
+          lastContextSignatureRef.current = "";
+        }
+        return false;
+      }
+      if (ok) {
+        if (activeViewRef.current !== "workflow") {
+          void updateModelContext(app, []);
+          lastContextSignatureRef.current = "";
+          contextPinnedToAiRef.current = false;
+          contextSyncedToAiRef.current = false;
+          setContextSyncedToAi(false);
+          return false;
+        }
+        lastContextSignatureRef.current = sig;
+        contextSyncedToAiRef.current = true;
+        setContextSyncedToAi(true);
+      }
+      return ok;
+    },
+    [language]
+  );
+
+  const clearCanvasContextFromModel = React.useCallback(async () => {
+    const app = appRef.current;
+    contextSyncSeqRef.current += 1;
+    contextPinnedToAiRef.current = false;
+    contextSyncedToAiRef.current = false;
+    lastContextSignatureRef.current = "";
+    setContextSyncedToAi(false);
+    if (contextSyncTimerRef.current) {
+      clearTimeout(contextSyncTimerRef.current);
+      contextSyncTimerRef.current = null;
+    }
+    if (!app || !canUpdateModelContextRef.current) return;
+    await updateModelContext(app, []);
+  }, []);
+
+  const handleWorkflowSelectionChange = React.useCallback(
+    (nextSelectedIds: string[], fromUserAction: boolean) => {
+      selectedWorkflowNodeIdsRef.current = nextSelectedIds;
+      setSelectedWorkflowNodeIds(nextSelectedIds);
+      if (!canUpdateModelContextRef.current) return;
+      if (!fromUserAction) {
+        if (contextSyncedToAiRef.current && nextSelectedIds.length === 0 && !contextPinnedToAiRef.current) {
+          void clearCanvasContextFromModel();
+        } else if (contextSyncedToAiRef.current) {
+          void pushCanvasContextToModel(
+            activeWorkflowRef.current,
+            isWorkflowDirtyRef.current,
+            nextSelectedIds,
+            activeWorkflowRunRef.current
+          );
+        }
+        return;
+      }
+      if (nextSelectedIds.length > 0) {
+        void pushCanvasContextToModel(
+          activeWorkflowRef.current,
+          isWorkflowDirtyRef.current,
+          nextSelectedIds,
+          activeWorkflowRunRef.current
+        );
+      } else if (contextPinnedToAiRef.current) {
+        void pushCanvasContextToModel(
+          activeWorkflowRef.current,
+          isWorkflowDirtyRef.current,
+          [],
+          activeWorkflowRunRef.current
+        );
+      } else if (contextSyncedToAiRef.current) {
+        void clearCanvasContextFromModel();
+      }
+    },
+    [clearCanvasContextFromModel, pushCanvasContextToModel]
+  );
+
+  const handleToggleSyncContextToAi = React.useCallback(async () => {
+    if (!canUpdateModelContextRef.current) return;
+    const msgs = I18N_MESSAGES[language];
+    if (contextSyncedToAiRef.current) {
+      await clearCanvasContextFromModel();
+      setBanner(msgs.wfSyncContextClearedToast, "info");
+      return;
+    }
+    const ok = await pushCanvasContextToModel(
+      activeWorkflowRef.current,
+      isWorkflowDirtyRef.current,
+      selectedWorkflowNodeIdsRef.current,
+      activeWorkflowRunRef.current,
+      { force: true }
+    );
+    if (ok) {
+      contextPinnedToAiRef.current = true;
+      setBanner(msgs.wfSyncContextAttachedToast, "ok");
+    } else {
+      contextPinnedToAiRef.current = false;
+      setBanner(msgs.wfSyncContextFailedToast, "warn");
+    }
+  }, [clearCanvasContextFromModel, language, pushCanvasContextToModel, setBanner]);
+
+  const handleAskAiAboutCanvas = React.useCallback(
+    async (instruction: string): Promise<boolean> => {
+      const app = appRef.current;
+      const clean = instruction.trim();
+      if (!app || !clean || !canSendMessageRef.current) return false;
+      const msgs = I18N_MESSAGES[language];
+      const wf = activeWorkflowRef.current;
+      const dirty = isWorkflowDirtyRef.current;
+      const selIds = selectedWorkflowNodeIdsRef.current;
+      const run = activeWorkflowRunRef.current;
+
+      // Refresh already-synced pending pill if active; never create an untracked ephemeral pill
+      // because app.sendMessage() is text-only and does not guarantee consuming/clearing pending modelContext.
+      if (canUpdateModelContextRef.current && contextSyncedToAiRef.current) {
+        await pushCanvasContextToModel(wf, dirty, selIds, run, { force: true });
+      }
+
+      const payload = buildWorkflowModelContextPayload({
+        workflow: wf,
+        isDirty: dirty,
+        selectedNodeIds: selIds,
+        activeRun: run,
+        lang: language,
+      });
+
+      const wfLabel = wf.name || (language === "en" ? "Untitled Workflow" : "未命名工作流");
+      const selPart =
+        selIds.length > 0
+          ? language === "en"
+            ? `, selected nodes: ${selIds.join(", ")}`
+            : `，已选节点：${selIds.join(", ")}`
+          : "";
+      const header =
+        language === "en"
+          ? `[Google Flow Canvas "${wfLabel}"${wf.id ? ` (${wf.id})` : " (unsaved draft)"}${selPart}] ${clean}`
+          : `[Google Flow 画布「${wfLabel}」${wf.id ? `（${wf.id}）` : "（未保存草稿）"}${selPart}] ${clean}`;
+      const ctxText = payload.content[0]?.text || "";
+      const messageText = ctxText ? `${header}\n\n${ctxText}` : header;
+
+      const res = await sendChatMessage(app, messageText);
+      if (res.ok) {
+        setBanner(msgs.wfAskAiSentToast, "ok");
+        return true;
+      }
+      setBanner(msgs.wfAskAiFailedToast, "warn");
+      return false;
+    },
+    [language, pushCanvasContextToModel, setBanner]
+  );
+
+  // Keep attached model context fresh when the user edits the canvas while context is active
+  const activeRunCtxId = activeWorkflowRun?.id || "";
+  const activeRunCtxStatus = activeWorkflowRun?.status || "";
+  const activeRunCtxWaiting = activeWorkflowRun?.waitingNodeId || "";
+  const activeRunCtxError = activeWorkflowRun?.error || "";
+
+  React.useEffect(() => {
+    if (activeView !== "workflow") {
+      if (contextSyncTimerRef.current) {
+        clearTimeout(contextSyncTimerRef.current);
+        contextSyncTimerRef.current = null;
+      }
+      if (selectedWorkflowNodeIdsRef.current.length > 0) {
+        selectedWorkflowNodeIdsRef.current = [];
+        setSelectedWorkflowNodeIds([]);
+      }
+      if (contextSyncedToAiRef.current || contextSyncInFlightRef.current > 0) {
+        void clearCanvasContextFromModel();
+      } else {
+        contextSyncSeqRef.current += 1;
+      }
+      return;
+    }
+    if (!contextSyncedToAiRef.current || !canUpdateModelContextRef.current) return;
+    if (contextSyncTimerRef.current) {
+      clearTimeout(contextSyncTimerRef.current);
+    }
+    contextSyncTimerRef.current = setTimeout(() => {
+      contextSyncTimerRef.current = null;
+      if (contextSyncedToAiRef.current && canUpdateModelContextRef.current) {
+        void pushCanvasContextToModel(
+          activeWorkflowRef.current,
+          isWorkflowDirtyRef.current,
+          selectedWorkflowNodeIdsRef.current,
+          activeWorkflowRunRef.current
+        );
+      }
+    }, 250);
+    return () => {
+      if (contextSyncTimerRef.current) {
+        clearTimeout(contextSyncTimerRef.current);
+        contextSyncTimerRef.current = null;
+      }
+    };
+  }, [
+    activeView,
+    activeWorkflow,
+    activeRunCtxId,
+    activeRunCtxStatus,
+    activeRunCtxWaiting,
+    activeRunCtxError,
+    isWorkflowDirty,
+    clearCanvasContextFromModel,
+    pushCanvasContextToModel,
+  ]);
+
+  const handleLoadExternalWorkflowUpdate = React.useCallback(() => {
+    if (!externalWorkflowUpdate) return;
+    workflowLoadSeqRef.current += 1;
+    setActiveWorkflow(structuredClone(externalWorkflowUpdate));
+    setWorkflowRevision((r) => r + 1);
+    setIsWorkflowDirty(false);
+    setExternalWorkflowUpdate(null);
+    dismissedExternalVersionRef.current = "";
+    selectedWorkflowNodeIdsRef.current = [];
+    setSelectedWorkflowNodeIds([]);
+    setBanner(I18N_MESSAGES[language].wfExternalUpdateLoadedToast, "ok");
+  }, [externalWorkflowUpdate, language, setBanner]);
+
+  const handleDismissExternalWorkflowUpdate = React.useCallback(() => {
+    if (externalWorkflowUpdate) {
+      dismissedExternalVersionRef.current = `${externalWorkflowUpdate.id}@${externalWorkflowUpdate.updatedAt}`;
+    }
+    setExternalWorkflowUpdate(null);
+  }, [externalWorkflowUpdate]);
+
   const handleSelectWorkflow = React.useCallback(
     (workflowId: string) => {
       const found =
         workflowsRef.current.find((w) => w.id === workflowId) ||
         presetsRef.current.find((p) => p.id === workflowId);
       if (!found) return;
+      workflowLoadSeqRef.current += 1;
       setActiveWorkflow(structuredClone(found));
       setWorkflowRevision((r) => r + 1);
       setIsWorkflowDirty(false);
+      setExternalWorkflowUpdate(null);
+      dismissedExternalVersionRef.current = "";
+      selectedWorkflowNodeIdsRef.current = [];
+      setSelectedWorkflowNodeIds([]);
+      if (contextSyncedToAiRef.current && !contextPinnedToAiRef.current) {
+        void clearCanvasContextFromModel();
+      }
       loadLatestRunForWorkflow(found.id);
     },
-    [loadLatestRunForWorkflow]
+    [clearCanvasContextFromModel, loadLatestRunForWorkflow]
   );
 
   const handleNewWorkflow = React.useCallback(() => {
+    workflowLoadSeqRef.current += 1;
     const fresh = createEmptyDraftWorkflow(language);
     setActiveWorkflow(fresh);
     setWorkflowRevision((r) => r + 1);
     setIsWorkflowDirty(true);
+    setExternalWorkflowUpdate(null);
+    dismissedExternalVersionRef.current = "";
+    selectedWorkflowNodeIdsRef.current = [];
+    setSelectedWorkflowNodeIds([]);
+    if (contextSyncedToAiRef.current && !contextPinnedToAiRef.current) {
+      void clearCanvasContextFromModel();
+    }
     setActiveWorkflowRun(null);
-  }, [language]);
+  }, [clearCanvasContextFromModel, language]);
 
   const handleChangeWorkflowGraph = React.useCallback(
     (nodes: WorkflowNode[], edges: WorkflowEdge[]) => {
@@ -3156,8 +3554,11 @@ export const App: React.FC = () => {
           return null;
         }
         const saved = res.data.workflow;
+        workflowLoadSeqRef.current += 1;
         setActiveWorkflow(structuredClone(saved));
         setIsWorkflowDirty(false);
+        setExternalWorkflowUpdate(null);
+        dismissedExternalVersionRef.current = "";
         await loadWorkflows();
         setBanner(
           language === "en" ? `Workflow "${saved.name}" saved.` : `工作流「${saved.name}」已保存。`,
@@ -3206,10 +3607,15 @@ export const App: React.FC = () => {
           return;
         }
         const cloned = res.data.workflow;
+        workflowLoadSeqRef.current += 1;
         await loadWorkflows();
         setActiveWorkflow(structuredClone(cloned));
         setWorkflowRevision((r) => r + 1);
         setIsWorkflowDirty(false);
+        setExternalWorkflowUpdate(null);
+        dismissedExternalVersionRef.current = "";
+        selectedWorkflowNodeIdsRef.current = [];
+        setSelectedWorkflowNodeIds([]);
         setActiveWorkflowRun(null);
         setBanner(
           language === "en"
@@ -3256,9 +3662,14 @@ export const App: React.FC = () => {
             workflowsRef.current.find((w) => w.id !== cur.id) ||
             presetsRef.current[0] ||
             createEmptyDraftWorkflow(language);
+          workflowLoadSeqRef.current += 1;
           setActiveWorkflow(structuredClone(next));
           setWorkflowRevision((r) => r + 1);
           setIsWorkflowDirty(false);
+          setExternalWorkflowUpdate(null);
+          dismissedExternalVersionRef.current = "";
+          selectedWorkflowNodeIdsRef.current = [];
+          setSelectedWorkflowNodeIds([]);
           setActiveWorkflowRun(null);
           setBanner(
             language === "en" ? "Workflow deleted." : "已删除工作流。",
@@ -3292,10 +3703,15 @@ export const App: React.FC = () => {
           return;
         }
         const imported = res.data.workflow;
+        workflowLoadSeqRef.current += 1;
         await loadWorkflows();
         setActiveWorkflow(structuredClone(imported));
         setWorkflowRevision((r) => r + 1);
         setIsWorkflowDirty(false);
+        setExternalWorkflowUpdate(null);
+        dismissedExternalVersionRef.current = "";
+        selectedWorkflowNodeIdsRef.current = [];
+        setSelectedWorkflowNodeIds([]);
         setActiveWorkflowRun(null);
         setBanner(
           language === "en"
@@ -3906,6 +4322,21 @@ export const App: React.FC = () => {
                     })
                   }
                   onEnsurePreview={handleEnsureWorkflowPreview}
+                  onAutoLayoutApplied={() => {
+                    setBanner(I18N_MESSAGES[language].wfAutoLayoutDone, "info");
+                  }}
+                  onSelectionChange={handleWorkflowSelectionChange}
+                  selectedNodeCount={selectedWorkflowNodeIds.length}
+                  canUpdateModelContext={canUpdateModelContext}
+                  canSendMessage={canSendMessage}
+                  contextSyncedToAi={contextSyncedToAi}
+                  onToggleSyncContext={() => {
+                    void handleToggleSyncContextToAi();
+                  }}
+                  onAskAi={handleAskAiAboutCanvas}
+                  hasExternalUpdate={Boolean(externalWorkflowUpdate)}
+                  onLoadExternalUpdate={handleLoadExternalWorkflowUpdate}
+                  onDismissExternalUpdate={handleDismissExternalWorkflowUpdate}
                 />
                 <ToastAlert alert={activeAlert} onDismiss={dismissActiveAlert} />
               </>

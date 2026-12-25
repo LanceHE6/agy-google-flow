@@ -41,8 +41,11 @@ description: >-
 ### 创意节点画布工作流工具
 - `flow_list_workflows({})`：列出 5 个内置只读预设与全部用户保存的工作流定义。
 - `flow_get_workflow({ id })`：获取指定预设或用户工作流的完整节点、连线与配置。
-- `flow_save_workflow({ id?, name?, description?, nodes?, edges?, duplicateFromId? })`：保存、更新或基于 `duplicateFromId` 复制工作流（自动执行 Zod Schema、端口兼容性与 DAG 无环校验；内置预设只读不可覆盖）。
+- `flow_save_workflow({ id?, name?, description?, nodes?, edges?, duplicateFromId?, autoLayout? })`：保存、更新或基于 `duplicateFromId` 复制工作流（自动执行 Zod Schema、端口兼容性与 DAG 无环校验；内置预设只读不可覆盖；省略节点 `position` 或传 `autoLayout: true` 时自动执行分层 DAG 排版防重叠）。
+- `flow_patch_workflow({ id, autoDuplicate?, name?, description?, updateNodes?, addNodes?, removeNodeIds?, addEdges?, removeEdgeIds?, autoLayout? })`：原子增量修改工作流节点配置（`configPatch` 浅合并 / `configReplace` 替换）、增删节点与连线（`replaceExisting: true` 可原地改连），新增节点省略 `position` 时自动就近无碰撞排布，传 `autoLayout: true` 全图重排；修改内置预设时可传 `autoDuplicate: true` 自动复制为新工作流并应用补丁；校验失败自动原子回滚。
 - `flow_delete_workflow({ id })`：删除指定用户工作流（内置预设不可删除）。
+- `list_workflow_runs({ workflowId?, limit? })`：查询工作流近期运行记录（返回 `runId`、状态、等待节点、错误与更新时间），便于随时找回历史 `runId` 接续 `flow_resume_workflow_run`。
+- `export_workflow({ id })` / `import_workflow({ jsonText })`：导出脱敏工作流 JSON（去除本机绝对路径与凭据）或校验并导入工作流 JSON。
 - `flow_run_workflow({ workflowId, granularity?, startNodeId?, force?, reuseRunId?, projectId?, wait?, waitTimeoutMs? })`：执行工作流（支持 `full` 整图、`from_node` 从指定节点往下跑、`node` 单节点运行），自动复用跨运行缓存并同步产出到当前 `activeProjectId` 画廊；支持 `wait` / `waitTimeoutMs`（默认 `wait: true`、`50000` ms）。
 - `flow_resume_workflow_run({ runId, nodeId?, selectedIndices?, selectedPaths?, force?, wait?, waitTimeoutMs? })`：恢复处于 `waiting_input` 的选图卡点节点（传入 `selectedIndices` 或 `selectedPaths`），或在 `failed` / `cancelled` 后复用上游已完成缓存从断点继续执行。
 - `flow_get_workflow_run({ runId })`：查询工作流运行状态、各节点 `nodeStates`（含远程 GPU 节点 `progress` / `progressMessage`）、缓存命中与输出文件路径。
@@ -58,7 +61,7 @@ description: >-
 - `get_state({})`、`update_settings(...)`（`remoteWorkerToken` 仅写不回传明文，仅返回 `remoteWorkerTokenSet` 与末 4 位 `remoteWorkerTokenMask`）、`delete_job({ jobId })`
 - `get_media_preview({ path, includeVideoDataUrl?, includeAudioDataUrl? })`、`save_media_copy({ sourcePath, targetPath? })`（支持已记录的工作流产物、上传参考图、`workflow-frames/` 提取帧及 `<dataDir>/workflow-remote/` 远程产物）
 - `browse_directories({ path?, includeFiles?, extensions? })`（`includeFiles: true` 时支持为 `video_input` 列出本地视频文件）
-- `export_workflow({ id })`、`import_workflow({ jsonText })`、`list_workflow_runs({ workflowId?, limit? })`
+- `studio_check_revision({ stateRevision?, workflowsRevision?, runsRevision? })`（轻量级内存修订号探测，驱动侧边栏工作台实时热刷新）
 - `browser_import_cookies({ cookiesText, url? })`、`browser_check_auth({ url? })`、`browser_clear_auth({})`
 
 ---

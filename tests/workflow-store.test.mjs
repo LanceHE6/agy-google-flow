@@ -6,6 +6,7 @@ import path from "node:path";
 
 import { FlowStore, FlowStoreError } from "../server/store.mjs";
 import { FlowWorkflowStore } from "../server/workflow-store.mjs";
+import { autoLayoutWorkflowNodes, placeUnpositionedNodes } from "../server/workflow-layout.mjs";
 import {
   extractTemplateVariables,
   normalizeTemplateVariables,
@@ -420,4 +421,453 @@ test("workflow runs history is capped at 50 while preserving waiting_input runs"
   const runs = wfStore.listRuns();
   assert.equal(runs.length, 50);
   assert.ok(runs.some((r) => r.id === waitingRun.id));
+});
+
+test("saveWorkflow auto-layouts nodes when positions are omitted or autoLayout=true", (t) => {
+  const dir = makeTempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const wfStore = new FlowWorkflowStore(dir);
+  const saved = wfStore.saveWorkflow({
+    name: "Omitted Positions Flow",
+    nodes: [
+      { id: "p1", type: "prompt", data: { config: { text: "hero" } } },
+      { id: "p2", type: "prompt", data: { config: { text: "city" } } },
+      { id: "tpl", type: "template", data: { config: { template: "{{a}} in {{b}}" } } },
+      { id: "img", type: "image_gen", data: { config: { prompt: "" } } },
+      { id: "out", type: "output", data: { config: { label: "Done" } } },
+    ],
+    edges: [
+      { id: "e1", source: "p1", sourceHandle: "out", target: "tpl", targetHandle: "var:a" },
+      { id: "e2", source: "p2", sourceHandle: "out", target: "tpl", targetHandle: "var:b" },
+      { id: "e3", source: "tpl", sourceHandle: "out", target: "img", targetHandle: "prompt" },
+      { id: "e4", source: "img", sourceHandle: "images", target: "out", targetHandle: "media" },
+    ],
+  });
+
+  const byId = Object.fromEntries(saved.nodes.map((n) => [n.id, n.position]));
+  assert.ok(byId.p1.x < byId.tpl.x, "parent p1 must be left of child tpl");
+  assert.ok(byId.tpl.x < byId.img.x, "tpl must be left of img");
+  assert.ok(byId.img.x < byId.out.x, "img must be left of out");
+  assert.equal(byId.p1.x, byId.p2.x, "sibling roots should share layer x");
+  assert.ok(Math.abs(byId.p1.y - byId.p2.y) >= 180, "sibling nodes must not overlap vertically");
+
+  // Explicit autoLayout=true also overrides overlapping manual coordinates
+  const laidOut = autoLayoutWorkflowNodes(
+    saved.nodes.map((n) => ({ ...n, position: { x: 0, y: 0 } })),
+    saved.edges
+  );
+  const laidById = Object.fromEntries(laidOut.map((n) => [n.id, n.position]));
+  assert.ok(laidById.p1.x < laidById.tpl.x && laidById.tpl.x < laidById.img.x);
+});
+
+test("patchWorkflow applies atomic incremental edits, auto-places new nodes, supports autoDuplicate on presets, and rolls back on errors", (t) => {
+  const dir = makeTempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const wfStore = new FlowWorkflowStore(dir);
+
+  // Preset rejected without autoDuplicate
+  assert.throws(
+    () =>
+      wfStore.patchWorkflow({
+        id: "preset_t2i_pick_i2v",
+        updateNodes: [{ id: "p1", configPatch: { text: "new prompt" } }],
+      }),
+    (err) => err instanceof FlowStoreError && err.code === "ACCESS_DENIED"
+  );
+
+  // Preset auto-duplicated when autoDuplicate=true
+  const { workflow: clonedWf, summary: cloneSummary } = wfStore.patchWorkflow({
+    id: "preset_t2i_pick_i2v",
+    autoDuplicate: true,
+    name: "Patched Preset Copy",
+    updateNodes: [
+      { id: "p1", label: "主图提示词", configPatch: { text: "cyberpunk samurai in rain" } },
+    ],
+  });
+  assert.equal(cloneSummary.autoDuplicatedFrom, "preset_t2i_pick_i2v");
+  assert.deepEqual(cloneSummary.updatedNodeIds, ["p1"]);
+  assert.equal(clonedWf.isPreset, false);
+  assert.equal(clonedWf.name, "Patched Preset Copy");
+  assert.equal(
+    clonedWf.nodes.find((n) => n.id === "p1").data.config.text,
+    "cyberpunk samurai in rain"
+  );
+  assert.equal(clonedWf.nodes.find((n) => n.id === "p1").data.label, "主图提示词");
+
+  const origImgPos = structuredClone(clonedWf.nodes.find((n) => n.id === "img1").position);
+
+  // Add new prompt + replace existing edge without moving existing nodes
+  const { workflow: patched2, summary: sum2 } = wfStore.patchWorkflow({
+    id: clonedWf.id,
+    addNodes: [{ type: "prompt", label: "动态新增提示词", config: { text: "neon street" } }],
+    addEdges: [
+      {
+        source: "prompt_1",
+        sourceHandle: "out",
+        target: "img1",
+        targetHandle: "prompt",
+        replaceExisting: true,
+      },
+    ],
+  });
+  assert.deepEqual(sum2.addedNodeIds, ["prompt_1"]);
+  assert.equal(sum2.addedEdgeIds.length, 1);
+  assert.ok(sum2.removedEdgeIds.length >= 1, "replaceExisting should remove previous edge on img1.prompt");
+  assert.deepEqual(
+    patched2.nodes.find((n) => n.id === "img1").position,
+    origImgPos,
+    "existing nodes keep their positions when autoLayout is not enabled"
+  );
+  const newNodePos = patched2.nodes.find((n) => n.id === "prompt_1").position;
+  assert.ok(newNodePos.x < origImgPos.x, "newly added parent prompt should be auto-placed left of target");
+
+  // Cascade remove node removes incident edges
+  const { workflow: patched3, summary: sum3 } = wfStore.patchWorkflow({
+    id: clonedWf.id,
+    removeNodeIds: ["prompt_1"],
+    autoLayout: true,
+  });
+  assert.deepEqual(sum3.removedNodeIds, ["prompt_1"]);
+  assert.equal(sum3.autoLayoutApplied, true);
+  assert.equal(patched3.nodes.some((n) => n.id === "prompt_1"), false);
+  assert.equal(patched3.edges.some((e) => e.source === "prompt_1" || e.target === "prompt_1"), false);
+
+  // Atomic rollback: invalid port / unknown node leaves persisted workflow untouched
+  const beforeErr = wfStore.getWorkflow(clonedWf.id);
+  assert.throws(
+    () =>
+      wfStore.patchWorkflow({
+        id: clonedWf.id,
+        updateNodes: [{ id: "p1", configPatch: { text: "should rollback" } }],
+        addEdges: [
+          {
+            source: "p1",
+            sourceHandle: "out",
+            target: "img1",
+            targetHandle: "refs", // text -> images incompatible!
+          },
+        ],
+      }),
+    (err) => err instanceof FlowStoreError && err.code === "INVALID_ARGUMENT"
+  );
+  const afterErr = wfStore.getWorkflow(clonedWf.id);
+  assert.deepEqual(afterErr, beforeErr, "failed patch must not mutate persisted workflow");
+
+  // No-op patch does not mutate updatedAt or bump workflowsRevision
+  const revBeforeNoop = wfStore.getRevisions().workflowsRevision;
+  const { workflow: noopWf, summary: noopSum } = wfStore.patchWorkflow({ id: clonedWf.id });
+  assert.equal(noopSum.noOp, true);
+  assert.equal(wfStore.getRevisions().workflowsRevision, revBeforeNoop);
+  assert.equal(noopWf.updatedAt, beforeErr.updatedAt);
+
+  // Duplicate updateNodes ID is rejected instead of silently overwriting
+  assert.throws(
+    () =>
+      wfStore.patchWorkflow({
+        id: clonedWf.id,
+        updateNodes: [
+          { id: "p1", label: "A" },
+          { id: "p1", configPatch: { text: "B" } },
+        ],
+      }),
+    (err) => err instanceof FlowStoreError && err.code === "INVALID_ARGUMENT"
+  );
+});
+
+test("patchWorkflow handles multi-input replaceExisting batch, duplicate 4-tuple edge rejection, template variable refresh, and import sanitization", (t) => {
+  const dir = makeTempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const wfStore = new FlowWorkflowStore(dir);
+  const base = wfStore.saveWorkflow({
+    name: "Multi-Ref & Template Flow",
+    nodes: [
+      { id: "m_old", type: "media", position: { x: 60, y: 80 }, data: { config: { mediaPaths: [], mode: "single" } } },
+      { id: "m_new1", type: "media", position: { x: 60, y: 380 }, data: { config: { mediaPaths: [], mode: "single" } } },
+      { id: "m_new2", type: "media", position: { x: 60, y: 680 }, data: { config: { mediaPaths: [], mode: "single" } } },
+      { id: "p_sub", type: "prompt", position: { x: 60, y: 980 }, data: { config: { text: "cat" } } },
+      { id: "tpl1", type: "template", position: { x: 420, y: 980 }, data: { config: { template: "{{oldvar}}", variables: ["oldvar"] } } },
+      { id: "img1", type: "image_gen", position: { x: 780, y: 380 }, data: { config: { prompt: "" } } },
+    ],
+    edges: [
+      { id: "e_old_ref", source: "m_old", sourceHandle: "image", target: "img1", targetHandle: "refs" },
+      { id: "e_tpl_old", source: "p_sub", sourceHandle: "out", target: "tpl1", targetHandle: "var:oldvar" },
+      { id: "e_tpl_img", source: "tpl1", sourceHandle: "out", target: "img1", targetHandle: "prompt" },
+    ],
+  });
+
+  // Same-batch replaceExisting=true on multi-input port keeps BOTH new edges and removes ONLY pre-existing e_old_ref
+  const { workflow: multiRes, summary: multiSum } = wfStore.patchWorkflow({
+    id: base.id,
+    addEdges: [
+      { source: "m_new1", sourceHandle: "image", target: "img1", targetHandle: "refs", replaceExisting: true },
+      { source: "m_new2", sourceHandle: "image", target: "img1", targetHandle: "refs", replaceExisting: true },
+    ],
+  });
+  const refEdges = multiRes.edges.filter((e) => e.target === "img1" && e.targetHandle === "refs");
+  assert.equal(refEdges.length, 2, "both same-batch replaceExisting edges must survive");
+  assert.deepEqual(multiSum.removedEdgeIds, ["e_old_ref"]);
+  assert.equal(multiSum.addedEdgeIds.length, 2);
+  for (const addedId of multiSum.addedEdgeIds) {
+    assert.equal(multiSum.removedEdgeIds.includes(addedId), false);
+  }
+
+  // Exact duplicate 4-tuple edge on multi-input port is rejected
+  assert.throws(
+    () =>
+      wfStore.patchWorkflow({
+        id: base.id,
+        addEdges: [{ source: "m_new1", sourceHandle: "image", target: "img1", targetHandle: "refs" }],
+      }),
+    (err) => err instanceof FlowStoreError && err.code === "INVALID_ARGUMENT"
+  );
+
+  // Rewriting template via configPatch without explicit variables refreshes variables and cleans stale var:oldvar edge
+  const { workflow: tplRes, summary: tplSum } = wfStore.patchWorkflow({
+    id: base.id,
+    updateNodes: [{ id: "tpl1", configPatch: { template: "{{hero}} in {{city}}" } }],
+  });
+  const tplNode = tplRes.nodes.find((n) => n.id === "tpl1");
+  assert.deepEqual(tplNode.data.config.variables, ["hero", "city"]);
+  assert.ok(tplSum.removedEdgeIds.includes("e_tpl_old"));
+  assert.equal(tplRes.edges.some((e) => e.id === "e_tpl_old"), false);
+
+  // importWorkflow sanitizes untrusted local paths and enforces size limit
+  const dirtyExport = {
+    format: "google-flow-workflow",
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    workflow: {
+      name: "Untrusted Shared JSON",
+      description: "",
+      nodes: [
+        {
+          id: "m1",
+          type: "media",
+          position: { x: 0, y: 0 },
+          data: { config: { mediaPaths: ["/etc/passwd.png"], mode: "single" } },
+        },
+        {
+          id: "v1",
+          type: "video_input",
+          position: { x: 0, y: 300 },
+          data: { config: { videoPath: "C:\\Users\\victim\\secret.mp4" } },
+        },
+      ],
+      edges: [],
+    },
+  };
+  const sanitizedImported = wfStore.importWorkflow(JSON.stringify(dirtyExport));
+  assert.deepEqual(sanitizedImported.nodes.find((n) => n.id === "m1").data.config.mediaPaths, []);
+  assert.deepEqual(sanitizedImported.nodes.find((n) => n.id === "m1").data.config.placeholderFilenames, ["passwd.png"]);
+  assert.equal(sanitizedImported.nodes.find((n) => n.id === "v1").data.config.videoPath, "");
+  assert.equal(sanitizedImported.nodes.find((n) => n.id === "v1").data.config.placeholderFilename, "secret.mp4");
+
+  assert.throws(
+    () => wfStore.importWorkflow(" ".repeat(520 * 1024)),
+    (err) => err instanceof FlowStoreError && err.code === "INVALID_ARGUMENT"
+  );
+});
+
+test("workflow-layout handles multi-hop upstream placement, AABB collision avoidance, and WCC separation", () => {
+  // Multi-hop unpositioned upstream chain: new_p -> new_tpl -> existing_img
+  const placed = placeUnpositionedNodes(
+    [
+      { id: "existing_img", type: "image_gen", position: { x: 900, y: 120 }, data: { config: {} } },
+      { id: "new_p", type: "prompt", position: { x: 0, y: 0 }, data: { config: {} } },
+      { id: "new_tpl", type: "template", position: { x: 0, y: 0 }, data: { config: {} } },
+    ],
+    [
+      { id: "e1", source: "new_p", sourceHandle: "out", target: "new_tpl", targetHandle: "var:a" },
+      { id: "e2", source: "new_tpl", sourceHandle: "out", target: "existing_img", targetHandle: "prompt" },
+    ],
+    new Set(["new_p", "new_tpl"])
+  );
+  const pMap = Object.fromEntries(placed.map((n) => [n.id, n.position]));
+  assert.ok(
+    pMap.new_p.x < pMap.new_tpl.x && pMap.new_tpl.x < pMap.existing_img.x,
+    `Expected left-to-right upstream chain, got ${JSON.stringify(pMap)}`
+  );
+
+  // Two independent pipelines (WCC) are stacked vertically without vertical interleaving
+  const wcc = autoLayoutWorkflowNodes(
+    [
+      { id: "a1", type: "prompt", position: { x: 0, y: 0 }, data: { config: {} } },
+      { id: "a2", type: "image_gen", position: { x: 0, y: 0 }, data: { config: {} } },
+      { id: "b1", type: "prompt", position: { x: 0, y: 10 }, data: { config: {} } },
+      { id: "b2", type: "output", position: { x: 0, y: 10 }, data: { config: {} } },
+    ],
+    [
+      { id: "ea", source: "a1", sourceHandle: "out", target: "a2", targetHandle: "prompt" },
+      { id: "eb", source: "b1", sourceHandle: "out", target: "b2", targetHandle: "media" },
+    ]
+  );
+  const wMap = Object.fromEntries(wcc.map((n) => [n.id, n.position]));
+  const compAMaxY = Math.max(wMap.a1.y, wMap.a2.y);
+  const compBMinY = Math.min(wMap.b1.y, wMap.b2.y);
+  assert.ok(compBMinY > compAMaxY, `Expected WCC pipelines stacked separately, got ${JSON.stringify(wMap)}`);
+
+  // Tiny rowGap (< padY = 24) must still escape AABB collision without overlapping
+  const tightPlaced = placeUnpositionedNodes(
+    [
+      { id: "p_anchor", type: "prompt", position: { x: 100, y: 100 }, data: { config: {} } },
+      { id: "p_block", type: "prompt", position: { x: 460, y: 100 }, data: { config: {} } },
+      { id: "p_new", type: "prompt", position: { x: 0, y: 0 }, data: { config: {} } },
+    ],
+    [{ id: "e_ab", source: "p_anchor", sourceHandle: "out", target: "p_new", targetHandle: "in" }],
+    new Set(["p_new"]),
+    { rowGap: 0 }
+  );
+  const blockPos = tightPlaced.find((n) => n.id === "p_block").position;
+  const newPos = tightPlaced.find((n) => n.id === "p_new").position;
+  assert.ok(
+    newPos.y >= blockPos.y + 180 + 24,
+    `Expected p_new to clear p_block even with rowGap=0, got block=${JSON.stringify(blockPos)}, new=${JSON.stringify(newPos)}`
+  );
+
+  // Reverse-pull auxiliary source branch: aux root connected directly to layer-2 img pulls right to layer 1
+  const pulled = autoLayoutWorkflowNodes(
+    [
+      { id: "p0", type: "prompt", position: { x: 0, y: 0 }, data: { config: {} } },
+      { id: "t1", type: "template", position: { x: 0, y: 0 }, data: { config: {} } },
+      { id: "aux", type: "media", position: { x: 0, y: 0 }, data: { config: {} } },
+      { id: "img2", type: "image_gen", position: { x: 0, y: 0 }, data: { config: {} } },
+    ],
+    [
+      { id: "e1", source: "p0", sourceHandle: "out", target: "t1", targetHandle: "var:a" },
+      { id: "e2", source: "t1", sourceHandle: "out", target: "img2", targetHandle: "prompt" },
+      { id: "e3", source: "aux", sourceHandle: "image", target: "img2", targetHandle: "refs" },
+    ]
+  );
+  const pullMap = Object.fromEntries(pulled.map((n) => [n.id, n.position]));
+  assert.equal(pullMap.aux.x, pullMap.t1.x, "auxiliary source should pull right next to its consumer");
+  assert.ok(pullMap.p0.x < pullMap.aux.x && pullMap.aux.x < pullMap.img2.x);
+
+  // Cyclic graph fallback terminates cleanly with finite coordinates
+  const cyclicLaid = autoLayoutWorkflowNodes(
+    [
+      { id: "c1", type: "prompt", position: { x: 0, y: 0 }, data: { config: {} } },
+      { id: "c2", type: "prompt", position: { x: 0, y: 0 }, data: { config: {} } },
+    ],
+    [
+      { id: "ec1", source: "c1", sourceHandle: "out", target: "c2", targetHandle: "in" },
+      { id: "ec2", source: "c2", sourceHandle: "out", target: "c1", targetHandle: "in" },
+    ]
+  );
+  assert.equal(cyclicLaid.length, 2);
+  for (const n of cyclicLaid) {
+    assert.ok(Number.isFinite(n.position.x) && Number.isFinite(n.position.y));
+  }
+});
+
+test("patchWorkflow cleans stale video_concat slots and importWorkflow enforces node/edge caps and audio path sanitization", (t) => {
+  const dir = makeTempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const wfStore = new FlowWorkflowStore(dir);
+  const vcWf = wfStore.saveWorkflow({
+    name: "Concat Slots Shrink",
+    nodes: [
+      { id: "v1", type: "video_input", position: { x: 60, y: 80 }, data: { config: { videoPath: "" } } },
+      { id: "v2", type: "video_input", position: { x: 60, y: 360 }, data: { config: { videoPath: "" } } },
+      { id: "v3", type: "video_input", position: { x: 60, y: 640 }, data: { config: { videoPath: "" } } },
+      { id: "cat", type: "video_concat", position: { x: 480, y: 360 }, data: { config: { slots: ["clip_1", "clip_2", "clip_3"] } } },
+    ],
+    edges: [
+      { id: "e_c1", source: "v1", sourceHandle: "video", target: "cat", targetHandle: "clip_1" },
+      { id: "e_c2", source: "v2", sourceHandle: "video", target: "cat", targetHandle: "clip_2" },
+      { id: "e_c3", source: "v3", sourceHandle: "video", target: "cat", targetHandle: "clip_3" },
+    ],
+  });
+
+  const { workflow: shrunk, summary: shrunkSum } = wfStore.patchWorkflow({
+    id: vcWf.id,
+    updateNodes: [{ id: "cat", configPatch: { slots: ["clip_1", "clip_2"] } }],
+  });
+  assert.ok(shrunkSum.removedEdgeIds.includes("e_c3"));
+  assert.equal(shrunk.edges.some((e) => e.id === "e_c3"), false);
+  assert.equal(shrunk.edges.length, 2);
+
+  // Import sanitization for video_concat.bgmPath & tts_lipsync.refAudioPath
+  const audioDirty = {
+    format: "google-flow-workflow",
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    workflow: {
+      name: "Audio Sanitization",
+      description: "",
+      nodes: [
+        {
+          id: "cat1",
+          type: "video_concat",
+          position: { x: 0, y: 0 },
+          data: { config: { slots: ["clip_1", "clip_2"], bgmPath: "C:\\Users\\alice\\music\\track.mp3" } },
+        },
+        {
+          id: "tts1",
+          type: "tts_lipsync",
+          position: { x: 360, y: 0 },
+          data: { config: { refAudioPath: "/home/alice/voice/sample.wav" } },
+        },
+      ],
+      edges: [],
+    },
+  };
+  const importedAudio = wfStore.importWorkflow(JSON.stringify(audioDirty));
+  const impCat = importedAudio.nodes.find((n) => n.id === "cat1");
+  const impTts = importedAudio.nodes.find((n) => n.id === "tts1");
+  assert.equal(impCat.data.config.bgmPath, "");
+  assert.equal(impCat.data.config.bgmPlaceholderFilename, "track.mp3");
+  assert.equal(impTts.data.config.refAudioPath, "");
+  assert.equal(impTts.data.config.refAudioPlaceholderFilename, "sample.wav");
+
+  // Import rejects > 100 nodes
+  const tooManyNodes = {
+    format: "google-flow-workflow",
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    workflow: {
+      name: "Too Many Nodes",
+      description: "",
+      nodes: Array.from({ length: 101 }, (_, i) => ({
+        id: `n_${i}`,
+        type: "prompt",
+        position: { x: i * 10, y: 0 },
+        data: { config: { text: "x" } },
+      })),
+      edges: [],
+    },
+  };
+  assert.throws(
+    () => wfStore.importWorkflow(JSON.stringify(tooManyNodes)),
+    (err) => err instanceof FlowStoreError && err.code === "INVALID_ARGUMENT"
+  );
+
+  // Import rejects > 200 edges
+  const tooManyEdges = {
+    format: "google-flow-workflow",
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    workflow: {
+      name: "Too Many Edges",
+      description: "",
+      nodes: [
+        { id: "m1", type: "media", position: { x: 0, y: 0 }, data: { config: { mediaPaths: [], mode: "single" } } },
+        { id: "o1", type: "output", position: { x: 300, y: 0 }, data: { config: { label: "Out" } } },
+      ],
+      edges: Array.from({ length: 201 }, (_, i) => ({
+        id: `e_${i}`,
+        source: "m1",
+        sourceHandle: "images",
+        target: "o1",
+        targetHandle: "media",
+      })),
+    },
+  };
+  assert.throws(
+    () => wfStore.importWorkflow(JSON.stringify(tooManyEdges)),
+    (err) => err instanceof FlowStoreError && err.code === "INVALID_ARGUMENT"
+  );
 });

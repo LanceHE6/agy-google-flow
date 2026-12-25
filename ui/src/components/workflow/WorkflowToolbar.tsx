@@ -1,5 +1,6 @@
 import * as React from "react";
 import {
+  AlertTriangle,
   Activity,
   AudioLines,
   Braces,
@@ -18,10 +19,13 @@ import {
   FolderOpen,
   Images,
   Layers,
+  LayoutGrid,
+  Link2,
   ListVideo,
   Loader2,
   Map as MapIcon,
   Maximize2,
+  MessageSquare,
   Mic,
   MonitorPlay,
   Music,
@@ -33,6 +37,7 @@ import {
   RotateCcw,
   Save,
   Scissors,
+  Send,
   Sparkles,
   Square,
   Trash2,
@@ -40,6 +45,7 @@ import {
   Undo2,
   Upload,
   UserCheck,
+  X,
   XCircle,
 } from "lucide-react";
 import { cn } from "../../lib/cn";
@@ -79,9 +85,19 @@ export interface WorkflowToolbarProps {
   onResumeRun: () => void;
   onUndo: () => void;
   onRedo: () => void;
+  onAutoLayout: () => void;
   onFitView: () => void;
   onFocusNode?: (nodeId: string) => void;
   onToggleMinimap: () => void;
+  selectedNodeCount?: number;
+  canUpdateModelContext?: boolean;
+  canSendMessage?: boolean;
+  contextSyncedToAi?: boolean;
+  onToggleSyncContext?: () => void;
+  onAskAi?: (instruction: string) => Promise<boolean> | boolean;
+  hasExternalUpdate?: boolean;
+  onLoadExternalUpdate?: () => void;
+  onDismissExternalUpdate?: () => void;
   remoteWorkerConfigured?: boolean;
   remoteLedger?: RemoteLedgerState | null;
   remoteHealth?: RemoteHealthSnapshot | null;
@@ -211,9 +227,19 @@ export const WorkflowToolbar: React.FC<WorkflowToolbarProps> = ({
   onResumeRun,
   onUndo,
   onRedo,
+  onAutoLayout,
   onFitView,
   onFocusNode,
   onToggleMinimap,
+  selectedNodeCount = 0,
+  canUpdateModelContext = false,
+  canSendMessage = false,
+  contextSyncedToAi = false,
+  onToggleSyncContext,
+  onAskAi,
+  hasExternalUpdate = false,
+  onLoadExternalUpdate,
+  onDismissExternalUpdate,
   remoteWorkerConfigured = false,
   remoteLedger,
   remoteHealth,
@@ -225,14 +251,85 @@ export const WorkflowToolbar: React.FC<WorkflowToolbarProps> = ({
   const [progressExpanded, setProgressExpanded] = React.useState(false);
   const [editingName, setEditingName] = React.useState(false);
   const [switcherOpen, setSwitcherOpen] = React.useState(false);
+  const [askAiOpen, setAskAiOpen] = React.useState(false);
+  const [askAiText, setAskAiText] = React.useState("");
+  const [busyAskAi, setBusyAskAi] = React.useState(false);
+  const [askAiOffsetX, setAskAiOffsetX] = React.useState(0);
   const paletteWrapRef = React.useRef<HTMLDivElement | null>(null);
   const nameInputRef = React.useRef<HTMLInputElement | null>(null);
   const switcherRef = React.useRef<HTMLDivElement | null>(null);
+  const askAiWrapRef = React.useRef<HTMLDivElement | null>(null);
+  const askAiBtnRef = React.useRef<HTMLButtonElement | null>(null);
+  const askAiInputRef = React.useRef<HTMLInputElement | null>(null);
 
   React.useEffect(() => {
     setEditingName(false);
     setSwitcherOpen(false);
+    setAskAiOpen(false);
   }, [activeWorkflow.id]);
+
+  React.useEffect(() => {
+    if (!askAiOpen) {
+      setAskAiOffsetX(0);
+      return;
+    }
+    askAiInputRef.current?.focus();
+    const updatePopoverPosition = () => {
+      const wrap = askAiWrapRef.current;
+      if (!wrap || typeof window === "undefined") return;
+      const rect = wrap.getBoundingClientRect();
+      const popWidth = Math.min(300, Math.max(200, window.innerWidth - 24));
+      const overflowRight = rect.left + popWidth - (window.innerWidth - 12);
+      if (overflowRight > 0) {
+        const minShift = -(rect.left - 12);
+        setAskAiOffsetX(Math.round(Math.max(minShift, -overflowRight)));
+      } else {
+        setAskAiOffsetX(0);
+      }
+    };
+    updatePopoverPosition();
+    window.addEventListener("resize", updatePopoverPosition);
+    return () => window.removeEventListener("resize", updatePopoverPosition);
+  }, [askAiOpen, selectedNodeCount, contextSyncedToAi]);
+
+  React.useEffect(() => {
+    if (!askAiOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (askAiWrapRef.current && !askAiWrapRef.current.contains(e.target as Node)) {
+        setAskAiOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !e.isComposing && e.keyCode !== 229) {
+        e.preventDefault();
+        e.stopPropagation();
+        setAskAiOpen(false);
+        askAiBtnRef.current?.focus();
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [askAiOpen]);
+
+  const handleSubmitAskAi = React.useCallback(async () => {
+    const clean = askAiText.trim();
+    if (!clean || !onAskAi || busyAskAi) return;
+    setBusyAskAi(true);
+    try {
+      const ok = await onAskAi(clean);
+      if (ok) {
+        setAskAiText("");
+        setAskAiOpen(false);
+        askAiBtnRef.current?.focus();
+      }
+    } finally {
+      setBusyAskAi(false);
+    }
+  }, [askAiText, busyAskAi, onAskAi]);
 
   React.useEffect(() => {
     if (editingName) {
@@ -694,6 +791,97 @@ export const WorkflowToolbar: React.FC<WorkflowToolbarProps> = ({
               </div>
             ) : null}
           </div>
+
+          {canUpdateModelContext && onToggleSyncContext ? (
+            <button
+              type="button"
+              className={cn("btn btn-xs", contextSyncedToAi && "btn-tinted active-toggle")}
+              id="btn-wf-sync-context"
+              aria-pressed={contextSyncedToAi}
+              title={
+                contextSyncedToAi
+                  ? t("wfSyncContextClearTitle")
+                  : t("wfSyncContextToAi")
+              }
+              onClick={onToggleSyncContext}
+            >
+              <Link2 size={12} strokeWidth={1.9} aria-hidden="true" />
+              <span>
+                {contextSyncedToAi
+                  ? selectedNodeCount > 0
+                    ? t("wfSyncContextSelected", { n: selectedNodeCount })
+                    : t("wfSyncContextActive")
+                  : t("wfSyncContextToAi")}
+              </span>
+              {contextSyncedToAi ? (
+                <X size={11} strokeWidth={2.2} aria-hidden="true" />
+              ) : null}
+            </button>
+          ) : null}
+
+          {canSendMessage && onAskAi ? (
+            <div className="wf-ai-popover-wrap" ref={askAiWrapRef}>
+              <button
+                ref={askAiBtnRef}
+                type="button"
+                className={cn("btn btn-xs", askAiOpen && "active-toggle")}
+                id="btn-wf-ask-ai"
+                aria-expanded={askAiOpen}
+                aria-haspopup="dialog"
+                onClick={() => setAskAiOpen((v) => !v)}
+              >
+                <MessageSquare size={12} strokeWidth={1.9} aria-hidden="true" />
+                <span>{t("wfAskAiBtn")}</span>
+              </button>
+              {askAiOpen ? (
+                <div
+                  className="wf-ai-popover"
+                  id="wf-ask-ai-popover"
+                  role="dialog"
+                  aria-label={t("wfAskAiBtn")}
+                  style={askAiOffsetX !== 0 ? { left: `${askAiOffsetX}px` } : undefined}
+                >
+                  <div className="wf-ai-popover-hint">
+                    {selectedNodeCount > 0
+                      ? t("wfAskAiSelectedHint", { n: selectedNodeCount })
+                      : t("wfAskAiCanvasHint")}
+                  </div>
+                  <div className="wf-ai-popover-row">
+                    <input
+                      ref={askAiInputRef}
+                      id="wf-ask-ai-input"
+                      type="text"
+                      className="wf-ai-popover-input"
+                      value={askAiText}
+                      placeholder={t("wfAskAiPlaceholder")}
+                      aria-label={t("wfAskAiPlaceholder")}
+                      disabled={busyAskAi}
+                      onChange={(e) => setAskAiText(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.nativeEvent.isComposing || e.keyCode === 229) {
+                          return;
+                        }
+                        if (e.key === "Enter" && !e.shiftKey) {
+                          e.preventDefault();
+                          handleSubmitAskAi();
+                        }
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-primary"
+                      id="btn-wf-ask-ai-send"
+                      disabled={busyAskAi || !askAiText.trim()}
+                      onClick={handleSubmitAskAi}
+                    >
+                      <Send size={11} strokeWidth={2} aria-hidden="true" />
+                      <span>{t("wfAskAiSend")}</span>
+                    </button>
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
         </div>
 
         <div className="wf-toolbar-group wf-toolbar-right">
@@ -795,6 +983,17 @@ export const WorkflowToolbar: React.FC<WorkflowToolbarProps> = ({
             onClick={onRedo}
           >
             <Redo2 size={12} strokeWidth={1.85} aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            className="btn btn-xs"
+            id="btn-wf-auto-layout"
+            disabled={isPreset || (activeWorkflow.nodes?.length || 0) < 2}
+            title={t("wfAutoLayout")}
+            aria-label={t("wfAutoLayout")}
+            onClick={onAutoLayout}
+          >
+            <LayoutGrid size={12} strokeWidth={1.85} aria-hidden="true" />
           </button>
           <button
             type="button"
@@ -943,6 +1142,33 @@ export const WorkflowToolbar: React.FC<WorkflowToolbarProps> = ({
               })}
             </div>
           )}
+        </div>
+      ) : null}
+
+      {hasExternalUpdate && onLoadExternalUpdate && onDismissExternalUpdate ? (
+        <div className="wf-conflict-bar" id="wf-external-update-banner" role="status">
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+            <AlertTriangle size={13} strokeWidth={2} aria-hidden="true" />
+            <span>{t("wfExternalUpdateBanner")}</span>
+          </span>
+          <span className="wf-conflict-bar-actions">
+            <button
+              type="button"
+              className="btn btn-xs btn-primary"
+              id="btn-wf-load-external"
+              onClick={onLoadExternalUpdate}
+            >
+              {t("wfExternalUpdateLoad")}
+            </button>
+            <button
+              type="button"
+              className="btn btn-xs"
+              id="btn-wf-keep-draft"
+              onClick={onDismissExternalUpdate}
+            >
+              {t("wfExternalUpdateKeep")}
+            </button>
+          </span>
         </div>
       ) : null}
 

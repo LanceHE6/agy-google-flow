@@ -1735,13 +1735,13 @@ server.registerTool(
   })
 );
 
-// 29. Save or duplicate a user workflow (validates Zod + DAG)
+// 29. Save or duplicate a user workflow (validates Zod + DAG, optional autoLayout)
 server.registerTool(
   "flow_save_workflow",
   {
     title: "Save Google Flow workflow",
     description:
-      "Create, update, or duplicate a creative node workflow after validating node schemas, port compatibility, and DAG acyclicity. Built-in presets are read-only and must be duplicated.",
+      "Create, update, or duplicate a creative node workflow after validating node schemas, port compatibility, and DAG acyclicity. Built-in presets are read-only and must be duplicated. Omit node positions or set autoLayout=true to arrange nodes automatically without overlap.",
     inputSchema: {
       id: z.string().optional().describe("Existing user workflow ID to update (omit to create new)"),
       name: z.string().optional().describe("Workflow name (1-120 chars; optional when duplicateFromId is set)"),
@@ -1752,6 +1752,10 @@ server.registerTool(
         .string()
         .optional()
         .describe("Optional source workflow/preset ID to duplicate"),
+      autoLayout: z
+        .boolean()
+        .optional()
+        .describe("When true, automatically computes clean layered DAG positions for all nodes"),
     },
   },
   wrapTool(async (args) => {
@@ -1766,6 +1770,122 @@ server.registerTool(
       structuredContent: {
         ok: true,
         workflow,
+      },
+    };
+  })
+);
+
+// 29b. Atomically patch nodes/edges/config of a workflow without resending the full graph
+server.registerTool(
+  "flow_patch_workflow",
+  {
+    title: "Patch Google Flow workflow",
+    description:
+      "Atomically update, add, or remove specific nodes and edges in an existing workflow (or auto-duplicate a read-only preset with autoDuplicate=true) without resending the entire graph. Validates Zod schemas, port compatibility, and DAG acyclicity before persisting; new nodes without positions are auto-placed cleanly, and autoLayout=true re-layouts the whole graph. Tip: when addEdges references a node added in the same call, pass an explicit id on that addNodes item; replaceExisting=true clears pre-existing edge(s) on target+targetHandle before adding this batch.",
+    inputSchema: {
+      id: z.string().min(1).describe("Target workflow (or preset when autoDuplicate=true) ID"),
+      autoDuplicate: z
+        .boolean()
+        .optional()
+        .describe("When true and id is a read-only preset, clones it to a new user workflow before applying patch"),
+      name: z.string().optional().describe("Optional new workflow name"),
+      description: z.string().optional().describe("Optional new workflow description"),
+      updateNodes: z
+        .array(
+          z.object({
+            id: z.string().min(1),
+            label: z.string().optional(),
+            position: z
+              .object({
+                x: z.number().finite(),
+                y: z.number().finite(),
+              })
+              .optional(),
+            configPatch: z
+              .record(z.unknown())
+              .optional()
+              .describe("Shallow-merged into existing node.data.config"),
+            configReplace: z
+              .record(z.unknown())
+              .optional()
+              .describe("Replaces node.data.config completely"),
+          })
+        )
+        .optional()
+        .describe("Existing nodes to patch"),
+      addNodes: z
+        .array(
+          z.object({
+            id: z.string().optional().describe("Optional node ID (auto-generated if omitted)"),
+            type: z.string().min(1),
+            label: z.string().optional(),
+            position: z
+              .object({
+                x: z.number().finite(),
+                y: z.number().finite(),
+              })
+              .optional()
+              .describe("Optional canvas coordinates (auto-placed if omitted)"),
+            config: z.record(z.unknown()).optional(),
+            data: z.record(z.unknown()).optional(),
+          })
+        )
+        .optional()
+        .describe("New nodes to add"),
+      removeNodeIds: z
+        .array(z.string().min(1))
+        .optional()
+        .describe("Node IDs to delete (incident edges are cascade-removed)"),
+      addEdges: z
+        .array(
+          z.object({
+            id: z.string().optional().describe("Optional edge ID (auto-generated if omitted)"),
+            source: z.string().min(1),
+            sourceHandle: z.string().min(1),
+            target: z.string().min(1),
+            targetHandle: z.string().min(1),
+            replaceExisting: z
+              .boolean()
+              .optional()
+              .describe("When true, removes existing edge(s) connected to the same target+targetHandle before adding"),
+          })
+        )
+        .optional()
+        .describe("New edges to add"),
+      removeEdgeIds: z
+        .array(z.string().min(1))
+        .optional()
+        .describe("Edge IDs to remove"),
+      autoLayout: z
+        .boolean()
+        .optional()
+        .describe("When true, automatically re-layouts all nodes using layered DAG ranking"),
+    },
+  },
+  wrapTool(async (args) => {
+    const { workflow, summary } = workflowStore.patchWorkflow(args);
+    const parts = [];
+    if (summary.autoDuplicatedFrom) parts.push(`已从预设 ${summary.autoDuplicatedFrom} 复制`);
+    if (summary.updatedNodeIds.length) parts.push(`更新节点 ${summary.updatedNodeIds.join(", ")}`);
+    if (summary.addedNodeIds.length) parts.push(`新增节点 ${summary.addedNodeIds.join(", ")}`);
+    if (summary.removedNodeIds.length) parts.push(`删除节点 ${summary.removedNodeIds.join(", ")}`);
+    if (summary.addedEdgeIds.length) parts.push(`新增连线 ${summary.addedEdgeIds.length} 条`);
+    if (summary.removedEdgeIds.length) parts.push(`移除连线 ${summary.removedEdgeIds.length} 条`);
+    if (summary.autoLayoutApplied) parts.push("已自动排版");
+    const summaryText = summary.noOp
+      ? `工作流 ${workflow.name}（${workflow.id}）无实质变更，未写入磁盘（当前共 ${workflow.nodes.length} 节点、${workflow.edges.length} 连线）。`
+      : `已增量更新工作流 ${workflow.name}（${workflow.id}）：${parts.join("；") || "元数据已更新"}（当前共 ${workflow.nodes.length} 节点、${workflow.edges.length} 连线）。`;
+    return {
+      content: [
+        {
+          type: "text",
+          text: summaryText,
+        },
+      ],
+      structuredContent: {
+        ok: true,
+        workflow,
+        summary,
       },
     };
   })
@@ -1916,43 +2036,46 @@ server.registerTool(
   })
 );
 
-// 35. App-only: export sanitized workflow JSON
+// 35. Export sanitized workflow JSON (shared by model and app)
 server.registerTool(
   "export_workflow",
   {
     title: "Export sanitized workflow JSON",
     description:
-      "App-only tool to export a workflow definition as a sanitized google-flow-workflow JSON envelope.",
+      "Export a workflow definition as a sanitized google-flow-workflow JSON envelope (strips local absolute paths and secrets).",
     inputSchema: {
       id: z.string().min(1),
     },
-    _meta: { ui: { visibility: ["app"] } },
   },
   wrapTool(async ({ id }) => {
     const exported = workflowStore.exportWorkflow(id);
+    const jsonText = JSON.stringify(exported, null, 2);
+    const jsonByteLength = Buffer.byteLength(jsonText, "utf8");
+    const contentText =
+      jsonByteLength <= 128 * 1024
+        ? `已导出脱敏工作流「${exported.workflow.name}」（${exported.workflow.nodes.length} 个节点、${exported.workflow.edges.length} 条连线）：\n\`\`\`json\n${jsonText}\n\`\`\``
+        : `已导出脱敏工作流「${exported.workflow.name}」（${exported.workflow.nodes.length} 个节点、${exported.workflow.edges.length} 条连线，JSON 体积 ${Math.round(jsonByteLength / 1024)} KB 过大已省略正文，请从 structuredContent.jsonText 读取）。`;
     return {
-      content: [{ type: "text", text: `已导出工作流 ${exported.workflow.name}` }],
+      content: [{ type: "text", text: contentText }],
       structuredContent: {
         ok: true,
         ...exported,
-        exported,
-        jsonText: JSON.stringify(exported, null, 2),
+        jsonText,
       },
     };
   })
 );
 
-// 36. App-only: import and validate workflow JSON
+// 36. Import and validate workflow JSON (shared by model and app)
 server.registerTool(
   "import_workflow",
   {
     title: "Import workflow JSON",
     description:
-      "App-only tool to validate and import a google-flow-workflow JSON string into user workflows.",
+      "Validate and import a google-flow-workflow JSON string (<= 512 KiB, <= 100 nodes) into saved user workflows. Local file paths are defensively sanitized to placeholders.",
     inputSchema: {
       jsonText: z.string().min(1),
     },
-    _meta: { ui: { visibility: ["app"] } },
   },
   wrapTool(async ({ jsonText }) => {
     const workflow = workflowStore.importWorkflow(jsonText);
@@ -1966,25 +2089,75 @@ server.registerTool(
   })
 );
 
-// 37. App-only: list recent workflow runs
+// 37. List recent workflow runs (shared by model and app)
 server.registerTool(
   "list_workflow_runs",
   {
     title: "List recent workflow runs",
-    description: "App-only tool to list recent workflow execution runs for canvas status sync.",
+    description:
+      "List recent workflow execution runs (optionally filtered by workflowId) so both the model and Studio UI can look up historical runIds, statuses, waiting nodes, and resume or inspect runs. Defaults to limit=10 with compact node summaries; call flow_get_workflow_run({ runId }) or pass includeNodeStates=true for full per-node outputs.",
     inputSchema: {
-      workflowId: z.string().optional(),
-      limit: z.number().int().min(1).max(50).optional(),
+      workflowId: z.string().optional().describe("Optional workflow ID to filter runs"),
+      limit: z
+        .number()
+        .int()
+        .min(1)
+        .max(50)
+        .optional()
+        .describe("Maximum number of runs to return (1-50, default 10)"),
+      includeNodeStates: z
+        .boolean()
+        .optional()
+        .describe("Include full nodeStates payloads (defaults to true when limit=1, false otherwise to keep responses compact)"),
     },
-    _meta: { ui: { visibility: ["app"] } },
   },
-  wrapTool(async ({ workflowId, limit } = {}) => {
-    const runs = workflowStore.listRuns({ workflowId, limit });
+  wrapTool(async ({ workflowId, limit, includeNodeStates } = {}) => {
+    const effectiveLimit = limit !== undefined ? limit : 10;
+    const runs = workflowStore.listRuns({ workflowId, limit: effectiveLimit });
+    const wantNodeStates =
+      includeNodeStates !== undefined ? Boolean(includeNodeStates) : effectiveLimit === 1;
+    const responseRuns = wantNodeStates
+      ? runs
+      : runs.map((r) => {
+          const entries = Object.entries(r.nodeStates || {});
+          const completedNodes = entries.filter(
+            ([, ns]) => ns?.status === "completed" || ns?.status === "skipped"
+          ).length;
+          return {
+            id: r.id,
+            workflowId: r.workflowId,
+            workflowName: r.workflowName,
+            projectId: r.projectId,
+            granularity: r.granularity,
+            startNodeId: r.startNodeId,
+            force: r.force,
+            status: r.status,
+            waitingNodeId: r.waitingNodeId,
+            error: r.error,
+            errorCode: r.errorCode,
+            nodeCount: entries.length,
+            completedNodes,
+            createdAt: r.createdAt,
+            updatedAt: r.updatedAt,
+          };
+        });
+    const shown = runs.slice(0, 15);
+    const summaryText =
+      runs.length === 0
+        ? "暂无工作流运行记录。"
+        : [
+            `共 ${runs.length} 条运行记录${runs.length > shown.length ? `（以下展示最新 ${shown.length} 条，其余 ${runs.length - shown.length} 条已省略）` : ""}：`,
+            ...shown.map((r) => {
+              const waitPart = r.waitingNodeId ? `，等待节点=${r.waitingNodeId}` : "";
+              const errPart = r.error ? `，错误=${String(r.error).slice(0, 80)}` : "";
+              return `- ${r.id} | ${r.workflowName || r.workflowId} (${r.workflowId}) | status=${r.status}${waitPart}${errPart} | ${r.updatedAt}`;
+            }),
+          ].join("\n");
     return {
-      content: [{ type: "text", text: `共 ${runs.length} 条运行记录` }],
+      content: [{ type: "text", text: summaryText }],
       structuredContent: {
         ok: true,
-        runs,
+        runs: responseRuns,
       },
     };
   })

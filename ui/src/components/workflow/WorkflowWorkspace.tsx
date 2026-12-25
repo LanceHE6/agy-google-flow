@@ -30,6 +30,7 @@ import type {
   WorkflowRuntimeContextValue,
 } from "../../lib/workflow-types";
 import {
+  autoLayoutWorkflowNodes,
   createWorkflowNode,
   fromReactFlowEdges,
   fromReactFlowNodes,
@@ -122,6 +123,17 @@ export interface WorkflowWorkspaceProps {
   onOpenLightbox: (filePath: string, jobId?: string) => void;
   onSaveMediaCopy: (filePath: string) => void;
   onEnsurePreview: (filePath: string, isVideo?: boolean) => void;
+  onAutoLayoutApplied?: () => void;
+  onSelectionChange?: (selectedNodeIds: string[], fromUserAction: boolean) => void;
+  selectedNodeCount?: number;
+  canUpdateModelContext?: boolean;
+  canSendMessage?: boolean;
+  contextSyncedToAi?: boolean;
+  onToggleSyncContext?: () => void;
+  onAskAi?: (instruction: string) => Promise<boolean> | boolean;
+  hasExternalUpdate?: boolean;
+  onLoadExternalUpdate?: () => void;
+  onDismissExternalUpdate?: () => void;
   remoteWorkerConfigured?: boolean;
   remoteLedger?: RemoteLedgerState | null;
   remoteHealth?: RemoteHealthSnapshot | null;
@@ -163,6 +175,17 @@ const WorkflowWorkspaceInner: React.FC<WorkflowWorkspaceProps> = ({
   onOpenLightbox,
   onSaveMediaCopy,
   onEnsurePreview,
+  onAutoLayoutApplied,
+  onSelectionChange,
+  selectedNodeCount = 0,
+  canUpdateModelContext = false,
+  canSendMessage = false,
+  contextSyncedToAi = false,
+  onToggleSyncContext,
+  onAskAi,
+  hasExternalUpdate = false,
+  onLoadExternalUpdate,
+  onDismissExternalUpdate,
   remoteWorkerConfigured,
   remoteLedger,
   remoteHealth,
@@ -174,6 +197,20 @@ const WorkflowWorkspaceInner: React.FC<WorkflowWorkspaceProps> = ({
   const [showMinimap, setShowMinimap] = React.useState(true);
   const [undoStack, setUndoStack] = React.useState<WorkflowGraphSnapshot[]>([]);
   const [redoStack, setRedoStack] = React.useState<WorkflowGraphSnapshot[]>([]);
+  const undoStackRef = React.useRef<WorkflowGraphSnapshot[]>(undoStack);
+  undoStackRef.current = undoStack;
+  const redoStackRef = React.useRef<WorkflowGraphSnapshot[]>(redoStack);
+  redoStackRef.current = redoStack;
+  const autoLayoutTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  React.useEffect(() => {
+    return () => {
+      if (autoLayoutTimerRef.current) {
+        clearTimeout(autoLayoutTimerRef.current);
+        autoLayoutTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const scopedActiveRun = React.useMemo(() => {
     if (!activeRun) return null;
@@ -217,13 +254,20 @@ const WorkflowWorkspaceInner: React.FC<WorkflowWorkspaceProps> = ({
   const activeWorkflowRef = React.useRef(activeWorkflow);
   activeWorkflowRef.current = activeWorkflow;
   const dragSnapshotRef = React.useRef<WorkflowGraphSnapshot | null>(null);
+  const lastSelectionKeyRef = React.useRef("");
 
   // Sync external workflow load/reset cleanly
   React.useEffect(() => {
     setRfNodes(toReactFlowNodes(activeWorkflow.nodes));
     setRfEdges(toReactFlowEdges(activeWorkflow.edges, activeWorkflow.nodes, runningNodeIds));
+    undoStackRef.current = [];
+    redoStackRef.current = [];
     setUndoStack([]);
     setRedoStack([]);
+    if (lastSelectionKeyRef.current !== "") {
+      lastSelectionKeyRef.current = "";
+      onSelectionChange?.([], false);
+    }
     const timer = setTimeout(() => {
       try {
         reactFlow.fitView({ padding: 0.16, duration: 180 });
@@ -257,7 +301,10 @@ const WorkflowWorkspaceInner: React.FC<WorkflowWorkspaceProps> = ({
   }, [runningNodeIds]);
 
   const pushUndoSnapshot = React.useCallback((snap: WorkflowGraphSnapshot) => {
-    setUndoStack((prev) => [...prev.slice(-(MAX_UNDO_HISTORY - 1)), structuredClone(snap)]);
+    const nextUndo = [...undoStackRef.current.slice(-(MAX_UNDO_HISTORY - 1)), structuredClone(snap)];
+    undoStackRef.current = nextUndo;
+    redoStackRef.current = [];
+    setUndoStack(nextUndo);
     setRedoStack([]);
   }, []);
 
@@ -266,56 +313,98 @@ const WorkflowWorkspaceInner: React.FC<WorkflowWorkspaceProps> = ({
       if (recordSnap) {
         pushUndoSnapshot(recordSnap);
       }
-      setRfNodes((prevRf) => {
-        const selectedIds = new Set(prevRf.filter((n) => n.selected).map((n) => n.id));
-        return toReactFlowNodes(nextNodes).map((n) =>
-          selectedIds.has(n.id) ? { ...n, selected: true } : n
-        );
+      const prevById = new Map(rfNodesRef.current.map((n) => [n.id, n]));
+      const nextRf = toReactFlowNodes(nextNodes).map((n) => {
+        const prev = prevById.get(n.id);
+        if (!prev) return n;
+        return {
+          ...n,
+          ...(prev.selected ? { selected: true } : {}),
+          ...(prev.measured ? { measured: prev.measured } : {}),
+        };
       });
-      setRfEdges(toReactFlowEdges(nextEdges, nextNodes, runningNodeIds));
+      const nextRfEdgesVal = toReactFlowEdges(nextEdges, nextNodes, runningNodeIds);
+      rfNodesRef.current = nextRf;
+      rfEdgesRef.current = nextRfEdgesVal;
+      setRfNodes(nextRf);
+      setRfEdges(nextRfEdgesVal);
       onChangeGraph(nextNodes, nextEdges);
     },
     [onChangeGraph, pushUndoSnapshot, runningNodeIds]
   );
 
-  const handleUndo = React.useCallback(() => {
-    setUndoStack((prev) => {
-      if (prev.length === 0) return prev;
-      const target = prev[prev.length - 1];
-      const currentSnap: WorkflowGraphSnapshot = {
-        nodes: fromReactFlowNodes(rfNodesRef.current),
-        edges: fromReactFlowEdges(rfEdgesRef.current),
-      };
-      setRedoStack((r) => [...r, currentSnap]);
-      setRfNodes(toReactFlowNodes(target.nodes));
-      setRfEdges(toReactFlowEdges(target.edges, target.nodes, runningNodeIds));
+  const applyHistorySnapshot = React.useCallback(
+    (target: WorkflowGraphSnapshot) => {
+      const prevById = new Map(rfNodesRef.current.map((n) => [n.id, n]));
+      const nextRf = toReactFlowNodes(target.nodes).map((n) => {
+        const prev = prevById.get(n.id);
+        if (!prev) return n;
+        return {
+          ...n,
+          ...(prev.selected ? { selected: true } : {}),
+          ...(prev.measured ? { measured: prev.measured } : {}),
+        };
+      });
+      const nextRfEdgesVal = toReactFlowEdges(target.edges, target.nodes, runningNodeIds);
+      rfNodesRef.current = nextRf;
+      rfEdgesRef.current = nextRfEdgesVal;
+      setRfNodes(nextRf);
+      setRfEdges(nextRfEdgesVal);
       onChangeGraph(target.nodes, target.edges);
-      return prev.slice(0, -1);
-    });
-  }, [onChangeGraph, runningNodeIds]);
+
+      const survivingSelectedIds = nextRf.filter((n) => n.selected).map((n) => n.id);
+      const nextSelKey = survivingSelectedIds.join(",");
+      if (nextSelKey !== lastSelectionKeyRef.current) {
+        lastSelectionKeyRef.current = nextSelKey;
+        onSelectionChange?.(survivingSelectedIds, false);
+      }
+    },
+    [onChangeGraph, onSelectionChange, runningNodeIds]
+  );
+
+  const handleUndo = React.useCallback(() => {
+    const prevUndo = undoStackRef.current;
+    if (prevUndo.length === 0) return;
+    const target = prevUndo[prevUndo.length - 1];
+    const currentSnap: WorkflowGraphSnapshot = {
+      nodes: fromReactFlowNodes(rfNodesRef.current),
+      edges: fromReactFlowEdges(rfEdgesRef.current),
+    };
+    const nextUndo = prevUndo.slice(0, -1);
+    const nextRedo = [...redoStackRef.current, currentSnap];
+    undoStackRef.current = nextUndo;
+    redoStackRef.current = nextRedo;
+    setUndoStack(nextUndo);
+    setRedoStack(nextRedo);
+    applyHistorySnapshot(target);
+  }, [applyHistorySnapshot]);
 
   const handleRedo = React.useCallback(() => {
-    setRedoStack((prev) => {
-      if (prev.length === 0) return prev;
-      const target = prev[prev.length - 1];
-      const currentSnap: WorkflowGraphSnapshot = {
-        nodes: fromReactFlowNodes(rfNodesRef.current),
-        edges: fromReactFlowEdges(rfEdgesRef.current),
-      };
-      setUndoStack((u) => [...u.slice(-(MAX_UNDO_HISTORY - 1)), currentSnap]);
-      setRfNodes(toReactFlowNodes(target.nodes));
-      setRfEdges(toReactFlowEdges(target.edges, target.nodes, runningNodeIds));
-      onChangeGraph(target.nodes, target.edges);
-      return prev.slice(0, -1);
-    });
-  }, [onChangeGraph, runningNodeIds]);
+    const prevRedo = redoStackRef.current;
+    if (prevRedo.length === 0) return;
+    const target = prevRedo[prevRedo.length - 1];
+    const currentSnap: WorkflowGraphSnapshot = {
+      nodes: fromReactFlowNodes(rfNodesRef.current),
+      edges: fromReactFlowEdges(rfEdgesRef.current),
+    };
+    const nextRedo = prevRedo.slice(0, -1);
+    const nextUndo = [...undoStackRef.current.slice(-(MAX_UNDO_HISTORY - 1)), currentSnap];
+    redoStackRef.current = nextRedo;
+    undoStackRef.current = nextUndo;
+    setRedoStack(nextRedo);
+    setUndoStack(nextUndo);
+    applyHistorySnapshot(target);
+  }, [applyHistorySnapshot]);
 
   const handleNodesChange = React.useCallback(
     (changes: NodeChangeset<RfWorkflowNode>) => {
-      const nextRfNodes = changes.applyTo(rfNodesRef.current);
+      const prevRfNodes = rfNodesRef.current;
+      const nextRfNodes = changes.applyTo(prevRfNodes);
+      rfNodesRef.current = nextRfNodes;
       setRfNodes(nextRfNodes);
 
       const changeList = changes.toArray();
+      const hasSelect = changeList.some((c) => c.type === "select");
       const hasRemove = changeList.some((c) => c.type === "remove");
       const hasDragEnd = changeList.some(
         (c) => c.type === "position" && c.dragging === false
@@ -323,7 +412,7 @@ const WorkflowWorkspaceInner: React.FC<WorkflowWorkspaceProps> = ({
 
       if (hasRemove) {
         const snap: WorkflowGraphSnapshot = {
-          nodes: fromReactFlowNodes(rfNodesRef.current),
+          nodes: fromReactFlowNodes(prevRfNodes),
           edges: fromReactFlowEdges(rfEdgesRef.current),
         };
         const remainingIds = new Set(nextRfNodes.map((n) => n.id));
@@ -342,18 +431,29 @@ const WorkflowWorkspaceInner: React.FC<WorkflowWorkspaceProps> = ({
           fromReactFlowEdges(rfEdgesRef.current)
         );
       }
+
+      if (hasSelect || hasRemove) {
+        const nextSelectedIds = nextRfNodes.filter((n) => n.selected).map((n) => n.id);
+        const nextKey = nextSelectedIds.join(",");
+        if (nextKey !== lastSelectionKeyRef.current) {
+          lastSelectionKeyRef.current = nextKey;
+          onSelectionChange?.(nextSelectedIds, hasSelect);
+        }
+      }
     },
-    [commitGraph, onChangeGraph, pushUndoSnapshot]
+    [commitGraph, onChangeGraph, onSelectionChange, pushUndoSnapshot]
   );
 
   const handleEdgesChange = React.useCallback(
     (changes: EdgeChangeset<RfWorkflowEdge>) => {
-      const nextRfEdges = changes.applyTo(rfEdgesRef.current);
+      const prevRfEdges = rfEdgesRef.current;
+      const nextRfEdges = changes.applyTo(prevRfEdges);
+      rfEdgesRef.current = nextRfEdges;
       setRfEdges(nextRfEdges);
       if (changes.toArray().some((c) => c.type === "remove")) {
         const snap: WorkflowGraphSnapshot = {
           nodes: fromReactFlowNodes(rfNodesRef.current),
-          edges: fromReactFlowEdges(rfEdgesRef.current),
+          edges: fromReactFlowEdges(prevRfEdges),
         };
         pushUndoSnapshot(snap);
         onChangeGraph(
@@ -479,12 +579,48 @@ const WorkflowWorkspaceInner: React.FC<WorkflowWorkspaceProps> = ({
       const nodes = fromReactFlowNodes(rfNodesRef.current);
       const edges = fromReactFlowEdges(rfEdgesRef.current);
       const snap: WorkflowGraphSnapshot = { nodes, edges };
+      const nextSelectedIds = rfNodesRef.current
+        .filter((n) => n.selected && n.id !== nodeId)
+        .map((n) => n.id);
       const nextNodes = nodes.filter((n) => n.id !== nodeId);
       const nextEdges = edges.filter((e) => e.source !== nodeId && e.target !== nodeId);
       commitGraph(nextNodes, nextEdges, snap);
+      const nextSelKey = nextSelectedIds.join(",");
+      if (nextSelKey !== lastSelectionKeyRef.current) {
+        lastSelectionKeyRef.current = nextSelKey;
+        onSelectionChange?.(nextSelectedIds, false);
+      }
     },
-    [commitGraph]
+    [commitGraph, onSelectionChange]
   );
+
+  const handleAutoLayout = React.useCallback(() => {
+    const curRfNodes = rfNodesRef.current;
+    const nodes = fromReactFlowNodes(curRfNodes);
+    const edges = fromReactFlowEdges(rfEdgesRef.current);
+    if (nodes.length < 2) return;
+    const measuredSizes = new Map<string, { width: number; height: number }>();
+    for (const rn of curRfNodes) {
+      if (rn.measured?.width && rn.measured?.height) {
+        measuredSizes.set(rn.id, { width: rn.measured.width, height: rn.measured.height });
+      }
+    }
+    const snap: WorkflowGraphSnapshot = { nodes, edges };
+    const laidOutNodes = autoLayoutWorkflowNodes(nodes, edges, { measuredSizes });
+    commitGraph(laidOutNodes, edges, snap);
+    onAutoLayoutApplied?.();
+    if (autoLayoutTimerRef.current) {
+      clearTimeout(autoLayoutTimerRef.current);
+    }
+    autoLayoutTimerRef.current = setTimeout(() => {
+      autoLayoutTimerRef.current = null;
+      try {
+        reactFlow.fitView({ padding: 0.16, duration: 220 });
+      } catch {
+        // ignore if canvas not measured
+      }
+    }, 30);
+  }, [commitGraph, onAutoLayoutApplied, reactFlow]);
 
   const handleDuplicateNode = React.useCallback(
     (nodeId: string) => {
@@ -600,6 +736,7 @@ const WorkflowWorkspaceInner: React.FC<WorkflowWorkspaceProps> = ({
         onResumeRun={onResumeRun}
         onUndo={handleUndo}
         onRedo={handleRedo}
+        onAutoLayout={handleAutoLayout}
         onFitView={() => {
           try {
             reactFlow.fitView({ padding: 0.16, duration: 220 });
@@ -615,6 +752,15 @@ const WorkflowWorkspaceInner: React.FC<WorkflowWorkspaceProps> = ({
           }
         }}
         onToggleMinimap={() => setShowMinimap((v) => !v)}
+        selectedNodeCount={selectedNodeCount}
+        canUpdateModelContext={canUpdateModelContext}
+        canSendMessage={canSendMessage}
+        contextSyncedToAi={contextSyncedToAi}
+        onToggleSyncContext={onToggleSyncContext}
+        onAskAi={onAskAi}
+        hasExternalUpdate={hasExternalUpdate}
+        onLoadExternalUpdate={onLoadExternalUpdate}
+        onDismissExternalUpdate={onDismissExternalUpdate}
         remoteWorkerConfigured={remoteWorkerConfigured}
         remoteLedger={remoteLedger}
         remoteHealth={remoteHealth}

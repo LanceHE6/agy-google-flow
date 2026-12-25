@@ -12,8 +12,10 @@ import type {
   WorkflowNodeConfig,
   WorkflowNodeData,
   WorkflowNodeType,
+  WorkflowRun,
   WorkflowRuntimeContextValue,
 } from "./workflow-types";
+import type { ModelContextTextBlock } from "./mcp-client";
 
 export const PORT_COLORS: Record<HandlePortType, string> = {
   text: "#3b82f6",
@@ -663,6 +665,489 @@ export function sanitizeWorkflowFilename(name: string): string {
     .replace(/[\\/:*?"<>|]+/g, "-")
     .replace(/\s+/g, "_");
   return `${clean || "workflow"}.flow.json`;
+}
+
+const LAYOUT_DEFAULT_NODE_WIDTH = 288;
+const LAYOUT_ESTIMATED_HEIGHT: Record<WorkflowNodeType, number> = {
+  prompt: 190,
+  output: 210,
+  template: 245,
+  frame_extract: 245,
+  bgm_gen: 260,
+  sfx_gen: 255,
+  video_matting: 265,
+  media: 290,
+  video_input: 290,
+  picker: 300,
+  video_upscale: 300,
+  tts_lipsync: 310,
+  image_gen: 340,
+  video_gen: 350,
+  video_concat: 340,
+  motion_script: 350,
+  motion_transfer: 430,
+};
+
+export interface AutoLayoutOptions {
+  startX?: number;
+  startY?: number;
+  colGap?: number;
+  rowGap?: number;
+  measuredSizes?: Map<string, { width: number; height: number }>;
+}
+
+/**
+ * Pure, zero-dependency layered DAG auto-layout (WCC splitting + longest-path ranking + normalized barycenter ordering).
+ * Mirrors server/workflow-layout.mjs so backend and frontend produce identical layouts.
+ */
+export function autoLayoutWorkflowNodes(
+  nodes: ReadonlyArray<WorkflowNode>,
+  edges: ReadonlyArray<WorkflowEdge>,
+  options: AutoLayoutOptions = {}
+): WorkflowNode[] {
+  if (!Array.isArray(nodes) || nodes.length === 0) {
+    return [];
+  }
+  const {
+    startX = 60,
+    startY = 80,
+    colGap = 360,
+    rowGap = 48,
+    measuredSizes,
+  } = options;
+
+  const getSize = (node: WorkflowNode | undefined): { width: number; height: number } => {
+    const m = node ? measuredSizes?.get(node.id) : undefined;
+    const width = m && Number.isFinite(m.width) && m.width > 0 ? m.width : LAYOUT_DEFAULT_NODE_WIDTH;
+    const height =
+      m && Number.isFinite(m.height) && m.height > 0
+        ? m.height
+        : node
+          ? LAYOUT_ESTIMATED_HEIGHT[node.type] || 260
+          : 260;
+    return { width, height };
+  };
+
+  const nodeMap = new Map<string, WorkflowNode>();
+  const orderIndex = new Map<string, number>();
+  const undirected = new Map<string, string[]>();
+  nodes.forEach((n, idx) => {
+    nodeMap.set(n.id, n);
+    orderIndex.set(n.id, idx);
+    undirected.set(n.id, []);
+  });
+
+  const validEdges: WorkflowEdge[] = [];
+  for (const e of edges || []) {
+    if (!e || !nodeMap.has(e.source) || !nodeMap.has(e.target) || e.source === e.target) {
+      continue;
+    }
+    validEdges.push(e);
+    undirected.get(e.source)!.push(e.target);
+    undirected.get(e.target)!.push(e.source);
+  }
+
+  const layoutSingleComponent = (
+    compNodes: WorkflowNode[],
+    compEdges: WorkflowEdge[],
+    compStartY: number
+  ): { posMap: Map<string, { x: number; y: number }>; height: number } => {
+    const compNodeMap = new Map<string, WorkflowNode>(compNodes.map((n) => [n.id, n]));
+    const parents = new Map<string, string[]>();
+    const children = new Map<string, string[]>();
+    const inDegree = new Map<string, number>();
+    for (const n of compNodes) {
+      parents.set(n.id, []);
+      children.set(n.id, []);
+      inDegree.set(n.id, 0);
+    }
+
+    for (const e of compEdges) {
+      if (!compNodeMap.has(e.source) || !compNodeMap.has(e.target) || e.source === e.target) {
+        continue;
+      }
+      const ch = children.get(e.source)!;
+      if (!ch.includes(e.target)) {
+        ch.push(e.target);
+        parents.get(e.target)!.push(e.source);
+        inDegree.set(e.target, (inDegree.get(e.target) || 0) + 1);
+      }
+    }
+
+    const queue: string[] = [];
+    for (const n of compNodes) {
+      if ((inDegree.get(n.id) || 0) === 0) queue.push(n.id);
+    }
+    const topo: string[] = [];
+    const visited = new Set<string>();
+    while (queue.length > 0) {
+      const id = queue.shift()!;
+      if (visited.has(id)) continue;
+      visited.add(id);
+      topo.push(id);
+      for (const nextId of children.get(id) || []) {
+        const deg = (inDegree.get(nextId) || 0) - 1;
+        inDegree.set(nextId, deg);
+        if (deg <= 0 && !visited.has(nextId)) queue.push(nextId);
+      }
+    }
+    for (const n of compNodes) {
+      if (!visited.has(n.id)) topo.push(n.id);
+    }
+
+    const layerOf = new Map<string, number>();
+    for (const id of topo) {
+      const ps = parents.get(id) || [];
+      if (ps.length === 0) {
+        layerOf.set(id, 0);
+      } else {
+        let maxParent = 0;
+        for (const p of ps) {
+          const pl = layerOf.get(p) ?? 0;
+          if (pl > maxParent) maxParent = pl;
+        }
+        layerOf.set(id, maxParent + 1);
+      }
+    }
+
+    // Reverse-topological right-pull for auxiliary source branches
+    for (let i = topo.length - 1; i >= 0; i -= 1) {
+      const id = topo[i];
+      const cs = children.get(id) || [];
+      if (cs.length === 0) continue;
+      const ps = parents.get(id) || [];
+      let minChild = Infinity;
+      for (const c of cs) {
+        const cl = layerOf.get(c) ?? 1;
+        if (cl < minChild) minChild = cl;
+      }
+      if (Number.isFinite(minChild) && minChild > (layerOf.get(id) ?? 0) + 1) {
+        const targetLayer = minChild - 1;
+        if (ps.every((p) => (layerOf.get(p) ?? 0) < targetLayer)) {
+          layerOf.set(id, targetLayer);
+        }
+      }
+    }
+
+    const rawLayerNums = [...new Set(layerOf.values())].sort((a, b) => a - b);
+    const compactLayerIdx = new Map<number, number>(rawLayerNums.map((rawL, idx) => [rawL, idx]));
+    const layers: string[][] = Array.from({ length: rawLayerNums.length }, () => []);
+    for (const n of compNodes) {
+      const l = compactLayerIdx.get(layerOf.get(n.id) ?? 0) ?? 0;
+      layers[l].push(n.id);
+    }
+
+    for (const col of layers) {
+      col.sort((a, b) => {
+        const ya = Number(compNodeMap.get(a)?.position?.y ?? 0);
+        const yb = Number(compNodeMap.get(b)?.position?.y ?? 0);
+        if (ya !== yb) return ya - yb;
+        return (orderIndex.get(a) ?? 0) - (orderIndex.get(b) ?? 0);
+      });
+    }
+
+    const buildNormPos = () => {
+      const pos = new Map<string, number>();
+      const rawPos = new Map<string, number>();
+      for (const col of layers) {
+        const denom = Math.max(1, col.length - 1);
+        col.forEach((id, i) => {
+          pos.set(id, col.length === 1 ? 0.5 : i / denom);
+          rawPos.set(id, i);
+        });
+      }
+      return { pos, rawPos };
+    };
+
+    for (let pass = 0; pass < 2; pass += 1) {
+      for (let l = 1; l < layers.length; l += 1) {
+        const { pos, rawPos } = buildNormPos();
+        layers[l].sort((a, b) => {
+          const pa = parents.get(a) || [];
+          const pb = parents.get(b) || [];
+          const ba = pa.length > 0 ? pa.reduce((s, p) => s + (pos.get(p) ?? 0.5), 0) / pa.length : (pos.get(a) ?? 0.5);
+          const bb = pb.length > 0 ? pb.reduce((s, p) => s + (pos.get(p) ?? 0.5), 0) / pb.length : (pos.get(b) ?? 0.5);
+          if (Math.abs(ba - bb) > 1e-6) return ba - bb;
+          return (rawPos.get(a) ?? 0) - (rawPos.get(b) ?? 0);
+        });
+      }
+      for (let l = layers.length - 2; l >= 0; l -= 1) {
+        const { pos, rawPos } = buildNormPos();
+        layers[l].sort((a, b) => {
+          const ca = children.get(a) || [];
+          const cb = children.get(b) || [];
+          const ba = ca.length > 0 ? ca.reduce((s, c) => s + (pos.get(c) ?? 0.5), 0) / ca.length : (pos.get(a) ?? 0.5);
+          const bb = cb.length > 0 ? cb.reduce((s, c) => s + (pos.get(c) ?? 0.5), 0) / cb.length : (pos.get(b) ?? 0.5);
+          if (Math.abs(ba - bb) > 1e-6) return ba - bb;
+          return (rawPos.get(a) ?? 0) - (rawPos.get(b) ?? 0);
+        });
+      }
+    }
+
+    const colHeights = layers.map((col) => {
+      if (col.length === 0) return 0;
+      let total = 0;
+      col.forEach((id, i) => {
+        total += getSize(compNodeMap.get(id)).height;
+        if (i > 0) total += rowGap;
+      });
+      return total;
+    });
+    const maxColHeight = colHeights.reduce((m, h) => Math.max(m, h), 0);
+
+    const horizontalMargin = Math.max(72, colGap - LAYOUT_DEFAULT_NODE_WIDTH);
+    const colX: number[] = [];
+    let cursorX = startX;
+    for (let l = 0; l < layers.length; l += 1) {
+      colX.push(cursorX);
+      let colMaxW = LAYOUT_DEFAULT_NODE_WIDTH;
+      for (const id of layers[l]) {
+        const { width } = getSize(compNodeMap.get(id));
+        if (width > colMaxW) colMaxW = width;
+      }
+      cursorX += colMaxW + horizontalMargin;
+    }
+
+    const posMap = new Map<string, { x: number; y: number }>();
+    for (let l = 0; l < layers.length; l += 1) {
+      const col = layers[l];
+      if (col.length === 0) continue;
+      const offsetY = Math.max(0, Math.round((maxColHeight - colHeights[l]) / 2));
+      let cursorY = compStartY + offsetY;
+      for (const id of col) {
+        posMap.set(id, { x: Math.round(colX[l]), y: Math.round(cursorY) });
+        cursorY += getSize(compNodeMap.get(id)).height + rowGap;
+      }
+    }
+
+    return { posMap, height: maxColHeight };
+  };
+
+  // Split into Weakly Connected Components
+  const seen = new Set<string>();
+  const components: Array<{
+    compNodes: WorkflowNode[];
+    compEdges: WorkflowEdge[];
+    minY: number;
+    minIdx: number;
+  }> = [];
+  for (const n of nodes) {
+    if (seen.has(n.id)) continue;
+    const compIds = new Set<string>();
+    const bfs: string[] = [n.id];
+    seen.add(n.id);
+    while (bfs.length > 0) {
+      const cur = bfs.shift()!;
+      compIds.add(cur);
+      for (const nb of undirected.get(cur) || []) {
+        if (!seen.has(nb)) {
+          seen.add(nb);
+          bfs.push(nb);
+        }
+      }
+    }
+    const compNodes = nodes.filter((item) => compIds.has(item.id));
+    const compEdges = validEdges.filter((e) => compIds.has(e.source) && compIds.has(e.target));
+    const minY = Math.min(...compNodes.map((item) => Number(item?.position?.y ?? 0)));
+    const minIdx = Math.min(...compNodes.map((item) => orderIndex.get(item.id) ?? 0));
+    components.push({ compNodes, compEdges, minY, minIdx });
+  }
+
+  components.sort((a, b) => {
+    const aIso = a.compNodes.length === 1 ? 1 : 0;
+    const bIso = b.compNodes.length === 1 ? 1 : 0;
+    if (aIso !== bIso) return aIso - bIso;
+    if (a.minY !== b.minY) return a.minY - b.minY;
+    return a.minIdx - b.minIdx;
+  });
+
+  const nextPosMap = new Map<string, { x: number; y: number }>();
+  let curStartY = startY;
+  const compGap = Math.round(rowGap * 1.5);
+  for (const comp of components) {
+    const { posMap, height } = layoutSingleComponent(comp.compNodes, comp.compEdges, curStartY);
+    for (const [id, pos] of posMap.entries()) {
+      nextPosMap.set(id, pos);
+    }
+    curStartY += height + compGap;
+  }
+
+  return nodes.map((n) => ({
+    ...n,
+    position: nextPosMap.get(n.id) || {
+      x: Math.round(Number(n.position?.x ?? startX)),
+      y: Math.round(Number(n.position?.y ?? startY)),
+    },
+  }));
+}
+
+function truncateContextStrings(value: unknown, maxLen = 4000): unknown {
+  if (typeof value === "string") {
+    return value.length > maxLen ? `${value.slice(0, maxLen)}… [truncated ${value.length - maxLen} chars]` : value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => truncateContextStrings(item, maxLen));
+  }
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = truncateContextStrings(v, maxLen);
+    }
+    return out;
+  }
+  return value;
+}
+
+export interface WorkflowModelContextPayload {
+  content: ModelContextTextBlock[];
+  structuredContent: Record<string, unknown>;
+  compactSummary: string;
+}
+
+export function buildWorkflowModelContextPayload({
+  workflow,
+  isDirty,
+  selectedNodeIds,
+  activeRun,
+  lang = "zh-CN",
+}: {
+  workflow: WorkflowDefinition;
+  isDirty: boolean;
+  selectedNodeIds: ReadonlyArray<string>;
+  activeRun: WorkflowRun | null;
+  lang?: "zh-CN" | "en";
+}): WorkflowModelContextPayload {
+  const nodes = workflow.nodes || [];
+  const edges = workflow.edges || [];
+  const selectedSet = new Set(selectedNodeIds || []);
+  const selectedNodes = nodes.filter((n) => selectedSet.has(n.id));
+  const isUnsavedDraft = !workflow.id || isDirty;
+  const scopedRun =
+    activeRun && (!activeRun.workflowId || !workflow.id || activeRun.workflowId === workflow.id)
+      ? activeRun
+      : null;
+
+  const wfName = workflow.name || (lang === "en" ? "Untitled Workflow" : "未命名工作流");
+  const dirtySuffix = isUnsavedDraft ? " *" : "";
+  const pillLabel =
+    selectedNodes.length > 0
+      ? lang === "en"
+        ? `Canvas: ${wfName} · ${selectedNodes.length} selected${dirtySuffix}`
+        : `画布: ${wfName} · 已选 ${selectedNodes.length} 节点${dirtySuffix}`
+      : lang === "en"
+        ? `Canvas: ${wfName}${dirtySuffix}`
+        : `画布: ${wfName}${dirtySuffix}`;
+
+  const selectedNames = selectedNodes
+    .map((n) => `${n.data?.label || n.type} (${n.id})`)
+    .slice(0, 6)
+    .join(", ");
+  const pillDesc =
+    selectedNodes.length > 0
+      ? lang === "en"
+        ? `Selected: ${selectedNames}${selectedNodes.length > 6 ? "…" : ""}`
+        : `已选节点: ${selectedNames}${selectedNodes.length > 6 ? "…" : ""}`
+      : lang === "en"
+        ? `${nodes.length} nodes, ${edges.length} edges${isUnsavedDraft ? " (unsaved draft)" : ""}`
+        : `共 ${nodes.length} 节点、${edges.length} 连线${isUnsavedDraft ? "（含未保存修改）" : ""}`;
+
+  const lines: string[] = [
+    "[Google Flow Studio — Live Workflow Canvas Context]",
+    `- workflowId: ${workflow.id || "(unsaved draft — not persisted yet)"}`,
+    `- name: ${wfName}`,
+    `- isPreset: ${Boolean(workflow.isPreset)}`,
+    `- isDirty: ${isUnsavedDraft}`,
+    `- graphSize: ${nodes.length} nodes, ${edges.length} edges`,
+  ];
+
+  if (scopedRun) {
+    lines.push(
+      `- activeRun: ${scopedRun.id} (status=${scopedRun.status}${scopedRun.waitingNodeId ? `, waitingNodeId=${scopedRun.waitingNodeId}` : ""}${scopedRun.error ? `, error=${scopedRun.error.slice(0, 120)}` : ""})`
+    );
+  }
+
+  if (selectedNodes.length > 0) {
+    lines.push("", `## Selected Nodes (${selectedNodes.length})`);
+    const selectedDetail = selectedNodes.map((n) => ({
+      id: n.id,
+      type: n.type,
+      label: n.data?.label || "",
+      position: n.position,
+      config: truncateContextStrings(n.data?.config || {}),
+      incomingEdges: edges
+        .filter((e) => e.target === n.id)
+        .map((e) => ({ id: e.id, from: `${e.source}.${e.sourceHandle}`, toHandle: e.targetHandle })),
+      outgoingEdges: edges
+        .filter((e) => e.source === n.id)
+        .map((e) => ({ id: e.id, fromHandle: e.sourceHandle, to: `${e.target}.${e.targetHandle}` })),
+    }));
+    lines.push("```json", JSON.stringify(selectedDetail, null, 2), "```");
+  }
+
+  if (isUnsavedDraft) {
+    lines.push("", "## Full Unsaved Draft Graph (local canvas state not yet saved to server)");
+    const draftGraph = {
+      name: wfName,
+      description: workflow.description || "",
+      nodes: nodes.map((n) => ({
+        id: n.id,
+        type: n.type,
+        label: n.data?.label || "",
+        position: n.position,
+        config: truncateContextStrings(n.data?.config || {}),
+      })),
+      edges,
+    };
+    lines.push("```json", JSON.stringify(draftGraph, null, 2), "```");
+  } else {
+    lines.push("", "## Workflow Graph Index");
+    for (const n of nodes) {
+      lines.push(
+        `- ${n.id} [${n.type}]${n.data?.label ? ` "${n.data.label}"` : ""} @ (${Math.round(n.position.x)}, ${Math.round(n.position.y)})`
+      );
+    }
+    if (edges.length > 0) {
+      lines.push("Edges:");
+      for (const e of edges) {
+        lines.push(`- ${e.id}: ${e.source}.${e.sourceHandle} -> ${e.target}.${e.targetHandle}`);
+      }
+    }
+  }
+
+  lines.push(
+    "",
+    "Hint: For incremental edits on a saved workflow, prefer `flow_patch_workflow({ id, updateNodes/addNodes/removeNodeIds/addEdges/removeEdgeIds, autoLayout })` (pass `autoDuplicate: true` if editing a read-only preset). For an unsaved draft with no workflowId, call `flow_save_workflow` with the full graph and then `open_studio({ view: \"workflow\", workflowId })`."
+  );
+
+  const text = lines.join("\n");
+  const structuredContent: Record<string, unknown> = {
+    workflowId: workflow.id || null,
+    name: wfName,
+    isPreset: Boolean(workflow.isPreset),
+    isDirty: isUnsavedDraft,
+    selectedNodeIds: selectedNodes.map((n) => n.id),
+    activeRunId: scopedRun?.id || null,
+    activeRunStatus: scopedRun?.status || null,
+    nodeCount: nodes.length,
+    edgeCount: edges.length,
+  };
+
+  return {
+    content: [
+      {
+        type: "text",
+        text,
+        _meta: {
+          "com.google.antigravity/ui": {
+            label: pillLabel,
+            description: pillDesc,
+          },
+        },
+      },
+    ],
+    structuredContent,
+    compactSummary: `${pillLabel} (${pillDesc})`,
+  };
 }
 
 export function isVideoPath(filePath: string): boolean {
