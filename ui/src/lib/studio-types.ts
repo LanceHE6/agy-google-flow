@@ -93,6 +93,8 @@ export interface StudioSettings {
   jobCooldownSec?: number;
   updateChannel?: UpdateChannel;
   previewBranch?: string;
+  autoCheckUpdates?: boolean;
+  dismissedUpdateKey?: string;
   outputDir: string;
   remoteWorkerUrl?: string;
   remoteWorkerTokenSet?: boolean;
@@ -221,6 +223,12 @@ export interface PluginUpdateResult {
   gitBranch?: string;
   localCommitShort?: string;
   remoteCommitShort?: string;
+  updateKey?: string;
+  dismissed?: boolean;
+  cached?: boolean;
+  skipped?: boolean;
+  reason?: string;
+  error?: string;
   appliedMessage?: string;
   needsReload?: boolean;
 }
@@ -233,6 +241,7 @@ export interface StudioState {
   jobs: Job[];
   models: ModelsState | null;
   pluginInfo?: PluginInfo | null;
+  cachedUpdate?: PluginUpdateResult | null;
   syncProgress?: SyncProgress | null;
   outputDir: string;
   dataDir?: string;
@@ -272,6 +281,7 @@ export interface DraftSettingsState {
   jobCooldownSec: string;
   updateChannel: UpdateChannel;
   previewBranch: string;
+  autoCheckUpdates: boolean;
   maxCreditsPerRun: string;
   minCreditsReserve: string;
   remoteWorkerUrl: string;

@@ -137,6 +137,8 @@ export const DEFAULT_STUDIO_STATE: StudioState = {
     jobCooldownSec: 10,
     updateChannel: "stable",
     previewBranch: "alpha",
+    autoCheckUpdates: true,
+    dismissedUpdateKey: "",
     outputDir: "",
     remoteWorkerUrl: "",
     remoteWorkerTokenSet: false,

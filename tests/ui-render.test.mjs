@@ -3381,4 +3381,284 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
     assert.deepEqual(errors, []);
     await context.close();
   });
+
+  await t.test("auto-update check shows banner & badges, supports details/dismiss/one-click update, and respects opt-out", async () => {
+    const context = await browser.newContext({ viewport: { width: 960, height: 760 } });
+    const page = await context.newPage();
+    const errors = [];
+    page.on("pageerror", (err) => errors.push(`pageerror: ${err.message}`));
+
+    await page.goto(server.url);
+    await page.evaluate(() => {
+      window.__setMockConfig({
+        capabilities: { message: {}, openLinks: {}, serverTools: {} },
+        context: { theme: "dark", styles: { variables: {} } },
+      });
+    });
+
+    const storedSettings = {
+      flowUrl: "https://flow.google.com",
+      proxyServer: "",
+      defaultMode: "image",
+      defaultImageModel: "Nano Banana 3",
+      defaultVideoModel: "Omni 1.2 Flash",
+      defaultAspectRatio: "16:9",
+      defaultDuration: 8,
+      defaultResolution: "720p",
+      defaultCount: 1,
+      autoTranslatePrompt: true,
+      language: "zh-CN",
+      browserMode: "headless",
+      jobCooldownSec: 10,
+      updateChannel: "stable",
+      previewBranch: "alpha",
+      autoCheckUpdates: true,
+      dismissedUpdateKey: "",
+      outputDir: "/tmp/out",
+    };
+
+    const updatePayload = {
+      ok: true,
+      checkedAt: "2026-12-25T10:00:00.000Z",
+      currentVersion: "1.2.0",
+      latestVersion: "1.3.0",
+      hasUpdate: true,
+      hasVersionUpdate: true,
+      hasCommitUpdate: true,
+      hasBranchSwitch: false,
+      updateSource: "release",
+      updateChannel: "stable",
+      targetBranch: "main",
+      defaultBranch: "main",
+      releaseUrl: "https://github.com/LanceHE6/agy-google-flow/releases/tag/v1.3.0",
+      releaseNotes: "新增自动更新提醒与一键拉取体验优化",
+      repository: "https://github.com/LanceHE6/agy-google-flow",
+      isGitRepo: true,
+      gitBranch: "main",
+      localCommit: "aaaaaaa111",
+      localCommitShort: "aaaaaaa",
+      remoteCommit: "bbbbbbb222",
+      remoteCommitShort: "bbbbbbb",
+      updateKey: "stable:main:1.3.0:bbbbbbb",
+      dismissed: false,
+      cached: false,
+      skipped: false,
+    };
+
+    await page.exposeFunction("__handleToolCall", async (name, args) => {
+      if (name === "get_state") {
+        return {
+          content: [{ type: "text", text: "ok" }],
+          structuredContent: {
+            ok: true,
+            auth: { status: "logged_in", accountHint: "auto@example.com", lastVerifiedAt: null, notes: "" },
+            account: { email: "auto@example.com", credits: 420, activeProjectId: "p1", projects: [{ id: "p1", title: "Demo" }] },
+            settings: { ...storedSettings },
+            pluginInfo: {
+              name: "google-flow",
+              version: "1.2.0",
+              repository: "https://github.com/LanceHE6/agy-google-flow",
+              repoSlug: "LanceHE6/agy-google-flow",
+              isGitRepo: true,
+              gitBranch: "main",
+              localCommitShort: "aaaaaaa",
+            },
+            jobs: [],
+            outputDir: "/tmp/out",
+          },
+        };
+      }
+      if (name === "flow_list_models") return defaultModelsResponse();
+      if (name === "check_plugin_update") {
+        if (args?.force) {
+          storedSettings.dismissedUpdateKey = "";
+        }
+        return {
+          content: [{ type: "text", text: "found" }],
+          structuredContent: {
+            ...updatePayload,
+            dismissed:
+              Boolean(storedSettings.dismissedUpdateKey) &&
+              storedSettings.dismissedUpdateKey === updatePayload.updateKey,
+          },
+        };
+      }
+      if (name === "update_settings") {
+        Object.assign(storedSettings, args || {});
+        return {
+          content: [{ type: "text", text: "ok" }],
+          structuredContent: { ok: true, settings: { ...storedSettings } },
+        };
+      }
+      if (name === "apply_plugin_update") {
+        return {
+          content: [{ type: "text", text: "updated" }],
+          structuredContent: {
+            ok: true,
+            updated: true,
+            currentVersion: "1.3.0",
+            currentCommitShort: "bbbbbbb",
+            needsReload: true,
+            message: "已更新到 v1.3.0 [main] (bbbbbbb)，请刷新 MCP 服务或重启 Antigravity 使新版本生效。",
+            pluginInfo: {
+              name: "google-flow",
+              version: "1.3.0",
+              repository: "https://github.com/LanceHE6/agy-google-flow",
+              repoSlug: "LanceHE6/agy-google-flow",
+              isGitRepo: true,
+              gitBranch: "main",
+              localCommitShort: "bbbbbbb",
+            },
+          },
+        };
+      }
+      return { content: [{ type: "text", text: "ok" }], structuredContent: { ok: true } };
+    });
+
+    await page.evaluate(() => window.__mountStudio());
+    const frame = page.frameLocator("#studio-frame");
+    const frameHandle = await page.$("#studio-frame");
+    const contentFrame = await frameHandle.contentFrame();
+
+    // 1. Banner & sidebar settings dot appear automatically on launch
+    await frame.locator("#plugin-update-banner").waitFor({ state: "visible" });
+    await frame.locator("#sidebar-settings-update-dot").waitFor({ state: "visible" });
+    assert.match(await frame.locator("#plugin-update-banner").innerText(), /v1\.3\.0/);
+    const wideInv = await inspectFrameInvariants(contentFrame);
+    assert.equal(wideInv.overflowX, false, "Update banner must not cause horizontal overflow on wide viewport");
+    assert.deepEqual(wideInv.overlaps, []);
+
+    // Verify narrow viewport + light theme layout invariants
+    await page.setViewportSize({ width: 430, height: 760 });
+    await page.evaluate(() => window.__pushHostContext({ theme: "light", styles: { variables: {} } }));
+    await frame.locator("#plugin-update-banner").waitFor({ state: "visible" });
+    const narrowInv = await inspectFrameInvariants(contentFrame);
+    assert.equal(narrowInv.overflowX, false, "Update banner must not cause horizontal overflow on 430px narrow viewport");
+    await page.setViewportSize({ width: 960, height: 760 });
+
+    // 2. Clicking Details opens Settings directly on the About & Updates tab with autoCheckUpdates toggle checked
+    await frame.locator("#btn-banner-update-details").click();
+    await frame.locator("#settings-drawer").waitFor({ state: "visible" });
+    await frame.locator("#settings-panel-about").waitFor({ state: "visible" });
+    assert.equal(await frame.locator("#settings-tab-about").getAttribute("aria-selected"), "true");
+    assert.equal(await frame.locator("#cfg-auto-check-updates").isChecked(), true);
+    await frame.locator("#settings-tab-about-update-dot").waitFor({ state: "visible" });
+    await frame.locator("#btn-close-settings-drawer").click();
+    await frame.locator("#settings-drawer").waitFor({ state: "detached" });
+
+    // 3. Dismissing the banner hides BOTH banner and sidebar settings dot, and persists dismissedUpdateKey
+    await frame.locator("#btn-banner-dismiss-update").click();
+    await frame.locator("#plugin-update-banner").waitFor({ state: "detached" });
+    assert.equal(await frame.locator("#sidebar-settings-update-dot").count(), 0);
+    assert.equal(storedSettings.dismissedUpdateKey, "stable:main:1.3.0:bbbbbbb");
+
+    // 4. Manual Check Updates restores the banner, and one-click Update transitions to applied reload prompt without clobbering previewBranch
+    await frame.locator("#btn-sidebar-settings").click();
+    await frame.locator("#settings-tab-about").click();
+    await frame.locator("#btn-check-update").click();
+    await frame.locator("#btn-close-settings-drawer").click();
+    await frame.locator("#plugin-update-banner").waitFor({ state: "visible" });
+
+    await frame.locator("#btn-banner-apply-update").click();
+    await frame.locator("#plugin-update-banner.is-applied").waitFor({ state: "visible" });
+    assert.equal(storedSettings.previewBranch, "alpha", "Stable banner update must NOT overwrite previewBranch with main");
+    assert.match(await frame.locator("#plugin-update-banner").innerText(), /v1\.3\.0/);
+    assert.equal(await frame.locator("#sidebar-settings-update-dot").count(), 0);
+
+    // On 430px narrow viewport, applied reload guidance text must remain visible (not hidden like releaseNotes)
+    await page.setViewportSize({ width: 430, height: 760 });
+    await frame.locator("#plugin-update-banner.is-applied .plugin-update-banner-notes").waitFor({ state: "visible" });
+    await page.setViewportSize({ width: 960, height: 760 });
+
+    await frame.locator("#btn-banner-close-applied").click();
+    await frame.locator("#plugin-update-banner").waitFor({ state: "detached" });
+
+    const calls = await page.evaluate(() => window.__mcpCalls);
+    const toolCalls = calls.filter((c) => c.method === "tools/call").map((c) => c.params);
+    assert.ok(
+      toolCalls.some((p) => p.name === "check_plugin_update" && p.arguments?.auto === true),
+      "Mount must invoke automatic background check_plugin_update({ auto: true })"
+    );
+    assert.ok(
+      toolCalls.some((p) => p.name === "apply_plugin_update" && p.arguments?.channel === "stable"),
+      "Banner update button must invoke apply_plugin_update"
+    );
+    assert.deepEqual(errors, []);
+    await context.close();
+
+    // 5. Verify opt-out: when autoCheckUpdates=false, mount must NOT invoke check_plugin_update
+    const optOutCtx = await browser.newContext({ viewport: { width: 960, height: 760 } });
+    const optOutPage = await optOutCtx.newPage();
+    await optOutPage.goto(server.url);
+    await optOutPage.exposeFunction("__handleToolCall", async (name) => {
+      if (name === "get_state") {
+        return {
+          content: [{ type: "text", text: "ok" }],
+          structuredContent: {
+            ok: true,
+            auth: { status: "logged_in", accountHint: "optout@example.com", lastVerifiedAt: null, notes: "" },
+            account: { email: "optout@example.com", credits: 100, activeProjectId: "p1", projects: [] },
+            settings: { ...storedSettings, autoCheckUpdates: false },
+            jobs: [],
+            outputDir: "/tmp/out",
+          },
+        };
+      }
+      if (name === "flow_list_models") return defaultModelsResponse();
+      return { content: [{ type: "text", text: "ok" }], structuredContent: { ok: true } };
+    });
+    await optOutPage.evaluate(() => window.__mountStudio());
+    const optOutFrame = optOutPage.frameLocator("#studio-frame");
+    await optOutFrame.locator("#btn-sidebar-settings").waitFor({ state: "visible" });
+    await optOutPage.waitForTimeout(250);
+    const optOutCalls = await optOutPage.evaluate(() => window.__mcpCalls);
+    assert.equal(
+      optOutCalls.some((c) => c.method === "tools/call" && c.params?.name === "check_plugin_update"),
+      false,
+      "When autoCheckUpdates=false, Studio mount must NOT call check_plugin_update"
+    );
+    assert.equal(await optOutFrame.locator("#plugin-update-banner").count(), 0);
+    await optOutCtx.close();
+
+    // 6. Non-Git install shows GitHub external link button instead of one-click pull button
+    const nonGitCtx = await browser.newContext({ viewport: { width: 960, height: 760 } });
+    const nonGitPage = await nonGitCtx.newPage();
+    await nonGitPage.goto(server.url);
+    await nonGitPage.exposeFunction("__handleToolCall", async (name) => {
+      if (name === "get_state") {
+        return {
+          content: [{ type: "text", text: "ok" }],
+          structuredContent: {
+            ok: true,
+            auth: { status: "logged_in", accountHint: "nongit@example.com", lastVerifiedAt: null, notes: "" },
+            account: { email: "nongit@example.com", credits: 100, activeProjectId: "p1", projects: [] },
+            settings: { ...storedSettings, autoCheckUpdates: true, dismissedUpdateKey: "" },
+            pluginInfo: {
+              name: "google-flow",
+              version: "1.2.0",
+              repository: "https://github.com/LanceHE6/agy-google-flow",
+              repoSlug: "LanceHE6/agy-google-flow",
+              isGitRepo: false,
+            },
+            jobs: [],
+            outputDir: "/tmp/out",
+          },
+        };
+      }
+      if (name === "flow_list_models") return defaultModelsResponse();
+      if (name === "check_plugin_update") {
+        return {
+          content: [{ type: "text", text: "found" }],
+          structuredContent: { ...updatePayload, isGitRepo: false },
+        };
+      }
+      return { content: [{ type: "text", text: "ok" }], structuredContent: { ok: true } };
+    });
+    await nonGitPage.evaluate(() => window.__mountStudio());
+    const nonGitFrame = nonGitPage.frameLocator("#studio-frame");
+    await nonGitFrame.locator("#plugin-update-banner").waitFor({ state: "visible" });
+    await nonGitFrame.locator("#btn-banner-open-repo").waitFor({ state: "visible" });
+    assert.equal(await nonGitFrame.locator("#btn-banner-apply-update").count(), 0);
+    await nonGitCtx.close();
+  });
 });

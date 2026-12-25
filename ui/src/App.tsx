@@ -100,7 +100,8 @@ import { GalleryWorkflowBridgeContext } from "./components/studio/GalleryCard";
 import { ToastAlert } from "./components/studio/ToastAlert";
 import { ComposerDock } from "./components/studio/ComposerDock";
 import { AuthModal } from "./components/studio/AuthModal";
-import { SettingsModal } from "./components/studio/SettingsModal";
+import { SettingsModal, type SettingsTabId } from "./components/studio/SettingsModal";
+import { UpdateBanner, computeClientUpdateKey } from "./components/studio/UpdateBanner";
 import { DirBrowserModal } from "./components/studio/DirBrowserModal";
 import { PromptModal } from "./components/studio/PromptModal";
 import { CreateProjectModal } from "./components/studio/CreateProjectModal";
@@ -156,6 +157,7 @@ function buildDraftSettingsFromState(s: StudioState, fallbackLang: UiLanguage): 
     ),
     updateChannel: st.updateChannel === "preview" ? "preview" : "stable",
     previewBranch: st.previewBranch || "alpha",
+    autoCheckUpdates: st.autoCheckUpdates !== false,
     maxCreditsPerRun,
     minCreditsReserve,
     remoteWorkerUrl: st.remoteWorkerUrl || "",
@@ -258,6 +260,7 @@ export const App: React.FC = () => {
 
   const [showAuthDrawer, setShowAuthDrawer] = React.useState(false);
   const [showSettingsDrawer, setShowSettingsDrawer] = React.useState(false);
+  const [settingsInitialTab, setSettingsInitialTab] = React.useState<SettingsTabId>("general");
   const [activePopover, setActivePopover] = React.useState<"params" | "refs" | null>(null);
   const [promptModalJobId, setPromptModalJobId] = React.useState<string | null>(null);
   const [confirmModal, setConfirmModal] = React.useState<ConfirmModalConfig | null>(null);
@@ -287,6 +290,8 @@ export const App: React.FC = () => {
   const [busyUpdateCheck, setBusyUpdateCheck] = React.useState(false);
   const [busyUpdateApply, setBusyUpdateApply] = React.useState(false);
   const [updateResult, setUpdateResult] = React.useState<PluginUpdateResult | null>(null);
+  const [dismissedUpdateKeyLocal, setDismissedUpdateKeyLocal] = React.useState<string | null>(null);
+  const [appliedBannerDismissed, setAppliedBannerDismissed] = React.useState(false);
   const [busyUpload, setBusyUpload] = React.useState(false);
   const [busyProject, setBusyProject] = React.useState(false);
   const [busySyncMedia, setBusySyncMedia] = React.useState(false);
@@ -335,6 +340,10 @@ export const App: React.FC = () => {
   busyAuthRef.current = busyAuth;
   const knownJobStatusesRef = React.useRef<Map<string, string>>(new Map());
   const autoProjectSyncDoneRef = React.useRef(false);
+  const autoUpdateCheckedRef = React.useRef(false);
+  const pendingDismissKeyRef = React.useRef<string>("");
+  const updateResultRef = React.useRef<PluginUpdateResult | null>(null);
+  updateResultRef.current = updateResult;
   const syncPollTimerRef = React.useRef<ReturnType<typeof setInterval> | null>(null);
   const workflowPollTimerRef = React.useRef<ReturnType<typeof setInterval> | null>(null);
   const revisionWatchTimerRef = React.useRef<ReturnType<typeof setInterval> | null>(null);
@@ -763,6 +772,28 @@ export const App: React.FC = () => {
       if (nextState.remoteLedger?.lastHealth !== undefined) {
         setRemoteHealth(nextState.remoteLedger.lastHealth || null);
       }
+      if (typeof nextState.settings?.dismissedUpdateKey === "string") {
+        const incomingDismiss = nextState.settings.dismissedUpdateKey;
+        if (pendingDismissKeyRef.current) {
+          if (incomingDismiss === pendingDismissKeyRef.current) {
+            pendingDismissKeyRef.current = "";
+            setDismissedUpdateKeyLocal(incomingDismiss);
+          }
+        } else {
+          setDismissedUpdateKeyLocal(incomingDismiss);
+        }
+      }
+      if (
+        raw.cachedUpdate &&
+        typeof raw.cachedUpdate === "object" &&
+        nextState.settings?.autoCheckUpdates !== false &&
+        !updateResultRef.current?.appliedMessage
+      ) {
+        const cu = raw.cachedUpdate as PluginUpdateResult;
+        if (cu.ok) {
+          setUpdateResult(cu);
+        }
+      }
 
       loadMissingImagePreviews(nextState.jobs || []);
     },
@@ -911,6 +942,31 @@ export const App: React.FC = () => {
         const ctx = app.getHostContext();
         applyInitialHostContext(ctx);
         await refreshState({ silent: true });
+        if (
+          mounted &&
+          !autoUpdateCheckedRef.current &&
+          stateRef.current.settings?.autoCheckUpdates !== false
+        ) {
+          autoUpdateCheckedRef.current = true;
+          void callServerTool<PluginUpdateResult>(app, "check_plugin_update", {
+            auto: true,
+          })
+            .then((res) => {
+              if (!mounted) return;
+              if (
+                res.ok &&
+                res.data &&
+                res.data.ok &&
+                !res.data.skipped &&
+                !updateResultRef.current?.appliedMessage
+              ) {
+                setUpdateResult(res.data);
+              }
+            })
+            .catch(() => {
+              // Silent background auto-check: never interrupt user on offline/rate-limit errors
+            });
+        }
         await loadModelsList();
         await loadWorkflows({ selectFirstIfEmpty: true });
       } catch (err) {
@@ -2195,15 +2251,27 @@ export const App: React.FC = () => {
       const res = await callServerTool<PluginUpdateResult>(app, "check_plugin_update", {
         channel,
         previewBranch,
+        auto: false,
+        force: true,
       });
-      if (!res.ok || !res.data) {
+      if (!res.ok || !res.data || res.data.ok === false) {
         setBanner(
-          `检查更新失败：${extractToolError(res.raw, "无法连接 GitHub")}`,
+          `检查更新失败：${extractToolError(res.raw, res.data?.error || "无法连接 GitHub")}`,
           "err"
         );
         return;
       }
+      setAppliedBannerDismissed(false);
       setUpdateResult(res.data);
+      if (res.data.hasUpdate && !res.data.dismissed) {
+        pendingDismissKeyRef.current = "";
+        setDismissedUpdateKeyLocal("");
+        if (stateRef.current.settings?.dismissedUpdateKey) {
+          applyIncomingState({
+            settings: { ...stateRef.current.settings, dismissedUpdateKey: "" },
+          });
+        }
+      }
       const branchTag = res.data.targetBranch ? ` [${res.data.targetBranch}]` : "";
       if (res.data.hasUpdate) {
         setBanner(
@@ -2221,20 +2289,55 @@ export const App: React.FC = () => {
     } finally {
       setBusyUpdateCheck(false);
     }
-  }, [busyUpdateApply, busyUpdateCheck, draftSettings.previewBranch, draftSettings.updateChannel, setBanner]);
+  }, [applyIncomingState, busyUpdateApply, busyUpdateCheck, draftSettings.previewBranch, draftSettings.updateChannel, setBanner]);
 
-  const handleApplyPluginUpdate = React.useCallback(async () => {
+  const handleDismissUpdateBanner = React.useCallback(async (updateKey: string) => {
+    const cleanKey = String(updateKey || "").trim();
+    if (!cleanKey) return;
+    pendingDismissKeyRef.current = cleanKey;
+    setDismissedUpdateKeyLocal(cleanKey);
+    setUpdateResult((prev) => (prev ? { ...prev, dismissed: true } : prev));
+    const app = appRef.current;
+    if (!app) return;
+    try {
+      const res = await callServerTool<Record<string, unknown>>(app, "update_settings", {
+        dismissedUpdateKey: cleanKey,
+      });
+      if (res.ok && res.data) {
+        applyIncomingState(res.data);
+      }
+    } catch {
+      // keep local dismissal even if persistence fails
+    }
+  }, [applyIncomingState]);
+
+  const handleApplyPluginUpdate = React.useCallback(async (
+    override?: { channel?: "stable" | "preview"; previewBranch?: string }
+  ) => {
     const app = appRef.current;
     if (!app || busyUpdateApply || busyUpdateCheck) return;
     setBusyUpdateApply(true);
     try {
-      const channel = draftSettings.updateChannel === "preview" ? "preview" : "stable";
-      const previewBranch = (draftSettings.previewBranch || "alpha").trim() || "alpha";
-      // Persist selected channel/branch so future checks stay on the same channel
-      await callServerTool(app, "update_settings", {
-        updateChannel: channel,
-        previewBranch,
-      }).catch(() => {});
+      const rawChannel = override?.channel ?? draftSettings.updateChannel;
+      const channel = rawChannel === "preview" ? "preview" : "stable";
+      const rawBranch =
+        channel === "preview"
+          ? (override?.previewBranch ?? draftSettings.previewBranch)
+          : stateRef.current.settings?.previewBranch || draftSettings.previewBranch;
+      const previewBranch = (rawBranch || "alpha").trim() || "alpha";
+      // Persist selected channel (and previewBranch ONLY when in preview channel)
+      const settingsPatch: Record<string, unknown> = { updateChannel: channel };
+      if (channel === "preview") {
+        settingsPatch.previewBranch = previewBranch;
+      }
+      const settingsRes = await callServerTool<Record<string, unknown>>(
+        app,
+        "update_settings",
+        settingsPatch
+      ).catch(() => null);
+      if (settingsRes?.ok && settingsRes.data) {
+        applyIncomingState(settingsRes.data);
+      }
       const res = await callServerTool<{
         ok?: boolean;
         updated?: boolean;
@@ -2246,7 +2349,7 @@ export const App: React.FC = () => {
       }>(
         app,
         "apply_plugin_update",
-        { channel, previewBranch },
+        channel === "preview" ? { channel, previewBranch } : { channel },
         { timeout: 180000 }
       );
       if (!res.ok || !res.data) {
@@ -2260,6 +2363,9 @@ export const App: React.FC = () => {
         applyIncomingState({ pluginInfo: res.data.pluginInfo });
       }
       const msg = res.data.message || "更新完成，请刷新 MCP 服务或重启 Antigravity 生效。";
+      pendingDismissKeyRef.current = "";
+      setAppliedBannerDismissed(false);
+      setDismissedUpdateKeyLocal("");
       setUpdateResult((prev) => ({
         ...(prev || {
           currentVersion: res.data?.currentVersion || "1.0.0",
@@ -2268,6 +2374,7 @@ export const App: React.FC = () => {
         }),
         currentVersion: res.data?.currentVersion || prev?.currentVersion || "1.0.0",
         hasUpdate: false,
+        dismissed: false,
         needsReload: Boolean(res.data?.needsReload),
         appliedMessage: msg,
       }));
@@ -2343,6 +2450,7 @@ export const App: React.FC = () => {
         ),
         updateChannel: draftSettings.updateChannel === "preview" ? "preview" : "stable",
         previewBranch: (draftSettings.previewBranch || "alpha").trim() || "alpha",
+        autoCheckUpdates: Boolean(draftSettings.autoCheckUpdates),
         maxCreditsPerRun,
         minCreditsReserve,
         remoteWorkerUrl: draftSettings.remoteWorkerUrl.trim(),
@@ -2368,6 +2476,13 @@ export const App: React.FC = () => {
         patch.remoteWorkerToken = draftSettings.remoteWorkerToken.trim();
       }
 
+      const prevSettings = stateRef.current.settings;
+      const updatePrefsChanged =
+        (prevSettings.updateChannel || "stable") !== patch.updateChannel ||
+        (prevSettings.previewBranch || "alpha") !== patch.previewBranch;
+      const autoCheckJustEnabled =
+        prevSettings.autoCheckUpdates === false && patch.autoCheckUpdates === true;
+
       const res = await callServerTool<Record<string, unknown>>(
         app,
         "update_settings",
@@ -2388,6 +2503,30 @@ export const App: React.FC = () => {
         applyIncomingState(res.data);
         setShowSettingsDrawer(false);
         setBanner(nextLang === "en" ? "Settings saved." : "设置已保存。", "info");
+        if (updatePrefsChanged && !updateResultRef.current?.appliedMessage) {
+          setUpdateResult(null);
+        }
+        if (
+          patch.autoCheckUpdates &&
+          (updatePrefsChanged || autoCheckJustEnabled) &&
+          !updateResultRef.current?.appliedMessage
+        ) {
+          void callServerTool<PluginUpdateResult>(app, "check_plugin_update", {
+            auto: true,
+          })
+            .then((uRes) => {
+              if (
+                uRes.ok &&
+                uRes.data &&
+                uRes.data.ok &&
+                !uRes.data.skipped &&
+                !updateResultRef.current?.appliedMessage
+              ) {
+                setUpdateResult(uRes.data);
+              }
+            })
+            .catch(() => {});
+        }
       }
     } catch (err) {
       setBusySettings(false);
@@ -4183,6 +4322,32 @@ export const App: React.FC = () => {
   ]);
 
   const sidebarActive = isNarrow ? sidebarOpenNarrow : !sidebarCollapsedWide;
+  const openSettingsModal = React.useCallback(
+    (tab: SettingsTabId = "general") => {
+      setSettingsInitialTab(tab);
+      setShowSettingsDrawer(true);
+      setShowAuthDrawer(false);
+      setDraftSettings(buildDraftSettingsFromState(stateRef.current, languageRef.current));
+      if (isNarrowRef.current) setSidebarOpenNarrow(false);
+    },
+    []
+  );
+  const activeDismissedKey =
+    dismissedUpdateKeyLocal !== null
+      ? dismissedUpdateKeyLocal
+      : state.settings?.dismissedUpdateKey || "";
+  const currentUpdateKey = computeClientUpdateKey(updateResult);
+  const isUpdateDismissed = Boolean(
+    updateResult?.dismissed ||
+      (currentUpdateKey && activeDismissedKey && currentUpdateKey === activeDismissedKey)
+  );
+  const hasAvailableUpdate = Boolean(
+    updateResult?.hasUpdate && !updateResult?.appliedMessage && !isUpdateDismissed
+  );
+  const showUpdateBanner = Boolean(
+    (updateResult?.needsReload && updateResult?.appliedMessage && !appliedBannerDismissed) ||
+      (state.settings?.autoCheckUpdates !== false && hasAvailableUpdate)
+  );
 
   return (
     <I18nProvider lang={language}>
@@ -4240,6 +4405,7 @@ export const App: React.FC = () => {
             busyProject={busyProject}
             busySyncMedia={busySyncMedia}
             syncProgress={syncProgress}
+            hasAvailableUpdate={hasAvailableUpdate}
             onCloseNarrow={() => setSidebarOpenNarrow(false)}
             onSelectFilter={handleSelectFilter}
             onSelectWorkflow={handleSelectWorkflow}
@@ -4252,15 +4418,37 @@ export const App: React.FC = () => {
             }}
             onSelectProject={handleSelectProject}
             onSyncProjectMedia={handleSyncProjectMedia}
-            onOpenSettings={() => {
-              setShowSettingsDrawer(true);
-              setShowAuthDrawer(false);
-              setDraftSettings(buildDraftSettingsFromState(state, language));
-              if (isNarrow) setSidebarOpenNarrow(false);
-            }}
+            onOpenSettings={() => openSettingsModal("general")}
           />
 
           <div className={cn("studio-main-col", activeView === "workflow" && "is-workflow-view")}>
+            {showUpdateBanner ? (
+              <UpdateBanner
+                updateResult={updateResult}
+                pluginInfo={state.pluginInfo}
+                dismissedUpdateKey={activeDismissedKey}
+                appliedDismissed={appliedBannerDismissed}
+                busyUpdateApply={busyUpdateApply}
+                busyUpdateCheck={busyUpdateCheck}
+                onApplyUpdate={() =>
+                  handleApplyPluginUpdate(
+                    updateResult?.updateChannel === "preview"
+                      ? {
+                          channel: "preview",
+                          previewBranch:
+                            updateResult?.targetBranch ||
+                            state.settings?.previewBranch ||
+                            "alpha",
+                        }
+                      : { channel: "stable" }
+                  )
+                }
+                onOpenDetails={() => openSettingsModal("about")}
+                onOpenRepo={handleOpenExternalRepo}
+                onDismissUpdate={handleDismissUpdateBanner}
+                onDismissApplied={() => setAppliedBannerDismissed(true)}
+              />
+            ) : null}
             {activeView === "workflow" ? (
               <>
                 <WorkflowWorkspace
@@ -4683,6 +4871,8 @@ export const App: React.FC = () => {
 
         <SettingsModal
           open={showSettingsDrawer}
+          initialTab={settingsInitialTab}
+          hasAvailableUpdate={hasAvailableUpdate}
           draftSettings={draftSettings}
           modelsState={state.models}
           pluginInfo={state.pluginInfo}
@@ -4728,7 +4918,7 @@ export const App: React.FC = () => {
           }
           onSave={handleSaveSettings}
           onCheckUpdate={handleCheckPluginUpdate}
-          onApplyUpdate={handleApplyPluginUpdate}
+          onApplyUpdate={() => handleApplyPluginUpdate()}
           onOpenRepo={handleOpenExternalRepo}
         />
 

@@ -35,8 +35,12 @@ import type {
 import { Dialog } from "../ui/dialog";
 import { InlineModalAlert } from "./ToastAlert";
 
+export type SettingsTabId = "general" | "models" | "budget" | "remote" | "about";
+
 export interface SettingsModalProps {
   open: boolean;
+  initialTab?: SettingsTabId;
+  hasAvailableUpdate?: boolean;
   draftSettings: DraftSettingsState;
   modelsState: ModelsState | null;
   pluginInfo?: PluginInfo | null;
@@ -151,6 +155,8 @@ const SettingsDropdown: React.FC<SettingsDropdownProps> = ({
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   open,
+  initialTab = "general",
+  hasAvailableUpdate = false,
   draftSettings,
   modelsState,
   pluginInfo,
@@ -178,21 +184,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onOpenRepo,
 }) => {
   const { t } = useI18n();
-  const [activeTab, setActiveTab] = React.useState<
-    "general" | "models" | "budget" | "remote" | "about"
-  >("general");
+  const [activeTab, setActiveTab] = React.useState<SettingsTabId>(initialTab);
   const [remoteManualOpen, setRemoteManualOpen] = React.useState(false);
   const [openMenu, setOpenMenu] = React.useState<
     "language" | "browserMode" | "imageModel" | "videoModel" | "updateChannel" | null
   >(null);
 
   React.useEffect(() => {
-    if (!open) {
+    if (open) {
+      setActiveTab(initialTab || "general");
+    } else {
       setOpenMenu(null);
       setActiveTab("general");
       setRemoteManualOpen(false);
     }
-  }, [open]);
+  }, [open, initialTab]);
 
   const settingsTabs = React.useMemo(
     () =>
@@ -399,6 +405,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 >
                   {tab.icon}
                   <span>{tab.label}</span>
+                  {tab.id === "about" && hasAvailableUpdate ? (
+                    <span
+                      className="settings-update-dot"
+                      id="settings-tab-about-update-dot"
+                      aria-hidden="true"
+                    />
+                  ) : null}
                 </button>
               );
             })}
@@ -1014,6 +1027,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 />
               </div>
             ) : null}
+
+            <div className="field param-span-2">
+              <label className="wf-checkbox-row" htmlFor="cfg-auto-check-updates">
+                <input
+                  id="cfg-auto-check-updates"
+                  type="checkbox"
+                  checked={draftSettings.autoCheckUpdates !== false}
+                  onChange={(e) => onChangeField("autoCheckUpdates", e.target.checked)}
+                />
+                <span>{t("autoCheckUpdatesLabel")}</span>
+              </label>
+              <div className="muted-text" style={{ marginTop: 2 }}>
+                {t("autoCheckUpdatesHint")}
+              </div>
+            </div>
           </div>
 
           {updateResult ? (

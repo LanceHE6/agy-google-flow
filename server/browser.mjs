@@ -30,6 +30,7 @@ export function sanitizeErrorMessage(msg = "") {
       /\b(__Host-[A-Z0-9_-]+|__Secure-[A-Z0-9_-]+|OSID|SID|HSID|SSID|APISID|SAPISID|SIDCC|NID|1PSID|3PSID)=[^;\s]+/gi,
       "$1=[REDACTED]"
     )
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^/@\s]+@/gi, "$1[REDACTED]@")
     .replace(/([?&](?:at|key|token|access_token)=)[^&\s]+/gi, "$1[REDACTED]");
   return text.slice(0, 600).trim() || "请求失败";
 }

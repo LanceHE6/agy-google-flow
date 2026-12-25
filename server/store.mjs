@@ -585,8 +585,11 @@ export class FlowStore {
         jobCooldownSec: 10,
         updateChannel: "stable",
         previewBranch: "alpha",
+        autoCheckUpdates: true,
+        dismissedUpdateKey: "",
         outputDir: this.defaultOutputDir,
       },
+      updateCache: null,
       remoteLedger: {
         monthKey: currentMonthKey(),
         estimatedCuUsed: 0,
@@ -669,7 +672,19 @@ export class FlowStore {
               })()
             : base.settings.remoteWorkerAllowedGpus,
           outputDir: parsedSettings.outputDir || this.defaultOutputDir,
+          autoCheckUpdates:
+            parsedSettings.autoCheckUpdates === undefined
+              ? true
+              : Boolean(parsedSettings.autoCheckUpdates),
+          dismissedUpdateKey:
+            typeof parsedSettings.dismissedUpdateKey === "string"
+              ? parsedSettings.dismissedUpdateKey.trim().slice(0, 160)
+              : "",
         },
+        updateCache:
+          parsed && parsed.updateCache && typeof parsed.updateCache === "object"
+            ? parsed.updateCache
+            : null,
         remoteLedger: {
           ...base.remoteLedger,
           ...parsedLedger,
@@ -723,12 +738,54 @@ export class FlowStore {
     delete publicSettings.remoteWorkerToken;
     publicSettings.remoteWorkerTokenSet = Boolean(rawToken);
     publicSettings.remoteWorkerTokenMask = maskSecretToken(rawToken);
+    const { updateCache: _hiddenUpdateCache, ...publicState } = state;
     return {
-      ...state,
+      ...publicState,
       settings: publicSettings,
       dataDir: this.dataDir,
       outputDir: state.settings.outputDir || this.defaultOutputDir,
     };
+  }
+
+  getUpdateCache() {
+    const state = this._readState();
+    return state.updateCache && typeof state.updateCache === "object"
+      ? { ...state.updateCache }
+      : null;
+  }
+
+  setUpdateCache(entry = null) {
+    const state = this._readState();
+    if (!entry || typeof entry !== "object") {
+      state.updateCache = null;
+    } else {
+      state.updateCache = {
+        ok: Boolean(entry.ok),
+        checkedAt: typeof entry.checkedAt === "string" ? entry.checkedAt : new Date().toISOString(),
+        currentVersion: String(entry.currentVersion || ""),
+        latestVersion: String(entry.latestVersion || ""),
+        hasUpdate: Boolean(entry.hasUpdate),
+        hasVersionUpdate: Boolean(entry.hasVersionUpdate),
+        hasCommitUpdate: Boolean(entry.hasCommitUpdate),
+        hasBranchSwitch: Boolean(entry.hasBranchSwitch),
+        updateSource: String(entry.updateSource || "branch"),
+        updateChannel: entry.updateChannel === "preview" ? "preview" : "stable",
+        targetBranch: String(entry.targetBranch || ""),
+        defaultBranch: String(entry.defaultBranch || ""),
+        releaseUrl: String(entry.releaseUrl || ""),
+        releaseNotes: String(entry.releaseNotes || "").slice(0, 500),
+        repository: String(entry.repository || ""),
+        isGitRepo: Boolean(entry.isGitRepo),
+        gitBranch: String(entry.gitBranch || ""),
+        localCommit: String(entry.localCommit || ""),
+        localCommitShort: String(entry.localCommitShort || ""),
+        remoteCommit: String(entry.remoteCommit || ""),
+        remoteCommitShort: String(entry.remoteCommitShort || ""),
+        updateKey: String(entry.updateKey || "").slice(0, 160),
+      };
+    }
+    this._writeState(state);
+    return state.updateCache;
   }
 
   getRemoteWorkerCredentials() {
@@ -1075,6 +1132,12 @@ export class FlowStore {
       ) {
         next.previewBranch = cleanBr;
       }
+    }
+    if (patch.autoCheckUpdates !== undefined) {
+      next.autoCheckUpdates = Boolean(patch.autoCheckUpdates);
+    }
+    if (patch.dismissedUpdateKey !== undefined) {
+      next.dismissedUpdateKey = String(patch.dismissedUpdateKey || "").trim().slice(0, 160);
     }
     if (patch.outputDir !== undefined && String(patch.outputDir).trim()) {
       const resolved = path.resolve(String(patch.outputDir).trim());

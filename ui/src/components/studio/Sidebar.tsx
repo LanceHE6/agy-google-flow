@@ -33,6 +33,7 @@ export interface SidebarProps {
   busyProject: boolean;
   busySyncMedia: boolean;
   syncProgress?: SyncProgress | null;
+  hasAvailableUpdate?: boolean;
   onCloseNarrow: () => void;
   onSelectFilter: (filter: FilterView) => void;
   onSelectWorkflow: (workflowId: string) => void;
@@ -70,6 +71,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   busyProject,
   busySyncMedia,
   syncProgress,
+  hasAvailableUpdate = false,
   onCloseNarrow,
   onSelectFilter,
   onSelectWorkflow,
@@ -444,6 +446,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
             >
               <Settings2 size={14} strokeWidth={1.75} aria-hidden="true" />
               <span>{t("settings")}</span>
+              {hasAvailableUpdate ? (
+                <span
+                  className="settings-update-dot"
+                  id="sidebar-settings-update-dot"
+                  title={t("settingsUpdateBadgeTitle")}
+                  aria-label={t("settingsUpdateBadgeTitle")}
+                />
+              ) : null}
             </button>
           </div>
         </div>

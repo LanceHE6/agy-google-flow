@@ -141,7 +141,7 @@ npm install --omit=dev
 
 安装完成后**重载 MCP 服务或重启 Antigravity**，从侧边栏打开插件或直接对 Antigravity 说「打开 Google Flow」。
 
-- **插件内一键更新**：打开「设置 → 版本与更新」→「检查更新」→「立即拉取更新」，完成后重载 MCP 服务生效。
+- **自动检查更新与插件内一键更新**：打开 Studio 面板时每 6 小时自动静默检查 GitHub 新版本（可在「设置 → 关于与更新」随时开关），发现更新时顶部自动弹出提示条支持一键「立即更新」或「忽略此版本」；也可随时在设置中手动「检查更新」→「立即拉取更新」，完成后重载 MCP 服务生效。
 - **手动更新**：`cd ~/.gemini/config/plugins/google-flow && git pull --ff-only && npm install --omit=dev`。
 - 个人数据（`chrome-profile/`、`state.json`、`workflows.json`、`outputs/`、`workflow-remote/`）均保存在独立的 `~/.gemini/antigravity/plugin_data/google-flow/`，更新绝不覆盖。
 

@@ -141,7 +141,7 @@ npm install --omit=dev
 
 Reload MCP servers or restart Antigravity, then open **Google Flow Studio** from the sidebar or ask Antigravity to `"Open Google Flow Studio"`.
 
-- **In-App Updating**: Open **Settings → Version & Updates** → **Check Updates** → **Pull Update**, then reload MCP servers.
+- **In-App Updating & Auto-Update Alerts**: Studio automatically checks GitHub every 6 hours on launch (toggleable in **Settings → About (Version & Updates)**) and shows an in-app update banner when a newer version is available, with one-click **Update** (`Pull Update`) and **Ignore this version**. Reload MCP servers after updating.
 - **Manual Updating**: `cd ~/.gemini/config/plugins/google-flow && git pull --ff-only && npm install --omit=dev`
 - User data (`chrome-profile/`, `state.json`, `workflows.json`, `outputs/`, `workflow-remote/`) is stored outside the repository in `~/.gemini/antigravity/plugin_data/google-flow/` and is never overwritten by updates.
 

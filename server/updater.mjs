@@ -11,6 +11,55 @@ const execFileAsync = promisify(execFile);
 
 export const DEFAULT_GITHUB_REPO = "https://github.com/LanceHE6/agy-google-flow";
 const REQUEST_TIMEOUT_MS = 12000;
+export const DEFAULT_AUTO_UPDATE_INTERVAL_MS = 6 * 60 * 60 * 1000; // 6 hours
+export const DEFAULT_AUTO_UPDATE_ERROR_BACKOFF_MS = 30 * 60 * 1000; // 30 minutes
+
+export function computeUpdateKey(updateRes) {
+  if (!updateRes || !updateRes.hasUpdate) return "";
+  const channel = updateRes.updateChannel === "preview" ? "preview" : "stable";
+  const branch = String(updateRes.targetBranch || updateRes.defaultBranch || "main").trim();
+  const version = String(updateRes.latestVersion || "").trim();
+  const commitShort = String(
+    updateRes.remoteCommitShort ||
+      (typeof updateRes.remoteCommit === "string" ? updateRes.remoteCommit.slice(0, 7) : "")
+  ).trim();
+  return `${channel}:${branch}:${version}:${commitShort}`;
+}
+
+export function isUpdateCacheFresh(
+  cached,
+  {
+    channel = "stable",
+    previewBranch = "alpha",
+    pluginInfo = null,
+    nowMs = Date.now(),
+    ttlMs = DEFAULT_AUTO_UPDATE_INTERVAL_MS,
+  } = {}
+) {
+  if (!cached || cached.ok !== true || !cached.checkedAt) return false;
+  const checkedMs = Date.parse(cached.checkedAt);
+  if (!Number.isFinite(checkedMs)) return false;
+  const ageMs = nowMs - checkedMs;
+  if (ageMs < 0 || ageMs >= ttlMs) return false;
+
+  const effChannel = channel === "preview" ? "preview" : "stable";
+  const cachedChannel = cached.updateChannel === "preview" ? "preview" : "stable";
+  if (cachedChannel !== effChannel) return false;
+
+  if (effChannel === "preview") {
+    const expectedBranch = sanitizeBranchName(previewBranch, "alpha");
+    if (String(cached.targetBranch || "") !== expectedBranch) return false;
+  }
+
+  if (pluginInfo) {
+    if (String(pluginInfo.version || "") !== String(cached.currentVersion || "")) return false;
+    if (Boolean(pluginInfo.isGitRepo) !== Boolean(cached.isGitRepo)) return false;
+    if (String(pluginInfo.gitBranch || "") !== String(cached.gitBranch || "")) return false;
+    if (String(pluginInfo.localCommit || "") !== String(cached.localCommit || "")) return false;
+  }
+
+  return true;
+}
 
 export function sanitizeBranchName(raw, fallback = "alpha") {
   const s = String(raw || "").trim();
@@ -269,7 +318,7 @@ export async function checkPluginUpdate({
     );
     const hasUpdate = hasVersionUpdate || hasCommitUpdate || hasBranchSwitch;
 
-    return {
+    const result = {
       ok: true,
       checkedAt: new Date().toISOString(),
       currentVersion: info.version,
@@ -291,6 +340,10 @@ export async function checkPluginUpdate({
       localCommitShort: info.localCommitShort,
       remoteCommit,
       remoteCommitShort,
+    };
+    return {
+      ...result,
+      updateKey: computeUpdateKey(result),
     };
   }
 
@@ -374,7 +427,7 @@ export async function checkPluginUpdate({
       : remoteCommitMessage;
   const releaseNotes = rawNotes.length > 500 ? `${rawNotes.slice(0, 497)}…` : rawNotes;
 
-  return {
+  const result = {
     ok: true,
     checkedAt: new Date().toISOString(),
     currentVersion: info.version,
@@ -396,6 +449,209 @@ export async function checkPluginUpdate({
     localCommitShort: info.localCommitShort,
     remoteCommit,
     remoteCommitShort,
+  };
+  return {
+    ...result,
+    updateKey: computeUpdateKey(result),
+  };
+}
+
+export function createPluginUpdateChecker({
+  pluginDir,
+  readCache = () => null,
+  writeCache = () => {},
+  checkFn = checkPluginUpdate,
+  getInfoFn = getPluginInfo,
+  ttlMs = DEFAULT_AUTO_UPDATE_INTERVAL_MS,
+  errorBackoffMs = DEFAULT_AUTO_UPDATE_ERROR_BACKOFF_MS,
+  nowFn = () => Date.now(),
+} = {}) {
+  const inflight = new Map();
+  const lastErrors = new Map();
+
+  function decorate(res, { dismissedUpdateKey = "", cached = false } = {}) {
+    const updateKey = res.updateKey || computeUpdateKey(res);
+    const dismissed = Boolean(
+      res.hasUpdate && updateKey && dismissedUpdateKey && updateKey === dismissedUpdateKey
+    );
+    return {
+      ...res,
+      updateKey,
+      dismissed,
+      cached,
+      skipped: false,
+    };
+  }
+
+  async function check({
+    proxyServer = "",
+    channel = "stable",
+    previewBranch = "alpha",
+    auto = false,
+    force = false,
+    autoCheckUpdates = true,
+    dismissedUpdateKey = "",
+  } = {}) {
+    const effChannel = channel === "preview" ? "preview" : "stable";
+    const effBranch =
+      effChannel === "preview" ? sanitizeBranchName(previewBranch, "alpha") : "main";
+    const effectiveProxy = resolveProxyServer(proxyServer);
+    const proxyKey = effectiveProxy
+      ? crypto.createHash("sha256").update(effectiveProxy).digest("hex").slice(0, 12)
+      : "direct";
+    const key = `${effChannel}:${effBranch}:${proxyKey}`;
+
+    if (auto && !force && !autoCheckUpdates) {
+      return {
+        ok: true,
+        skipped: true,
+        reason: "disabled",
+        cached: false,
+        hasUpdate: false,
+        dismissed: false,
+        updateKey: "",
+      };
+    }
+
+    const nowMs = nowFn();
+    const pluginInfo = await getInfoFn(pluginDir);
+
+    if (!force) {
+      const cached = readCache?.() || null;
+      if (
+        isUpdateCacheFresh(cached, {
+          channel: effChannel,
+          previewBranch: effBranch,
+          pluginInfo,
+          nowMs,
+          ttlMs,
+        })
+      ) {
+        return decorate(cached, { dismissedUpdateKey, cached: true });
+      }
+    }
+
+    if (auto && !force) {
+      const prevErr = lastErrors.get(key);
+      if (prevErr && nowMs - prevErr.at >= 0 && nowMs - prevErr.at < errorBackoffMs) {
+        return {
+          ok: false,
+          skipped: true,
+          reason: "error_backoff",
+          cached: false,
+          hasUpdate: false,
+          dismissed: false,
+          updateKey: "",
+          error: prevErr.message,
+        };
+      }
+    }
+
+    let pending = inflight.get(key);
+    if (!pending) {
+      pending = Promise.resolve()
+        .then(() =>
+          checkFn({
+            pluginDir,
+            proxyServer,
+            channel: effChannel,
+            previewBranch: effBranch,
+          })
+        )
+        .then((res) => {
+          lastErrors.delete(key);
+          const withKey = {
+            ...res,
+            updateKey: res.updateKey || computeUpdateKey(res),
+          };
+          try {
+            writeCache?.(withKey);
+          } catch {
+            // non-fatal cache persistence failure
+          }
+          return withKey;
+        })
+        .catch((err) => {
+          lastErrors.set(key, {
+            at: nowFn(),
+            message: sanitizeErrorMessage(err?.message || err),
+          });
+          throw err;
+        })
+        .finally(() => {
+          inflight.delete(key);
+        });
+      inflight.set(key, pending);
+    }
+
+    try {
+      const fresh = await pending;
+      return decorate(fresh, { dismissedUpdateKey, cached: false });
+    } catch (err) {
+      if (auto) {
+        return {
+          ok: false,
+          skipped: false,
+          cached: false,
+          hasUpdate: false,
+          dismissed: false,
+          updateKey: "",
+          error: sanitizeErrorMessage(err?.message || err),
+        };
+      }
+      throw err;
+    }
+  }
+
+  function recordApplied(pluginInfo, { channel = "stable", previewBranch = "alpha" } = {}) {
+    lastErrors.clear();
+    if (!pluginInfo) {
+      try {
+        writeCache?.(null);
+      } catch {
+        // non-fatal
+      }
+      return;
+    }
+    const effChannel = channel === "preview" ? "preview" : "stable";
+    const targetBranch =
+      effChannel === "preview"
+        ? sanitizeBranchName(previewBranch, "alpha")
+        : pluginInfo.gitBranch || "main";
+    const entry = {
+      ok: true,
+      checkedAt: new Date(nowFn()).toISOString(),
+      currentVersion: pluginInfo.version || "1.0.0",
+      latestVersion: pluginInfo.version || "1.0.0",
+      hasUpdate: false,
+      hasVersionUpdate: false,
+      hasCommitUpdate: false,
+      hasBranchSwitch: false,
+      updateSource: effChannel === "preview" ? "preview" : "branch",
+      updateChannel: effChannel,
+      targetBranch,
+      defaultBranch: targetBranch,
+      releaseUrl: pluginInfo.repository || DEFAULT_GITHUB_REPO,
+      releaseNotes: "",
+      repository: pluginInfo.repository || DEFAULT_GITHUB_REPO,
+      isGitRepo: Boolean(pluginInfo.isGitRepo),
+      gitBranch: pluginInfo.gitBranch || "",
+      localCommit: pluginInfo.localCommit || "",
+      localCommitShort: pluginInfo.localCommitShort || "",
+      remoteCommit: pluginInfo.localCommit || "",
+      remoteCommitShort: pluginInfo.localCommitShort || "",
+      updateKey: "",
+    };
+    try {
+      writeCache?.(entry);
+    } catch {
+      // non-fatal
+    }
+  }
+
+  return {
+    check,
+    recordApplied,
   };
 }
 

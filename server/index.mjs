@@ -10,7 +10,13 @@ import { FlowBrowserManager, sanitizeErrorMessage } from "./browser.mjs";
 import { FlowJobRunner } from "./job-runner.mjs";
 import { FlowWorkflowStore } from "./workflow-store.mjs";
 import { FlowWorkflowRunner } from "./workflow-runner.mjs";
-import { applyPluginUpdate, checkPluginUpdate, getPluginInfo } from "./updater.mjs";
+import {
+  applyPluginUpdate,
+  computeUpdateKey,
+  createPluginUpdateChecker,
+  getPluginInfo,
+  isUpdateCacheFresh,
+} from "./updater.mjs";
 import { LocalMediaServer, getOrCreateVideoPosterDataUrl } from "./media-server.mjs";
 import { extractVideoKeyframes } from "./frame-extractor.mjs";
 import {
@@ -58,6 +64,41 @@ function parseArgs(argv) {
 
 const opts = parseArgs(process.argv.slice(2));
 const store = new FlowStore(opts.dataDir);
+const pluginUpdateChecker = createPluginUpdateChecker({
+  pluginDir: PLUGIN_ROOT,
+  readCache: () => store.getUpdateCache(),
+  writeCache: (entry) => store.setUpdateCache(entry),
+});
+
+function resolveFreshCachedUpdate(state, pluginInfo) {
+  const settings = state?.settings || {};
+  if (settings.autoCheckUpdates === false) {
+    return null;
+  }
+  const cached = store.getUpdateCache();
+  if (
+    !isUpdateCacheFresh(cached, {
+      channel: settings.updateChannel || "stable",
+      previewBranch: settings.previewBranch || "alpha",
+      pluginInfo,
+    })
+  ) {
+    return null;
+  }
+  const updateKey = cached.updateKey || computeUpdateKey(cached);
+  const dismissed = Boolean(
+    cached.hasUpdate &&
+      updateKey &&
+      settings.dismissedUpdateKey &&
+      settings.dismissedUpdateKey === updateKey
+  );
+  return {
+    ...cached,
+    updateKey,
+    dismissed,
+    cached: true,
+  };
+}
 const browserMgr = new FlowBrowserManager(store);
 const runner = new FlowJobRunner({ store, browserMgr });
 const workflowStore = new FlowWorkflowStore(opts.dataDir);
@@ -210,7 +251,7 @@ function wrapTool(handler) {
   };
 }
 
-function summarizeState(state) {
+function summarizeState(state, cachedUpdate = null) {
   const counts = {
     total: state.jobs.length,
     active: state.jobs.filter((j) => j.status === "running" || j.status === "queued").length,
@@ -221,13 +262,24 @@ function summarizeState(state) {
     state.account?.credits !== null && state.account?.credits !== undefined
       ? `${state.account.credits}`
       : "未知";
-  return [
+  const lines = [
     `Google Flow Studio 状态：`,
     `- 登录状态：${state.auth.status}${email ? ` (${email})` : ""}`,
     `- 剩余积分：${credits}`,
     `- 默认输出目录：${state.outputDir}`,
     `- 任务统计：共 ${counts.total} 条（进行中 ${counts.active}，已完成 ${counts.completed}）`,
-  ].join("\n");
+  ];
+  if (
+    state.settings?.autoCheckUpdates !== false &&
+    cachedUpdate?.hasUpdate &&
+    !cachedUpdate?.dismissed
+  ) {
+    const branchTag = cachedUpdate.targetBranch ? ` [${cachedUpdate.targetBranch}]` : "";
+    lines.push(
+      `- 插件更新：发现新版本 v${cachedUpdate.latestVersion}${branchTag}（当前 v${cachedUpdate.currentVersion}），可在侧边栏一键更新`
+    );
+  }
+  return lines.join("\n");
 }
 
 function summarizeQueue(jobs = []) {
@@ -275,12 +327,14 @@ server.registerTool(
       Promise.resolve(store.getState()),
       getPluginInfo(PLUGIN_ROOT),
     ]);
+    const cachedUpdate = resolveFreshCachedUpdate(state, pluginInfo);
     return {
-      content: [{ type: "text", text: summarizeState(state) }],
+      content: [{ type: "text", text: summarizeState(state, cachedUpdate) }],
       structuredContent: {
         ok: true,
         ...state,
         pluginInfo,
+        cachedUpdate,
         syncProgress: browserMgr.getSyncProgress(),
         focusJobId: focusJobId || null,
         notice: notice || null,
@@ -424,12 +478,14 @@ server.registerTool(
       Promise.resolve(store.getState()),
       getPluginInfo(PLUGIN_ROOT),
     ]);
+    const cachedUpdate = resolveFreshCachedUpdate(state, pluginInfo);
     return {
       content: [{ type: "text", text: "ok" }],
       structuredContent: {
         ok: true,
         ...state,
         pluginInfo,
+        cachedUpdate,
         syncProgress: browserMgr.getSyncProgress(),
       },
     };
@@ -469,6 +525,8 @@ server.registerTool(
       jobCooldownSec: z.number().int().min(0).max(60).optional(),
       updateChannel: z.enum(["stable", "preview"]).optional(),
       previewBranch: z.string().max(80).optional(),
+      autoCheckUpdates: z.boolean().optional(),
+      dismissedUpdateKey: z.string().max(160).optional(),
       outputDir: z.string().optional(),
     },
     _meta: { ui: { visibility: ["app"] } },
@@ -1474,32 +1532,42 @@ server.registerTool(
   {
     title: "Check GitHub for plugin updates",
     description:
-      "App-only tool invoked explicitly by the user to check GitHub Releases/main (stable) or a configured preview branch for updates.",
+      "App-only tool to check GitHub Releases/main (stable) or a configured preview branch for updates. Supports throttled automatic checks (auto=true) with local cache and silent offline fallback.",
     inputSchema: {
       channel: z.enum(["stable", "preview"]).optional(),
       previewBranch: z.string().max(80).optional(),
+      auto: z.boolean().optional(),
+      force: z.boolean().optional(),
     },
     _meta: { ui: { visibility: ["app"] } },
   },
-  wrapTool(async ({ channel, previewBranch } = {}) => {
+  wrapTool(async ({ channel, previewBranch, auto = false, force } = {}) => {
     const settings = store.getState().settings || {};
     const effectiveChannel = channel || settings.updateChannel || "stable";
     const effectivePreviewBranch = previewBranch || settings.previewBranch || "alpha";
-    const res = await checkPluginUpdate({
-      pluginDir: PLUGIN_ROOT,
+    const effectiveForce = force !== undefined ? Boolean(force) : !auto;
+    const res = await pluginUpdateChecker.check({
       proxyServer: settings.proxyServer || "",
       channel: effectiveChannel,
       previewBranch: effectivePreviewBranch,
+      auto: Boolean(auto),
+      force: effectiveForce,
+      autoCheckUpdates: settings.autoCheckUpdates !== false,
+      dismissedUpdateKey: settings.dismissedUpdateKey || "",
     });
+    if (!auto && res.hasUpdate && res.updateKey && settings.dismissedUpdateKey === res.updateKey) {
+      store.updateSettings({ dismissedUpdateKey: "" });
+      res.dismissed = false;
+    }
+    const text = res.skipped
+      ? `自动更新检查已跳过（${res.reason || "disabled"}）`
+      : !res.ok
+        ? `自动检查更新暂时不可用：${res.error || "网络错误"}`
+        : res.hasUpdate
+          ? `发现新版本：v${res.latestVersion} [${res.targetBranch || res.defaultBranch}]（当前 v${res.currentVersion}）`
+          : `已是最新版本：v${res.currentVersion}`;
     return {
-      content: [
-        {
-          type: "text",
-          text: res.hasUpdate
-            ? `发现新版本：v${res.latestVersion} [${res.targetBranch || res.defaultBranch}]（当前 v${res.currentVersion}）`
-            : `已是最新版本：v${res.currentVersion}`,
-        },
-      ],
+      content: [{ type: "text", text }],
       structuredContent: res,
     };
   })
@@ -1529,6 +1597,13 @@ server.registerTool(
       previewBranch: effectivePreviewBranch,
     });
     const pluginInfo = await getPluginInfo(PLUGIN_ROOT);
+    pluginUpdateChecker.recordApplied(pluginInfo, {
+      channel: effectiveChannel,
+      previewBranch: effectivePreviewBranch,
+    });
+    if (res.updated && settings.dismissedUpdateKey) {
+      store.updateSettings({ dismissedUpdateKey: "" });
+    }
     return {
       content: [{ type: "text", text: res.message }],
       structuredContent: { ...res, pluginInfo },
