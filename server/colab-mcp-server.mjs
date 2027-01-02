@@ -389,7 +389,7 @@ export class ColabWebSocketBridge {
       this.activeWs = ws;
       const transport = new ColabWebSocketClientTransport(ws);
       const client = new Client(
-        { name: "google-flow-colab-proxy", version: "1.4.2" },
+        { name: "google-flow-colab-proxy", version: "1.4.3" },
         { capabilities: {} }
       );
 
@@ -1152,7 +1152,7 @@ export function createColabMcpServer({
   const server = new Server(
     {
       name: "google-flow-colab",
-      version: "1.4.2",
+      version: "1.4.3",
     },
     {
       capabilities: {

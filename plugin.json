@@ -1,7 +1,7 @@
 {
   "name": "google-flow",
   "displayName": "Google Flow Studio",
-  "version": "1.4.2",
+  "version": "1.4.3",
   "homepage": "https://github.com/LanceHE6/agy-google-flow",
   "repository": "https://github.com/LanceHE6/agy-google-flow",
   "description": "在 Antigravity 侧边栏直接驱动 Google Flow 与远程 Colab GPU Worker：内置 AI 导演（flow-director Skill + 面板一键入口，一句话端到端产出动漫短剧、MV 与动作复刻）、18 节点创意工作流画布与 AI 双向同步、Nano Banana 生图、默认首选 MiniMax-H3 全模态音画视频/动作复刻（按需回退 Omni/Veo 与 Wan 2.2 Animate / SteadyDancer）、Real-ESRGAN + GPU RIFE 4.9 超分补帧、ACE-Step 1.5 + DiffRhythm 2 双引擎 AI 配乐、MMAudio 音效、TTS 口型同步与 SAM2 人像抠像。",
