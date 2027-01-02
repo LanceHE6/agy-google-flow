@@ -1068,6 +1068,62 @@ test("MCP update_settings maxCreditsPerJob null & browse_directories security bo
     assert.equal(deniedRes.structuredContent.ok, false);
     assert.equal(deniedRes.structuredContent.code, "ACCESS_DENIED");
   }
+
+  // 4. browse_directories with fileFilter: "executable"
+  const execBrowseDir = path.join(dataDir, "exec_pick_dir");
+  const execSubDir = path.join(execBrowseDir, "subdir");
+  fs.mkdirSync(execSubDir, { recursive: true });
+  const fakeExecName = process.platform === "win32" ? "chrome.exe" : "chrome";
+  const fakeExecPath = path.join(execBrowseDir, fakeExecName);
+  fs.writeFileSync(fakeExecPath, Buffer.from("#!/bin/sh\necho ok\n"));
+  if (process.platform !== "win32") {
+    fs.chmodSync(fakeExecPath, 0o755);
+  }
+  const fakeNonExec = path.join(execBrowseDir, "readme.txt");
+  fs.writeFileSync(fakeNonExec, Buffer.from("not executable"));
+  const fakeHidden = path.join(
+    execBrowseDir,
+    process.platform === "win32" ? ".hidden.exe" : ".hidden"
+  );
+  fs.writeFileSync(fakeHidden, Buffer.from("hidden"));
+  if (process.platform !== "win32") {
+    fs.chmodSync(fakeHidden, 0o755);
+  }
+
+  const execRes = await client.callTool({
+    name: "browse_directories",
+    arguments: { path: execBrowseDir, fileFilter: "executable" },
+  });
+  assert.equal(execRes.isError, undefined);
+  assert.deepEqual(
+    execRes.structuredContent.directories.map((d) => d.name),
+    ["subdir"]
+  );
+  assert.deepEqual(
+    execRes.structuredContent.files.map((f) => f.name),
+    [fakeExecName]
+  );
+
+  // Passing the file path itself (even quoted) navigates to its parent directory
+  const fromFileRes = await client.callTool({
+    name: "browse_directories",
+    arguments: { path: ` "${fakeExecPath}" `, fileFilter: "executable" },
+  });
+  assert.equal(fromFileRes.isError, undefined);
+  assert.equal(fromFileRes.structuredContent.currentPath, execBrowseDir);
+  assert.deepEqual(
+    fromFileRes.structuredContent.files.map((f) => f.name),
+    [fakeExecName]
+  );
+
+  // Sensitive root is still rejected when fileFilter: "executable"
+  const execDeniedRes = await client.callTool({
+    name: "browse_directories",
+    arguments: { path: "~/.ssh", fileFilter: "executable" },
+  });
+  assert.equal(execDeniedRes.isError, true);
+  assert.equal(execDeniedRes.structuredContent.ok, false);
+  assert.equal(execDeniedRes.structuredContent.code, "ACCESS_DENIED");
 });
 
 test("MCP server: mcp_config.json registers colab-mcp and flow_configure_remote_worker saves & verifies without leaking token", async (t) => {

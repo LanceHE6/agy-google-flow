@@ -3087,7 +3087,7 @@ export const App: React.FC = () => {
     async (
       targetPath: string,
       createFolder = "",
-      opts: { includeFiles?: boolean } = {}
+      opts: { includeFiles?: boolean; fileFilter?: "video" | "executable" } = {}
     ) => {
       const app = appRef.current;
       if (!app) return;
@@ -3097,6 +3097,7 @@ export const App: React.FC = () => {
         if (targetPath) args.path = targetPath;
         if (createFolder) args.createFolder = createFolder;
         if (opts.includeFiles) args.includeFiles = true;
+        if (opts.fileFilter) args.fileFilter = opts.fileFilter;
         const res = await callServerTool<{
           currentPath?: string;
           parentPath?: string | null;
@@ -3146,7 +3147,7 @@ export const App: React.FC = () => {
         targetNodeId = "",
       }: {
         autoSave?: boolean;
-        mode?: "outputDir" | "download" | "videoFile";
+        mode?: "outputDir" | "download" | "videoFile" | "executableFile";
         downloadPaths?: string[];
         targetNodeId?: string;
       } = {}
@@ -3160,7 +3161,17 @@ export const App: React.FC = () => {
         downloadPaths: Array.isArray(downloadPaths) ? [...downloadPaths] : [],
         targetNodeId,
       });
-      loadDirectoryListing(startPath, "", { includeFiles: mode === "videoFile" });
+      if (mode === "executableFile") {
+        loadDirectoryListing(startPath, "", {
+          includeFiles: true,
+          fileFilter: "executable",
+        });
+      } else {
+        loadDirectoryListing(startPath, "", {
+          includeFiles: mode === "videoFile",
+          ...(mode === "videoFile" ? { fileFilter: "video" } : {}),
+        });
+      }
     },
     [loadDirectoryListing]
   );
@@ -3205,6 +3216,17 @@ export const App: React.FC = () => {
     const app = appRef.current;
     if (!app) return;
     const mode = dirBrowser.mode;
+
+    if (mode === "executableFile") {
+      const chosenFile = String(dirBrowser.selectedFilePath || "").trim();
+      if (!chosenFile) return;
+      setDraftSettings((prev) => ({
+        ...prev,
+        chromeExecutablePath: chosenFile,
+      }));
+      setDirBrowser((prev) => ({ ...prev, open: false, selectedFilePath: "", targetNodeId: "" }));
+      return;
+    }
 
     if (mode === "videoFile") {
       const chosenFile = String(dirBrowser.selectedFilePath || "").trim();
@@ -5237,6 +5259,11 @@ export const App: React.FC = () => {
               autoSave: false,
             })
           }
+          onBrowseChromePath={() =>
+            openDirBrowser(draftSettings.chromeExecutablePath || "", {
+              mode: "executableFile",
+            })
+          }
           onSave={handleSaveSettings}
           onCheckUpdate={handleCheckPluginUpdate}
           onApplyUpdate={() => handleApplyPluginUpdate()}
@@ -5352,8 +5379,11 @@ export const App: React.FC = () => {
           onClose={() => setDirBrowser((prev) => ({ ...prev, open: false }))}
           onNavigate={(targetPath) => {
             if (!dirBrowser.loading) {
+              const isExecMode = dirBrowser.mode === "executableFile";
+              const isVideoMode = dirBrowser.mode === "videoFile";
               loadDirectoryListing(targetPath, "", {
-                includeFiles: dirBrowser.mode === "videoFile",
+                includeFiles: isExecMode || isVideoMode,
+                fileFilter: isExecMode ? "executable" : isVideoMode ? "video" : undefined,
               });
             }
           }}
@@ -5361,6 +5391,19 @@ export const App: React.FC = () => {
             setDirBrowser((prev) => ({ ...prev, selectedFilePath: filePath }))
           }
           onConfirmFile={(filePath) => {
+            if (dirBrowser.mode === "executableFile") {
+              setDraftSettings((prev) => ({
+                ...prev,
+                chromeExecutablePath: filePath,
+              }));
+              setDirBrowser((prev) => ({
+                ...prev,
+                open: false,
+                selectedFilePath: "",
+                targetNodeId: "",
+              }));
+              return;
+            }
             const targetNodeId = String(dirBrowser.targetNodeId || "").trim();
             setDirBrowser((prev) => ({
               ...prev,
@@ -5372,8 +5415,11 @@ export const App: React.FC = () => {
           }}
           onCreateFolder={(name) => {
             if (!dirBrowser.loading) {
+              const isExecMode = dirBrowser.mode === "executableFile";
+              const isVideoMode = dirBrowser.mode === "videoFile";
               loadDirectoryListing(dirBrowser.currentPath, name, {
-                includeFiles: dirBrowser.mode === "videoFile",
+                includeFiles: isExecMode || isVideoMode,
+                fileFilter: isExecMode ? "executable" : isVideoMode ? "video" : undefined,
               });
             }
           }}

@@ -331,7 +331,7 @@ export interface DirBrowserState extends DirListing {
   open: boolean;
   loading: boolean;
   autoSave: boolean;
-  mode: "outputDir" | "download" | "videoFile";
+  mode: "outputDir" | "download" | "videoFile" | "executableFile";
   downloadPaths: string[];
   selectedFilePath?: string;
   targetNodeId?: string;

@@ -3924,6 +3924,37 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
         };
       }
       if (name === "flow_list_models") return defaultModelsResponse();
+      if (name === "browse_directories") {
+        if (args?.fileFilter === "executable") {
+          return {
+            content: [{ type: "text", text: "C:\\Program Files\\Google\\Chrome\\Application" }],
+            structuredContent: {
+              ok: true,
+              currentPath: "C:\\Program Files\\Google\\Chrome\\Application",
+              parentPath: "C:\\Program Files\\Google\\Chrome",
+              shortcuts: [{ label: "Program Files", path: "C:\\Program Files" }],
+              directories: [{ name: "130.0.0.0", path: "C:\\Program Files\\Google\\Chrome\\Application\\130.0.0.0" }],
+              files: [
+                {
+                  name: "chrome.exe",
+                  path: "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+                  size: 3145728,
+                },
+              ],
+            },
+          };
+        }
+        return {
+          content: [{ type: "text", text: "/tmp/flow-outputs" }],
+          structuredContent: {
+            ok: true,
+            currentPath: "/tmp/flow-outputs",
+            parentPath: "/tmp",
+            shortcuts: [],
+            directories: [],
+          },
+        };
+      }
       if (name === "update_settings") {
         storedSettings = { ...storedSettings, ...args };
         return {
@@ -3946,16 +3977,42 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
       const panel = document.getElementById("settings-panel-general");
       const input = document.getElementById("cfg-chrome-path");
       const label = document.querySelector('label[for="cfg-chrome-path"]');
+      const browseBtn = document.getElementById("btn-browse-chrome-path");
       return {
         exists: Boolean(input),
+        browseExists: Boolean(browseBtn),
         labelText: label?.textContent || "",
         placeholder: input?.getAttribute("placeholder") || "",
         hasMiddleDot: (panel?.textContent || "").includes("·") || (input?.getAttribute("placeholder") || "").includes("·"),
       };
     });
     assert.equal(zhCheck.exists, true);
+    assert.equal(zhCheck.browseExists, true);
     assert.equal(zhCheck.labelText, "浏览器路径");
     assert.equal(zhCheck.hasMiddleDot, false);
+
+    // Open executable browser modal in zh-CN and verify title/layer/no middle dots
+    await frame.locator("#btn-browse-chrome-path").click();
+    await frame.locator("#dir-browser-modal").waitFor({ state: "visible" });
+    const zhBrowserCheck = await contentFrame.evaluate(() => {
+      const modal = document.getElementById("dir-browser-modal");
+      const title = modal?.querySelector(".modal-title")?.textContent || "";
+      const dirZ = Number(getComputedStyle(document.getElementById("dir-browser-backdrop")).zIndex);
+      const settingsZ = Number(getComputedStyle(document.getElementById("settings-modal-backdrop")).zIndex);
+      return {
+        title,
+        isOnTop: dirZ > settingsZ,
+        hasMiddleDot: (modal?.textContent || "").includes("·"),
+        hasCreateFolder: Boolean(document.getElementById("dir-new-folder-input")),
+      };
+    });
+    assert.equal(zhBrowserCheck.title, "选择浏览器可执行文件");
+    assert.equal(zhBrowserCheck.isOnTop, true);
+    assert.equal(zhBrowserCheck.hasMiddleDot, false);
+    assert.equal(zhBrowserCheck.hasCreateFolder, false);
+    await frame.locator("#btn-close-dir-browser").click();
+    await frame.locator("#dir-browser-modal").waitFor({ state: "detached" });
+    assert.equal(await frame.locator("#settings-drawer").isVisible(), true);
 
     // Switch language to English and verify label/placeholder update cleanly
     await frame.locator("#cfg-language").click();
@@ -3986,7 +4043,36 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
     assert.equal(enCheck.value, '"D:\\Apps\\Chrome\\chrome.exe"');
     assert.equal(enCheck.hasMiddleDot, false);
 
-    // Clear cfg-chrome-path and confirm it saves empty string
+    // Open executable browser modal in en, pick chrome.exe, confirm, and save
+    await frame.locator("#btn-browse-chrome-path").click();
+    await frame.locator("#dir-browser-modal").waitFor({ state: "visible" });
+    const enBrowserCheck = await contentFrame.evaluate(() => {
+      const modal = document.getElementById("dir-browser-modal");
+      return {
+        title: modal?.querySelector(".modal-title")?.textContent || "",
+        hasMiddleDot: (modal?.textContent || "").includes("·"),
+      };
+    });
+    assert.equal(enBrowserCheck.title, "Select Browser Executable");
+    assert.equal(enBrowserCheck.hasMiddleDot, false);
+    await frame.locator('[data-dir-file]').filter({ hasText: "chrome.exe" }).click();
+    await frame.locator("#btn-dir-confirm").click();
+    await frame.locator("#dir-browser-modal").waitFor({ state: "detached" });
+    assert.equal(await frame.locator("#settings-drawer").isVisible(), true);
+    assert.equal(
+      await frame.locator("#cfg-chrome-path").inputValue(),
+      "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"
+    );
+    await frame.locator("#btn-save-settings").click();
+    await page.waitForTimeout(100);
+    assert.equal(
+      storedSettings.chromeExecutablePath,
+      "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"
+    );
+
+    // Reopen, clear cfg-chrome-path and confirm it saves empty string
+    await frame.locator("#btn-sidebar-settings").click();
+    await frame.locator("#settings-panel-general").waitFor({ state: "visible" });
     await frame.locator("#cfg-chrome-path").fill("");
     await frame.locator("#btn-save-settings").click();
     await page.waitForTimeout(100);

@@ -62,6 +62,7 @@ export interface SettingsModalProps {
   onTestRemoteWorker?: () => void;
   onShutdownRemoteWorker?: () => void;
   onBrowseOutdir: () => void;
+  onBrowseChromePath?: () => void;
   onSave: () => void;
   onCheckUpdate?: () => void;
   onApplyUpdate?: () => void;
@@ -178,6 +179,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onTestRemoteWorker,
   onShutdownRemoteWorker,
   onBrowseOutdir,
+  onBrowseChromePath,
   onSave,
   onCheckUpdate,
   onApplyUpdate,
@@ -492,13 +494,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
                 <div className="field param-span-2">
                   <label htmlFor="cfg-chrome-path">{t("chromeExecutablePathLabel")}</label>
-                  <input
-                    id="cfg-chrome-path"
-                    type="text"
-                    placeholder={t("chromeExecutablePathPlaceholder")}
-                    value={draftSettings.chromeExecutablePath}
-                    onChange={(e) => onChangeField("chromeExecutablePath", e.target.value)}
-                  />
+                  <div className="ref-input-row">
+                    <input
+                      id="cfg-chrome-path"
+                      type="text"
+                      placeholder={t("chromeExecutablePathPlaceholder")}
+                      value={draftSettings.chromeExecutablePath}
+                      onChange={(e) => onChangeField("chromeExecutablePath", e.target.value)}
+                    />
+                    <button
+                      className="btn btn-sm btn-tinted"
+                      id="btn-browse-chrome-path"
+                      type="button"
+                      onClick={onBrowseChromePath}
+                    >
+                      {t("browse")}
+                    </button>
+                  </div>
                 </div>
 
                 <div className="field param-span-2">

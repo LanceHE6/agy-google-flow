@@ -1,5 +1,5 @@
 import * as React from "react";
-import { FileVideo, Folder, HardDrive, X } from "lucide-react";
+import { AppWindow, FileVideo, Folder, HardDrive, X } from "lucide-react";
 import { cn } from "../../lib/cn";
 import { useI18n } from "../../lib/i18n";
 import { buildDirBreadcrumbs } from "../../lib/studio-utils";
@@ -50,14 +50,18 @@ export const DirBrowserModal: React.FC<DirBrowserModalProps> = ({
   }, [dirBrowser.open, dirBrowser.currentPath]);
 
   const isVideoFileMode = dirBrowser.mode === "videoFile";
+  const isExecutableFileMode = dirBrowser.mode === "executableFile";
+  const isFileMode = isVideoFileMode || isExecutableFileMode;
   const files = Array.isArray(dirBrowser.files) ? dirBrowser.files : [];
 
   const title =
     dirBrowser.mode === "download"
       ? `${t("selectDownloadDir")}${dirBrowser.downloadPaths.length > 1 ? ` (${dirBrowser.downloadPaths.length})` : ""}`
-      : isVideoFileMode
-        ? t("selectVideoFile")
-        : t("selectOutputDir");
+      : isExecutableFileMode
+        ? t("selectBrowserExecutable")
+        : isVideoFileMode
+          ? t("selectVideoFile")
+          : t("selectOutputDir");
 
   const handleCreateSubmit = () => {
     const name = dirBrowser.newFolderName.trim();
@@ -171,9 +175,13 @@ export const DirBrowserModal: React.FC<DirBrowserModalProps> = ({
             <div className="muted-text" style={{ padding: 12, textAlign: "center" }}>
               {t("readingDir")}
             </div>
-          ) : dirBrowser.directories.length === 0 && (!isVideoFileMode || files.length === 0) ? (
+          ) : dirBrowser.directories.length === 0 && (!isFileMode || files.length === 0) ? (
             <div className="muted-text" style={{ padding: 12, textAlign: "center" }}>
-              {isVideoFileMode ? t("noVideoFiles") : t("noSubfolders")}
+              {isExecutableFileMode
+                ? t("noExecutableFiles")
+                : isVideoFileMode
+                  ? t("noVideoFiles")
+                  : t("noSubfolders")}
             </div>
           ) : (
             <>
@@ -198,9 +206,11 @@ export const DirBrowserModal: React.FC<DirBrowserModalProps> = ({
                 );
               })}
 
-              {isVideoFileMode && files.length > 0 ? (
+              {isFileMode && files.length > 0 ? (
                 <>
-                  <div className="dir-section-divider">{t("videoFilesDivider")}</div>
+                  <div className="dir-section-divider">
+                    {isExecutableFileMode ? t("executableFilesDivider") : t("videoFilesDivider")}
+                  </div>
                   {files.map((f) => {
                     const isSelected = dirBrowser.selectedFilePath === f.path;
                     return (
@@ -220,7 +230,11 @@ export const DirBrowserModal: React.FC<DirBrowserModalProps> = ({
                           }
                         }}
                       >
-                        <FileVideo size={15} strokeWidth={1.75} aria-hidden="true" />
+                        {isExecutableFileMode ? (
+                          <AppWindow size={15} strokeWidth={1.75} aria-hidden="true" />
+                        ) : (
+                          <FileVideo size={15} strokeWidth={1.75} aria-hidden="true" />
+                        )}
                         <span className="dir-item-name">{f.name}</span>
                         {f.size > 0 ? (
                           <span className="dir-item-meta">{formatBytes(f.size)}</span>
@@ -234,7 +248,7 @@ export const DirBrowserModal: React.FC<DirBrowserModalProps> = ({
           )}
         </div>
 
-        {!isDrivesRoot && !isVideoFileMode ? (
+        {!isDrivesRoot && !isFileMode ? (
           <div className="ref-input-row">
             <input
               id="dir-new-folder-input"
@@ -270,7 +284,7 @@ export const DirBrowserModal: React.FC<DirBrowserModalProps> = ({
             type="button"
             disabled={
               dirBrowser.loading ||
-              (isVideoFileMode
+              (isFileMode
                 ? !dirBrowser.selectedFilePath
                 : !dirBrowser.currentPath || isDrivesRoot)
             }
@@ -278,7 +292,7 @@ export const DirBrowserModal: React.FC<DirBrowserModalProps> = ({
           >
             {dirBrowser.mode === "download"
               ? t("downloadToDir")
-              : isVideoFileMode
+              : isFileMode
                 ? t("selectThisFile")
                 : t("selectThisDir")}
           </button>

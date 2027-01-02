@@ -1334,10 +1334,11 @@ server.registerTool(
       createFolder: z.string().max(120).optional(),
       includeFiles: z.boolean().optional(),
       extensions: z.array(z.string()).optional(),
+      fileFilter: z.enum(["video", "executable"]).optional(),
     },
     _meta: { ui: { visibility: ["app"] } },
   },
-  wrapTool(async ({ path: dirPath, createFolder, includeFiles, extensions }) => {
+  wrapTool(async ({ path: dirPath, createFolder, includeFiles, extensions, fileFilter }) => {
     if (typeof dirPath === "string" && dirPath.includes("\0")) {
       throw new FlowStoreError("INVALID_ARGUMENT", "目录路径包含非法空字节。");
     }
@@ -1348,6 +1349,9 @@ server.registerTool(
     const defaultOut = store.defaultOutputDir;
     const currentOut = store.getState().outputDir || defaultOut;
     const isWin = process.platform === "win32";
+    const isMac = process.platform === "darwin";
+    const isExecFilter = fileFilter === "executable";
+    const wantFiles = includeFiles === true || isExecFilter;
 
     const listWindowsDrives = () => {
       if (!isWin) return [];
@@ -1367,19 +1371,45 @@ server.registerTool(
     };
 
     const buildShortcuts = (winDrives) => {
-      const shortcutCandidates = [
-        { label: "默认输出目录", path: defaultOut },
-        { label: "主目录 (~)", path: home },
-        { label: "Pictures", path: path.join(home, "Pictures") },
-        { label: "Downloads", path: path.join(home, "Downloads") },
-        { label: "code", path: path.join(home, "code") },
-        ...(isWin
-          ? [
-              { label: "全部磁盘", path: "__DRIVES__" },
-              ...winDrives.map((d) => ({ label: d.name, path: d.path })),
-            ]
-          : []),
-      ];
+      let shortcutCandidates;
+      if (isExecFilter) {
+        if (isWin) {
+          shortcutCandidates = [
+            { label: "Program Files", path: process.env.PROGRAMFILES || "C:\\Program Files" },
+            { label: "Program Files (x86)", path: process.env["PROGRAMFILES(X86)"] || "C:\\Program Files (x86)" },
+            { label: "LocalAppData", path: process.env.LOCALAPPDATA || path.join(home, "AppData", "Local") },
+            { label: "全部磁盘", path: "__DRIVES__" },
+            ...winDrives.map((d) => ({ label: d.name, path: d.path })),
+          ];
+        } else if (isMac) {
+          shortcutCandidates = [
+            { label: "Applications", path: "/Applications" },
+            { label: "Applications (~)", path: path.join(home, "Applications") },
+            { label: "主目录 (~)", path: home },
+          ];
+        } else {
+          shortcutCandidates = [
+            { label: "/usr/bin", path: "/usr/bin" },
+            { label: "/snap/bin", path: "/snap/bin" },
+            { label: "/usr/local/bin", path: "/usr/local/bin" },
+            { label: "主目录 (~)", path: home },
+          ];
+        }
+      } else {
+        shortcutCandidates = [
+          { label: "默认输出目录", path: defaultOut },
+          { label: "主目录 (~)", path: home },
+          { label: "Pictures", path: path.join(home, "Pictures") },
+          { label: "Downloads", path: path.join(home, "Downloads") },
+          { label: "code", path: path.join(home, "code") },
+          ...(isWin
+            ? [
+                { label: "全部磁盘", path: "__DRIVES__" },
+                ...winDrives.map((d) => ({ label: d.name, path: d.path })),
+              ]
+            : []),
+        ];
+      }
       return shortcutCandidates.filter((s) => {
         if (s.path === "__DRIVES__") return winDrives.length > 0;
         try {
@@ -1392,8 +1422,19 @@ server.registerTool(
 
     const winDrives = listWindowsDrives();
 
-    const wantFiles = includeFiles === true;
-    const allowedExtSet = wantFiles
+    const makeDrivesResponse = () => ({
+      content: [{ type: "text", text: "__DRIVES__" }],
+      structuredContent: {
+        ok: true,
+        currentPath: "__DRIVES__",
+        parentPath: null,
+        shortcuts: buildShortcuts(winDrives),
+        directories: winDrives,
+        ...(wantFiles ? { files: [] } : {}),
+      },
+    });
+
+    const allowedExtSet = wantFiles && !isExecFilter
       ? new Set(
           (Array.isArray(extensions) && extensions.length > 0
             ? extensions
@@ -1408,23 +1449,35 @@ server.registerTool(
         )
       : null;
 
-    if (isWin && dirPath && dirPath.trim() === "__DRIVES__") {
-      return {
-        content: [{ type: "text", text: "__DRIVES__" }],
-        structuredContent: {
-          ok: true,
-          currentPath: "__DRIVES__",
-          parentPath: null,
-          shortcuts: buildShortcuts(winDrives),
-          directories: winDrives,
-          ...(wantFiles ? { files: [] } : {}),
-        },
-      };
+    const rawDirPath = typeof dirPath === "string" ? dirPath.trim() : "";
+    const unquotedDirPath =
+      rawDirPath.length >= 2 &&
+      ((rawDirPath.startsWith('"') && rawDirPath.endsWith('"')) ||
+        (rawDirPath.startsWith("'") && rawDirPath.endsWith("'")))
+        ? rawDirPath.slice(1, -1).trim()
+        : rawDirPath;
+
+    if (isWin && unquotedDirPath === "__DRIVES__") {
+      return makeDrivesResponse();
     }
 
-    let target = path.resolve(
-      dirPath && dirPath.trim() ? dirPath.trim().replace(/^~(?=\/|$)/, home) : currentOut
-    );
+    const resolveDefaultExecStartDir = () => {
+      const checkDir = (candidate) => {
+        try {
+          return Boolean(candidate && fs.existsSync(candidate) && fs.statSync(candidate).isDirectory());
+        } catch {
+          return false;
+        }
+      };
+      if (isWin) {
+        const pf = process.env.PROGRAMFILES || "C:\\Program Files";
+        return checkDir(pf) ? pf : "__DRIVES__";
+      }
+      if (isMac) {
+        return checkDir("/Applications") ? "/Applications" : home;
+      }
+      return checkDir("/usr/bin") ? "/usr/bin" : home;
+    };
 
     const blockedRoots = [
       path.join(home, ".ssh"),
@@ -1450,12 +1503,47 @@ server.registerTool(
       return false;
     };
 
+    let target;
+    if (isExecFilter && !unquotedDirPath) {
+      const startDir = resolveDefaultExecStartDir();
+      if (isWin && startDir === "__DRIVES__") {
+        return makeDrivesResponse();
+      }
+      target = path.resolve(startDir);
+    } else {
+      target = path.resolve(
+        unquotedDirPath ? unquotedDirPath.replace(/^~(?=[\\/]|$)/, home) : currentOut
+      );
+    }
+
     if (isBlockedPath(target)) {
       throw new FlowStoreError("ACCESS_DENIED", "出于安全限制，不允许浏览该敏感目录。");
     }
 
+    if (isExecFilter && fs.existsSync(target)) {
+      try {
+        const st = fs.statSync(target);
+        if (st.isFile() || (isMac && st.isDirectory() && target.toLowerCase().endsWith(".app"))) {
+          target = path.dirname(target);
+          if (isBlockedPath(target)) {
+            throw new FlowStoreError("ACCESS_DENIED", "出于安全限制，不允许浏览该敏感目录。");
+          }
+        }
+      } catch (err) {
+        if (err instanceof FlowStoreError) throw err;
+      }
+    }
+
     if (!fs.existsSync(target) || !fs.statSync(target).isDirectory()) {
-      target = fs.existsSync(home) ? home : "/";
+      if (isExecFilter) {
+        const fallbackDir = resolveDefaultExecStartDir();
+        if (isWin && fallbackDir === "__DRIVES__") {
+          return makeDrivesResponse();
+        }
+        target = fs.existsSync(fallbackDir) ? fallbackDir : fs.existsSync(home) ? home : "/";
+      } else {
+        target = fs.existsSync(home) ? home : "/";
+      }
     }
 
     if (createFolder && createFolder.trim()) {
@@ -1488,6 +1576,7 @@ server.registerTool(
         let isDir = d.isDirectory();
         let isFile = d.isFile();
         let fileSize = 0;
+        let fileMode = 0;
         if (d.isSymbolicLink()) {
           if (isBlockedPath(full)) continue;
           try {
@@ -1495,18 +1584,35 @@ server.registerTool(
             isDir = st.isDirectory();
             isFile = st.isFile();
             fileSize = st.size;
+            fileMode = st.mode;
           } catch {
             isDir = false;
             isFile = false;
           }
         } else if (wantFiles && isFile) {
           try {
-            fileSize = fs.statSync(full).size;
+            const st = fs.statSync(full);
+            fileSize = st.size;
+            fileMode = st.mode;
           } catch {
             isFile = false;
           }
         }
-        if (isDir) {
+        if (isExecFilter) {
+          if (isMac && isDir && d.name.toLowerCase().endsWith(".app")) {
+            fileEntries.push({ name: d.name, path: full, size: 0 });
+          } else if (isDir) {
+            entries.push({ name: d.name, path: full });
+          } else if (isFile) {
+            if (isWin) {
+              if (path.extname(d.name).toLowerCase() === ".exe") {
+                fileEntries.push({ name: d.name, path: full, size: fileSize });
+              }
+            } else if ((fileMode & 0o111) !== 0) {
+              fileEntries.push({ name: d.name, path: full, size: fileSize });
+            }
+          }
+        } else if (isDir) {
           entries.push({ name: d.name, path: full });
         } else if (wantFiles && isFile) {
           const ext = path.extname(d.name).toLowerCase();
