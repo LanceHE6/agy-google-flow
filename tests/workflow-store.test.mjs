@@ -11,8 +11,10 @@ import {
 } from "../server/workflow-store.mjs";
 import { autoLayoutWorkflowNodes, placeUnpositionedNodes } from "../server/workflow-layout.mjs";
 import {
+  MAX_VIDEO_CONCAT_SLOTS,
   extractTemplateVariables,
   normalizeTemplateVariables,
+  normalizeVideoConcatSlots,
   renderTemplate,
 } from "../server/workflow-schemas.mjs";
 
@@ -983,4 +985,24 @@ test("collectOutputPathsFromNodeOutputs skips voice_gen subtitles SRT text while
     addNodes: [{ type: "voice_gen", config: { mode: "single", text: "你好" } }],
   });
   assert.deepEqual(summary.addedNodeIds, ["voice_1"]);
+});
+
+test("video_concat MAX_VIDEO_CONCAT_SLOTS is 24 and normalizeVideoConcatSlots preserves order, deduplicates, and caps at 24", () => {
+  assert.equal(MAX_VIDEO_CONCAT_SLOTS, 24);
+
+  // 12 slots pass straight through without truncation
+  const twelve = Array.from({ length: 12 }, (_, i) => `clip_${i + 1}`);
+  assert.deepEqual(normalizeVideoConcatSlots(twelve), twelve);
+
+  // Duplicates removed preserving first-seen order
+  assert.deepEqual(
+    normalizeVideoConcatSlots(["clip_a", "clip_b", "clip_a", " clip_c ", "clip_b", ""]),
+    ["clip_a", "clip_b", "clip_c"]
+  );
+
+  // >24 slots truncate cleanly to 24
+  const thirty = Array.from({ length: 30 }, (_, i) => `clip_${i + 1}`);
+  const capped = normalizeVideoConcatSlots(thirty);
+  assert.equal(capped.length, 24);
+  assert.deepEqual(capped, thirty.slice(0, 24));
 });

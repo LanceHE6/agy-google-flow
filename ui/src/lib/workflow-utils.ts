@@ -206,6 +206,8 @@ const STATIC_PORT_SPECS: Record<Exclude<WorkflowNodeType, "template" | "video_co
   },
 };
 
+export const MAX_VIDEO_CONCAT_SLOTS = 24;
+
 export function normalizeVideoConcatSlots(slots?: string[]): string[] {
   const cleaned: string[] = [];
   const seen = new Set<string>();
@@ -227,7 +229,7 @@ export function normalizeVideoConcatSlots(slots?: string[]): string[] {
     }
     idx += 1;
   }
-  return cleaned.slice(0, 10);
+  return cleaned.slice(0, MAX_VIDEO_CONCAT_SLOTS);
 }
 
 export function getNodePortSpec(

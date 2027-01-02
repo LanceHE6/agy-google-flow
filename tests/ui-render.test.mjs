@@ -3995,4 +3995,115 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
     assert.deepEqual(errors, []);
     await context.close();
   });
+
+  await t.test("SettingsModal general tab renders cfg-compress-large-refs cleanly in zh-CN and en without middle dots", async () => {
+    const context = await browser.newContext({ viewport: { width: 1280, height: 860 } });
+    const page = await context.newPage();
+    const errors = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") errors.push(`console.error: ${msg.text()}`);
+    });
+    page.on("pageerror", (err) => errors.push(`pageerror: ${err.message}`));
+
+    await page.goto(server.url);
+
+    let storedSettings = {
+      flowUrl: "https://flow.google.com",
+      proxyServer: "",
+      chromeExecutablePath: "",
+      defaultMode: "image",
+      defaultImageModel: "Nano Banana 3",
+      defaultVideoModel: "Omni 1.2 Flash",
+      defaultAspectRatio: "16:9",
+      defaultCount: 1,
+      outputDir: "/tmp/flow-outputs",
+      language: "zh-CN",
+    };
+
+    await page.exposeFunction("__handleToolCall", async (name, args) => {
+      if (name === "get_state") {
+        return {
+          content: [{ type: "text", text: "ok" }],
+          structuredContent: {
+            auth: { status: "logged_in", accountHint: "studio.user@example.com" },
+            account: { email: "studio.user@example.com", credits: 900, recaptchaReady: true, projects: [] },
+            settings: storedSettings,
+            jobs: [],
+            outputDir: "/tmp/flow-outputs",
+          },
+        };
+      }
+      if (name === "flow_list_models") return defaultModelsResponse();
+      if (name === "update_settings") {
+        storedSettings = { ...storedSettings, ...args };
+        return {
+          content: [{ type: "text", text: "ok" }],
+          structuredContent: { ok: true, settings: storedSettings },
+        };
+      }
+      return { content: [{ type: "text", text: "ok" }], structuredContent: { ok: true } };
+    });
+
+    await page.evaluate(() => window.__mountStudio());
+    const frame = page.frameLocator("#studio-frame");
+    const frameHandle = await page.$("#studio-frame");
+    const contentFrame = await frameHandle.contentFrame();
+
+    await frame.locator("#btn-sidebar-settings").click();
+    await frame.locator("#settings-panel-general").waitFor({ state: "visible" });
+
+    const zhCheck = await contentFrame.evaluate(() => {
+      const panel = document.getElementById("settings-panel-general");
+      const input = document.getElementById("cfg-compress-large-refs");
+      const label = document.querySelector('label[for="cfg-compress-large-refs"]');
+      return {
+        exists: Boolean(input),
+        checked: Boolean(input?.checked),
+        labelText: label?.textContent?.trim() || "",
+        hasMiddleDot: (panel?.textContent || "").includes("·"),
+      };
+    });
+    assert.equal(zhCheck.exists, true);
+    assert.equal(zhCheck.checked, true);
+    assert.equal(zhCheck.labelText, "上传前压缩超大参考图");
+    assert.equal(zhCheck.hasMiddleDot, false);
+
+    // Switch to English, uncheck, and save
+    await frame.locator("#cfg-language").click();
+    await frame.locator('#cfg-language-menu [data-select-option="en"]').click();
+    await frame.locator("#cfg-compress-large-refs").uncheck();
+    await frame.locator("#btn-save-settings").click();
+    await page.waitForTimeout(100);
+
+    assert.equal(storedSettings.compressLargeReferenceImages, false);
+
+    // Reopen and verify English label, unchecked persisted state, zero middle dots
+    await frame.locator("#btn-sidebar-settings").click();
+    await frame.locator("#settings-panel-general").waitFor({ state: "visible" });
+
+    const enCheck = await contentFrame.evaluate(() => {
+      const panel = document.getElementById("settings-panel-general");
+      const input = document.getElementById("cfg-compress-large-refs");
+      const label = document.querySelector('label[for="cfg-compress-large-refs"]');
+      return {
+        exists: Boolean(input),
+        checked: Boolean(input?.checked),
+        labelText: label?.textContent?.trim() || "",
+        hasMiddleDot: (panel?.textContent || "").includes("·"),
+      };
+    });
+    assert.equal(enCheck.exists, true);
+    assert.equal(enCheck.checked, false);
+    assert.equal(enCheck.labelText, "Compress large reference images before upload");
+    assert.equal(enCheck.hasMiddleDot, false);
+
+    // Re-check and save
+    await frame.locator("#cfg-compress-large-refs").check();
+    await frame.locator("#btn-save-settings").click();
+    await page.waitForTimeout(100);
+    assert.equal(storedSettings.compressLargeReferenceImages, true);
+
+    assert.deepEqual(errors, []);
+    await context.close();
+  });
 });

@@ -791,3 +791,27 @@ test("FlowStore settings chromeExecutablePath defaults empty, sanitizes quotes/c
   reloaded.updateSettings({ chromeExecutablePath: "   " });
   assert.equal(new FlowStore(dir).getState().settings.chromeExecutablePath, "");
 });
+
+test("FlowStore settings compressLargeReferenceImages defaults true, migrates legacy state, toggles, and persists", (t) => {
+  const dir = makeTempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const store = new FlowStore(dir);
+  assert.equal(store.getState().settings.compressLargeReferenceImages, true);
+
+  store.updateSettings({ compressLargeReferenceImages: false });
+  assert.equal(store.getState().settings.compressLargeReferenceImages, false);
+
+  const reloadedFalse = new FlowStore(dir);
+  assert.equal(reloadedFalse.getState().settings.compressLargeReferenceImages, false);
+
+  reloadedFalse.updateSettings({ compressLargeReferenceImages: true });
+  assert.equal(new FlowStore(dir).getState().settings.compressLargeReferenceImages, true);
+
+  // Legacy state.json missing compressLargeReferenceImages should default to true
+  const statePath = path.join(dir, "state.json");
+  const raw = JSON.parse(fs.readFileSync(statePath, "utf8"));
+  delete raw.settings.compressLargeReferenceImages;
+  fs.writeFileSync(statePath, JSON.stringify(raw, null, 2), "utf8");
+  assert.equal(new FlowStore(dir).getState().settings.compressLargeReferenceImages, true);
+});

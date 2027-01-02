@@ -301,6 +301,8 @@ export const FrameExtractConfigSchema = z
   })
   .default({ mode: "last", percent: 50 });
 
+export const MAX_VIDEO_CONCAT_SLOTS = 24;
+
 export function normalizeVideoConcatSlots(slots) {
   const cleaned = [];
   const seen = new Set();
@@ -322,7 +324,7 @@ export function normalizeVideoConcatSlots(slots) {
     }
     idx += 1;
   }
-  return cleaned.slice(0, 10);
+  return cleaned.slice(0, MAX_VIDEO_CONCAT_SLOTS);
 }
 
 export const VideoConcatConfigSchema = z

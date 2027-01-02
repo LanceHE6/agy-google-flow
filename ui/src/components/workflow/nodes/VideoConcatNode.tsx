@@ -5,6 +5,7 @@ import { useI18n } from "../../../lib/i18n";
 import { basenameOf } from "../../../lib/studio-utils";
 import type { VideoConcatNodeConfig, VideoConcatTransition } from "../../../lib/workflow-types";
 import {
+  MAX_VIDEO_CONCAT_SLOTS,
   normalizeVideoConcatSlots,
   type RfWorkflowNode,
   useWorkflowRuntime,
@@ -100,7 +101,7 @@ export const VideoConcatNode: React.FC<NodeProps<RfWorkflowNode>> = ({ id, data,
   };
 
   const addSlot = () => {
-    if (slots.length >= 10) return;
+    if (slots.length >= MAX_VIDEO_CONCAT_SLOTS) return;
     const next = [...slots, nextSlotId(slots)];
     runtime.onUpdateNodeConfig(id, (prev) => ({ ...prev, slots: next }));
   };
@@ -132,7 +133,7 @@ export const VideoConcatNode: React.FC<NodeProps<RfWorkflowNode>> = ({ id, data,
             <button
               type="button"
               className="btn btn-xs"
-              disabled={runtime.isPreset || slots.length >= 10}
+              disabled={runtime.isPreset || slots.length >= MAX_VIDEO_CONCAT_SLOTS}
               onClick={addSlot}
             >
               <Plus size={11} strokeWidth={2} aria-hidden="true" />

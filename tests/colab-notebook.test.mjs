@@ -2833,3 +2833,362 @@ print("CELL3_VOICE_GEN_OK")
     assert.deepEqual(variantNb.cells, nb.cells, `${file} cells drifted from google_flow_worker.ipynb`);
   }
 });
+
+test("Colab Cell 4 tunnel reachability check, retry, ngrok auto-fallback, and variant sync", () => {
+  const { nb } = loadNotebook();
+  const cell4 = nb.cells.find((c) => c.id === "cell-4-launch-tunnel");
+  assert.ok(cell4, "cell-4-launch-tunnel missing");
+  const cell4Src = getCellSource(cell4);
+
+  const testPy = `
+import ast, io, json, subprocess, sys, urllib.error, urllib.request
+
+src = sys.stdin.read()
+tree = ast.parse(src)
+wanted = {
+    "_terminate_proc_safely",
+    "_verify_tunnel_public_reachability",
+    "_start_ngrok_once",
+    "_select_tunnel_with_fallback",
+}
+ns = {"subprocess": subprocess, "json": json, "urllib": urllib, "time": __import__("time")}
+for node in tree.body:
+    if isinstance(node, ast.FunctionDef) and node.name in wanted:
+        mod = ast.Module(body=[node], type_ignores=[])
+        exec(compile(mod, "<cell4>", "exec"), ns)
+
+assert wanted.issubset(ns.keys()), f"Missing helpers in cell4: {wanted - set(ns.keys())}"
+
+terminate = ns["_terminate_proc_safely"]
+verify = ns["_verify_tunnel_public_reachability"]
+start_ngrok_once = ns["_start_ngrok_once"]
+select = ns["_select_tunnel_with_fallback"]
+
+class FakeResp:
+    def __init__(self, body, status=200):
+        self._body = body.encode("utf-8") if isinstance(body, str) else body
+        self.status = status
+    def read(self):
+        return self._body
+    def __enter__(self):
+        return self
+    def __exit__(self, *args):
+        return False
+
+class TrackingHTTPError(urllib.error.HTTPError):
+    def __init__(self, url, code, msg):
+        super().__init__(url, code, msg, hdrs=None, fp=io.BytesIO(b""))
+        self.closed = False
+    def close(self):
+        self.closed = True
+        super().close()
+
+# 1. Invalid URL
+assert verify("") == (False, "invalid_url")
+
+# 2. DoH NXDOMAIN (Status: 3) -> (False, "nxdomain")
+def doh_nxdomain(req, timeout=3):
+    assert isinstance(req, str) and "dns.google/resolve" in req
+    return FakeResp(json.dumps({"Status": 3}))
+
+assert verify("https://dead.trycloudflare.com", timeout_sec=0.5, poll_interval=0.05, urlopen_fn=doh_nxdomain) == (False, "nxdomain")
+
+# 3. DoH failure falls back to direct HTTPS probe; 401 and 200 both count as (True, "ok"); HTTPError.close() called
+err_401_box = []
+def doh_fail_then_401(req, timeout=3):
+    if isinstance(req, str) and "dns.google/resolve" in req:
+        raise OSError("dns blocked")
+    assert isinstance(req, urllib.request.Request)
+    assert req.full_url == "https://live-401.trycloudflare.com/v1/health"
+    assert req.get_header("Ngrok-skip-browser-warning") == "1"
+    e = TrackingHTTPError(req.full_url, 401, "Unauthorized")
+    err_401_box.append(e)
+    raise e
+
+assert verify("https://live-401.trycloudflare.com/", timeout_sec=1.0, poll_interval=0.05, urlopen_fn=doh_fail_then_401) == (True, "ok")
+assert len(err_401_box) == 1 and err_401_box[0].closed is True, "HTTPError.close() not called on 401"
+
+# Non-401 HTTPError also calls close()
+err_502_box = []
+def doh_fail_then_502(req, timeout=3):
+    if isinstance(req, str) and "dns.google/resolve" in req:
+        raise OSError("dns blocked")
+    e = TrackingHTTPError(req.full_url, 502, "Bad Gateway")
+    err_502_box.append(e)
+    raise e
+
+assert verify("https://bad-502.trycloudflare.com", timeout_sec=0.5, poll_interval=0.05, urlopen_fn=doh_fail_then_502) == (False, "http_502")
+assert len(err_502_box) >= 1 and all(e.closed is True for e in err_502_box), "HTTPError.close() not called on non-401"
+
+def doh_fail_then_200(req, timeout=3):
+    if isinstance(req, str) and "dns.google/resolve" in req:
+        raise OSError("dns blocked")
+    return FakeResp('{"status":"ok"}', status=200)
+
+assert verify("https://live-200.trycloudflare.com", timeout_sec=1.0, poll_interval=0.05, urlopen_fn=doh_fail_then_200) == (True, "ok")
+
+# 4. DoH Status: 0 with Answer + HTTPS 401 -> (True, "ok")
+def doh_ok_then_401(req, timeout=3):
+    if isinstance(req, str) and "dns.google/resolve" in req:
+        return FakeResp(json.dumps({"Status": 0, "Answer": [{"name": "ok.trycloudflare.com", "data": "104.16.0.1"}]}))
+    raise TrackingHTTPError(req.full_url, 401, "Unauthorized")
+
+assert verify("https://ok.trycloudflare.com", timeout_sec=1.0, poll_interval=0.05, urlopen_fn=doh_ok_then_401) == (True, "ok")
+
+# 5. _start_ngrok_once uses timeout=15 and suppresses exception chaining via 'from None'
+captured_run_kwargs = {}
+secret_ng_tok = "ng_secret_no_leak_xyz_123"
+class FakeSubprocess:
+    CalledProcessError = subprocess.CalledProcessError
+    TimeoutExpired = subprocess.TimeoutExpired
+    DEVNULL = subprocess.DEVNULL
+    PIPE = subprocess.PIPE
+    STDOUT = subprocess.STDOUT
+    @staticmethod
+    def run(cmd, **kwargs):
+        captured_run_kwargs.update(kwargs)
+        raise subprocess.CalledProcessError(1, cmd, stderr=f"bad token {secret_ng_tok}")
+
+ns["_ensure_ngrok_bin"] = lambda: "/content/ngrok"
+ns["subprocess"] = FakeSubprocess
+ng_err = None
+try:
+    start_ngrok_once(8788, secret_ng_tok)
+except RuntimeError as exc:
+    ng_err = exc
+finally:
+    ns["subprocess"] = subprocess
+
+assert ng_err is not None, "Expected RuntimeError from _start_ngrok_once"
+assert captured_run_kwargs.get("timeout") == 15, f"Expected timeout=15, got {captured_run_kwargs}"
+assert secret_ng_tok not in str(ng_err), "NGROK_AUTHTOKEN leaked in RuntimeError message!"
+assert ng_err.__cause__ is None, "Expected __cause__ to be None"
+assert getattr(ng_err, "__suppress_context__", False) is True, "__suppress_context__ must be True!"
+import traceback as _tb
+_formatted_tb = "".join(_tb.format_exception(type(ng_err), ng_err, ng_err.__traceback__))
+assert secret_ng_tok not in _formatted_tb, "NGROK_AUTHTOKEN leaked in formatted traceback!"
+
+# 6. _terminate_proc_safely: TimeoutExpired -> kill() -> wait(timeout=2.0) and closes stdout
+class FakeStdout:
+    def __init__(self):
+        self.closed = False
+    def close(self):
+        self.closed = True
+
+class StubbornProc:
+    def __init__(self):
+        self.events = []
+        self.stdout = FakeStdout()
+        self.wait_calls = 0
+    def poll(self):
+        return None
+    def terminate(self):
+        self.events.append("terminate")
+    def kill(self):
+        self.events.append("kill")
+    def wait(self, timeout=None):
+        self.wait_calls += 1
+        self.events.append(("wait", timeout))
+        if self.wait_calls == 1:
+            raise subprocess.TimeoutExpired(cmd="cloudflared", timeout=timeout)
+        return 0
+
+sp = StubbornProc()
+terminate(sp)
+assert sp.events == ["terminate", ("wait", 3.0), "kill", ("wait", 2.0)], f"Unexpected reap sequence: {sp.events}"
+assert sp.stdout.closed is True, "proc.stdout was not closed"
+
+# 7. _select_tunnel_with_fallback: 1st cloudflared fails, 2nd succeeds (terminates 1st)
+class FakeProc:
+    def __init__(self, name):
+        self.name = name
+        self.terminated = False
+    def poll(self):
+        return 0 if self.terminated else None
+    def terminate(self):
+        self.terminated = True
+
+cf_procs = []
+cf_urls = ["https://cf1.trycloudflare.com", "https://cf2.trycloudflare.com"]
+terminated = []
+logs = []
+
+def start_cf_1(port, cf_bin):
+    p = FakeProc(f"cf_{len(cf_procs)+1}")
+    cf_procs.append(p)
+    return (p, cf_urls[len(cf_procs)-1])
+
+def verify_cf_2nd_ok(url, timeout_sec=12.0):
+    return (True, "ok") if url == "https://cf2.trycloudflare.com" else (False, "nxdomain")
+
+proc, url, active = select(
+    8788, "/content/cloudflared", "cloudflared",
+    lambda: "",
+    start_cf_1,
+    lambda port, tok: (_ for _ in ()).throw(AssertionError("should not call ngrok")),
+    verify_cf_2nd_ok,
+    terminate_fn=lambda p: terminated.append(p.name),
+    log_fn=logs.append,
+)
+assert active == "cloudflared" and url == "https://cf2.trycloudflare.com"
+assert proc is cf_procs[1]
+assert terminated == ["cf_1"], f"Expected only cf_1 terminated, got {terminated}"
+assert any("自动重试换新域名" in msg for msg in logs)
+
+# 8. 2 cloudflared fail + ngrok token present -> auto-falls back to ngrok (terminates both cf procs, never leaks token)
+cf_procs2 = []
+terminated2 = []
+logs2 = []
+secret_tok = "ngrok_super_secret_token_987654"
+ngrok_seen = []
+
+def start_cf_fail(port, cf_bin):
+    p = FakeProc(f"cf_{len(cf_procs2)+1}")
+    cf_procs2.append(p)
+    return (p, f"https://dead{len(cf_procs2)}.trycloudflare.com")
+
+def start_ng_ok(port, tok):
+    ngrok_seen.append(tok)
+    return (FakeProc("ngrok_1"), "https://fb.ngrok-free.app")
+
+proc2, url2, active2 = select(
+    8788, "/content/cloudflared", "cloudflared",
+    lambda: secret_tok,
+    start_cf_fail,
+    start_ng_ok,
+    lambda u, timeout_sec=12.0: (True, "ok") if "ngrok" in u else (False, "nxdomain"),
+    terminate_fn=lambda p: terminated2.append(p.name),
+    log_fn=logs2.append,
+)
+assert active2 == "ngrok" and url2 == "https://fb.ngrok-free.app"
+assert ngrok_seen == [secret_tok]
+assert terminated2 == ["cf_1", "cf_2"], f"Expected both cf procs terminated, got {terminated2}"
+assert all(secret_tok not in m for m in logs2), "NGROK_AUTHTOKEN leaked in logs!"
+
+# 9. start_cloudflared_fn raising RuntimeError retries on attempt 2 and falls back to ngrok when token exists
+cf_start_calls = []
+logs_err = []
+def start_cf_raises(port, cf_bin):
+    cf_start_calls.append(len(cf_start_calls) + 1)
+    raise RuntimeError("cloudflared exit=1")
+
+proc_e, url_e, active_e = select(
+    8788, "/content/cloudflared", "cloudflared",
+    lambda: secret_tok,
+    start_cf_raises,
+    lambda port, tok: (FakeProc("ng_fb"), "https://fb-after-crash.ngrok-free.app"),
+    lambda u, timeout_sec=12.0: (True, "ok"),
+    terminate_fn=lambda p: None,
+    log_fn=logs_err.append,
+)
+assert cf_start_calls == [1, 2], f"Expected 2 cloudflared attempts, got {cf_start_calls}"
+assert active_e == "ngrok" and url_e == "https://fb-after-crash.ngrok-free.app"
+assert all(secret_tok not in m for m in logs_err)
+
+# 10. Both cloudflared + fallback ngrok failing terminates fallback ngrok proc
+term_both_fail = []
+both_fail_msg = ""
+try:
+    select(
+        8788, "/content/cloudflared", "cloudflared",
+        lambda: secret_tok,
+        lambda port, cf_bin: (FakeProc("cf_x"), "https://dead.trycloudflare.com"),
+        lambda port, tok: (FakeProc("ng_fb_fail"), "https://dead.ngrok-free.app"),
+        lambda u, timeout_sec=12.0: (False, "unreachable"),
+        terminate_fn=lambda p: term_both_fail.append(p.name),
+        log_fn=lambda m: None,
+    )
+except RuntimeError as exc:
+    both_fail_msg = str(exc)
+
+assert term_both_fail == ["cf_x", "cf_x", "ng_fb_fail"], f"Expected fallback ngrok terminated, got {term_both_fail}"
+assert secret_tok not in both_fail_msg and "ngrok" in both_fail_msg.lower()
+
+# 11. Direct provider="ngrok" succeeds when reachable and terminates+raises when unreachable
+proc_ng_dir, url_ng_dir, act_ng_dir = select(
+    8788, "/content/cloudflared", "ngrok",
+    lambda: secret_tok,
+    lambda port, cf_bin: (_ for _ in ()).throw(AssertionError("should not call cloudflared")),
+    lambda port, tok: (FakeProc("ng_direct_ok"), "https://direct.ngrok-free.app"),
+    lambda u, timeout_sec=12.0: (True, "ok"),
+    terminate_fn=lambda p: None,
+    log_fn=lambda m: None,
+)
+assert act_ng_dir == "ngrok" and url_ng_dir == "https://direct.ngrok-free.app" and proc_ng_dir.name == "ng_direct_ok"
+
+term_ng_dir = []
+ng_dir_err = ""
+try:
+    select(
+        8788, "/content/cloudflared", "ngrok",
+        lambda: secret_tok,
+        lambda port, cf_bin: (_ for _ in ()).throw(AssertionError("should not call cloudflared")),
+        lambda port, tok: (FakeProc("ng_direct_bad"), "https://bad.ngrok-free.app"),
+        lambda u, timeout_sec=12.0: (False, "http_502"),
+        terminate_fn=lambda p: term_ng_dir.append(p.name),
+        log_fn=lambda m: None,
+    )
+except RuntimeError as exc:
+    ng_dir_err = str(exc)
+
+assert term_ng_dir == ["ng_direct_bad"]
+assert "http_502" in ng_dir_err and secret_tok not in ng_dir_err
+
+# 12. 2 cloudflared fail + no ngrok token -> raises RuntimeError mentioning NGROK_AUTHTOKEN
+cf_procs3 = []
+terminated3 = []
+raised_msg = ""
+try:
+    select(
+        8788, "/content/cloudflared", "cloudflared",
+        lambda: "",
+        lambda port, cf_bin: (cf_procs3.append(FakeProc(f"cf_{len(cf_procs3)+1}")) or cf_procs3[-1], f"https://dead{len(cf_procs3)}.trycloudflare.com"),
+        lambda port, tok: (_ for _ in ()).throw(AssertionError("should not call ngrok")),
+        lambda u, timeout_sec=12.0: (False, "nxdomain"),
+        terminate_fn=lambda p: terminated3.append(p.name),
+        log_fn=lambda m: None,
+    )
+except RuntimeError as exc:
+    raised_msg = str(exc)
+
+assert "NGROK_AUTHTOKEN" in raised_msg, f"Expected NGROK_AUTHTOKEN hint, got: {raised_msg}"
+assert terminated3 == ["cf_1", "cf_2"]
+
+print("CELL4_TUNNEL_OK")
+`;
+
+  let stdout = "";
+  let lastErr = null;
+  for (const pyBin of ["python3", "python"]) {
+    try {
+      stdout = execFileSync(pyBin, ["-c", testPy], {
+        input: cell4Src,
+        encoding: "utf8",
+      });
+      lastErr = null;
+      break;
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  if (lastErr) throw lastErr;
+  assert.equal(stdout.trim(), "CELL4_TUNNEL_OK");
+
+  // Ensure banner preserves watchOutputPattern compatibility & token is never printed
+  assert.ok(cell4Src.includes("Worker URL        : {tunnel_url}"));
+  assert.ok(cell4Src.includes("Bearer Token      : {WORKER_TOKEN}"));
+  assert.ok(cell4Src.includes("[Tunnel] {active_provider} 进程已退出"));
+  assert.equal(/print\([^)]*(?:ngrok_tok|fallback_tok|NGROK_AUTHTOKEN)/.test(cell4Src), false);
+
+  // All 4 GPU notebook variants must stay byte-identical in cells
+  const colabDir = path.dirname(NOTEBOOK_PATH);
+  for (const { file, gpuType } of [
+    { file: "google_flow_worker_g4.ipynb", gpuType: "G4" },
+    { file: "google_flow_worker_a100.ipynb", gpuType: "A100" },
+    { file: "google_flow_worker_t4.ipynb", gpuType: "T4" },
+  ]) {
+    const variantNb = JSON.parse(fs.readFileSync(path.join(colabDir, file), "utf8"));
+    assert.equal(variantNb.metadata?.colab?.gpuType, gpuType);
+    assert.deepEqual(variantNb.cells, nb.cells, `${file} cells drifted from google_flow_worker.ipynb`);
+  }
+});

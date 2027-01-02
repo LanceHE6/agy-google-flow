@@ -587,6 +587,7 @@ export class FlowStore {
         flowUrl: DEFAULT_FLOW_URL,
         proxyServer: "",
         chromeExecutablePath: "",
+        compressLargeReferenceImages: true,
         defaultMode: "image",
         defaultImageModel: DEFAULT_IMAGE_MODEL,
         defaultVideoModel: DEFAULT_VIDEO_MODEL,
@@ -702,6 +703,10 @@ export class FlowStore {
             typeof parsedSettings.chromeExecutablePath === "string"
               ? sanitizeExecutablePathInput(parsedSettings.chromeExecutablePath)
               : "",
+          compressLargeReferenceImages:
+            typeof parsedSettings.compressLargeReferenceImages === "boolean"
+              ? parsedSettings.compressLargeReferenceImages
+              : true,
           autoCheckUpdates:
             parsedSettings.autoCheckUpdates === undefined
               ? true
@@ -1155,6 +1160,9 @@ export class FlowStore {
     }
     if (patch.autoTranslatePrompt !== undefined) {
       next.autoTranslatePrompt = Boolean(patch.autoTranslatePrompt);
+    }
+    if (patch.compressLargeReferenceImages !== undefined) {
+      next.compressLargeReferenceImages = Boolean(patch.compressLargeReferenceImages);
     }
     if (patch.language === "zh-CN" || patch.language === "en") {
       next.language = patch.language;

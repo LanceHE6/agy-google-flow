@@ -501,6 +501,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   />
                 </div>
 
+                <div className="field param-span-2">
+                  <label className="wf-checkbox-row" htmlFor="cfg-compress-large-refs">
+                    <input
+                      id="cfg-compress-large-refs"
+                      type="checkbox"
+                      checked={draftSettings.compressLargeReferenceImages !== false}
+                      onChange={(e) => onChangeField("compressLargeReferenceImages", e.target.checked)}
+                    />
+                    <span>{t("compressLargeRefsLabel")}</span>
+                  </label>
+                </div>
+
                 <div className="field">
                   <label htmlFor="cfg-browser-mode">{t("browserModeLabel")}</label>
                   <SettingsDropdown

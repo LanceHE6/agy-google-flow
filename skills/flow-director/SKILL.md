@@ -81,7 +81,7 @@ description: >-
      - 运镜动作：例如缓推（slow push-in）、缓拉（slow pull-back）、微摇（subtle pan）、静止呼吸（locked-off breathing hold）。
    - **180° 轴线铁律**：同场戏中角色左右站位（如角色 A 恒在画面左侧向右看，角色 B 恒在画面右侧向左看）与视线朝向跨镜严禁穿轴反转。
 3. **按 5 秒单窗切分总时长**：
-   - `5s` = `1 × 5s`（仅当无外挂配音、无外挂 BGM、未静音原声、未开启 `loudnessNormalize` 且无字幕时直连输出/超分并省略 `video_concat`），`10s` = `2 × 5s`，`15s` = `3 × 5s`，`20s` = `4 × 5s`（单个 `video_concat` 节点最多支持 10 槽，常规短片建议 2–6 段）。
+   - `5s` = `1 × 5s`（仅当无外挂配音、无外挂 BGM、未静音原声、未开启 `loudnessNormalize` 且无字幕时直连输出/超分并省略 `video_concat`），`10s` = `2 × 5s`，`15s` = `3 × 5s`，`20s` = `4 × 5s`（单个 `video_concat` 节点最多支持 24 槽，常规短片建议 2–6 段）。
    - 每段 5s 聚焦 1 个核心戏剧动作或 1–2 个紧密衔接的小节拍，保证情绪起承转合清晰。
 4. **角色、场景与台词节奏**：
    - **角色锚点**：为每位出场角色设定高辨识度的外观特征（轮廓、发色/发型、标志性服装或配饰），便于跨角度锁脸与锁装；走 `qwen_tts` 时同步规划每个角色的声线方案（中文短剧优先绑定 `CustomVoice` 内置声优，如 `Serena` / `Vivian` / `Uncle_Fu` / `Dylan` / `Eric` / `Ryan` / `Aiden` / `Ono_Anna` / `Sohee`，搭配逐句强情绪 `line.instruct`；需定制新声线或克隆外部音频时再选 `VoiceDesign` `voiceSource: "design"` 或 `Base` `voiceSource: "clone"`）。

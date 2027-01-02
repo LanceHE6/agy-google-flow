@@ -1,5 +1,8 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import crypto from "node:crypto";
+import { execFileSync } from "node:child_process";
 import {
   FlowBrowserError,
   extractGenerationMedia,
@@ -12,6 +15,7 @@ import {
   parseBatchExecuteResponse,
 } from "./browser.mjs";
 import { validateMediaInputPaths } from "./store.mjs";
+import { resolveFfmpegBinary } from "./video-concat.mjs";
 
 const IMAGE_SUBMIT_RPCS = new Set(["ogiZ0b"]);
 const VIDEO_SUBMIT_RPCS = new Set(["YhhmEf", "eb1hJf", "nprQif", "MZZa6b"]);
@@ -32,6 +36,146 @@ export const DRAWER_MAX_REFRESHES = 5;
 export const PROMPT_CHIP_BIND_TIMEOUT_MS = 10000;
 export const PROMPT_VERIFY_POLL_TIMEOUT_MS = 2500;
 export const PROMPT_VERIFY_POLL_INTERVAL_MS = 250;
+export const REFERENCE_COMPRESS_MAX_BYTES = 1536 * 1024;
+export const REFERENCE_COMPRESS_MAX_DIM = 1600;
+
+export function isAnimatedWebpFile(filePath) {
+  if (path.extname(String(filePath || "")).toLowerCase() !== ".webp") return false;
+  let fd = null;
+  try {
+    fd = fs.openSync(filePath, "r");
+    const header = Buffer.alloc(64);
+    const bytesRead = fs.readSync(fd, header, 0, 64, 0);
+    if (bytesRead < 21) return false;
+    if (header.toString("ascii", 0, 4) !== "RIFF") return false;
+    if (header.toString("ascii", 8, 12) !== "WEBP") return false;
+    if (header.toString("ascii", 12, 16) !== "VP8X") return false;
+    return (header[20] & 0x02) !== 0;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close error
+      }
+    }
+  }
+}
+
+export function prepareReferenceImageForUpload(
+  filePath,
+  {
+    enabled = false,
+    maxBytes = REFERENCE_COMPRESS_MAX_BYTES,
+    maxDimension = REFERENCE_COMPRESS_MAX_DIM,
+    tempDir = os.tmpdir(),
+    ffmpegBin = null,
+    execFileSyncFn = execFileSync,
+  } = {}
+) {
+  if (!enabled || !filePath) {
+    return { path: filePath, tempFile: null, compressed: false, originalBytes: 0, outputBytes: 0 };
+  }
+  let stat;
+  try {
+    stat = fs.statSync(filePath);
+  } catch {
+    return { path: filePath, tempFile: null, compressed: false, originalBytes: 0, outputBytes: 0 };
+  }
+  if (!stat.isFile()) {
+    return { path: filePath, tempFile: null, compressed: false, originalBytes: 0, outputBytes: 0 };
+  }
+  const ext = path.extname(filePath).toLowerCase();
+  if (ext === ".gif" || (ext === ".webp" && isAnimatedWebpFile(filePath)) || stat.size <= maxBytes) {
+    return {
+      path: filePath,
+      tempFile: null,
+      compressed: false,
+      originalBytes: stat.size,
+      outputBytes: stat.size,
+    };
+  }
+  let bin = "";
+  try {
+    bin = ffmpegBin || resolveFfmpegBinary();
+  } catch {
+    return {
+      path: filePath,
+      tempFile: null,
+      compressed: false,
+      originalBytes: stat.size,
+      outputBytes: stat.size,
+    };
+  }
+  if (!bin) {
+    return {
+      path: filePath,
+      tempFile: null,
+      compressed: false,
+      originalBytes: stat.size,
+      outputBytes: stat.size,
+    };
+  }
+  const outPath = path.join(
+    tempDir,
+    `flow_ref_cmp_${process.pid}_${Date.now()}_${crypto.randomBytes(4).toString("hex")}.jpg`
+  );
+  // Composite RGBA onto opaque white before JPEG encoding so transparent cutouts
+  // never flatten to black or uninitialized junk pixels while opaque RGBA PNGs still compress.
+  const vfFilter =
+    `format=rgba,scale='min(${maxDimension},iw)':'min(${maxDimension},ih)':force_original_aspect_ratio=decrease,` +
+    `split[bg][fg];[bg]drawbox=x=0:y=0:w=iw:h=ih:color=white:t=fill:replace=1[w];[w][fg]overlay=format=auto`;
+  try {
+    execFileSyncFn(
+      bin,
+      [
+        "-y",
+        "-v",
+        "error",
+        "-i",
+        filePath,
+        "-vf",
+        vfFilter,
+        "-q:v",
+        "3",
+        "-frames:v",
+        "1",
+        outPath,
+      ],
+      { timeout: 15000, windowsHide: true, stdio: ["ignore", "ignore", "pipe"] }
+    );
+    const outStat = fs.statSync(outPath);
+    if (outStat.isFile() && outStat.size > 0 && outStat.size < stat.size) {
+      return {
+        path: outPath,
+        tempFile: outPath,
+        compressed: true,
+        originalBytes: stat.size,
+        outputBytes: outStat.size,
+      };
+    }
+    try {
+      fs.rmSync(outPath, { force: true });
+    } catch {
+      // ignore cleanup error
+    }
+  } catch {
+    try {
+      fs.rmSync(outPath, { force: true });
+    } catch {
+      // ignore cleanup error
+    }
+  }
+  return {
+    path: filePath,
+    tempFile: null,
+    compressed: false,
+    originalBytes: stat.size,
+    outputBytes: stat.size,
+  };
+}
 
 const UUID_ANY_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
 
@@ -2488,57 +2632,91 @@ async function clearStalePromptAttachments(page) {
 
 async function uploadReferenceFiles(
   page,
-  { mode, videoMode, referenceImagePaths, endFramePath, signal }
-) {
-  // Clear any residual attachment chips left in flow-prompt-box from a previous run
-  await clearStalePromptAttachments(page);
-
-  const isFramesMode =
-    mode === "video" &&
-    (Boolean(endFramePath) ||
-      (videoMode ? videoMode === "frames" : referenceImagePaths.length === 1));
-
-  if (isFramesMode) {
-    if (referenceImagePaths[0]) {
-      const startChip = page.locator("flow-prompt-box .empty-chip:has-text('Start')").first();
-      const fallbackAdd = page
-        .locator("button[aria-label='Add ingredients to the prompt box'], flow-prompt-box button.add-menu-trigger")
-        .first();
-      const trigger = (await waitVisible(startChip, 1000)) ? startChip : fallbackAdd;
-      await uploadSingleFileViaTrigger(page, trigger, referenceImagePaths[0], signal);
-    }
-    if (endFramePath) {
-      const endChip = page.locator("flow-prompt-box .empty-chip:has-text('End')").first();
-      if (!(await waitVisible(endChip, 1500))) {
-        throw new FlowBrowserError(
-          "REFERENCE_ERROR",
-          "未找到 Video Frames 模式下的 End 尾帧插槽 (.empty-chip:has-text('End'))。"
-        );
-      }
-      await uploadSingleFileViaTrigger(page, endChip, endFramePath, signal);
-    }
-  } else {
-    const addBtn = page
-      .locator(
-        "button[aria-label='Add ingredients to the prompt box'], flow-prompt-box button.add-menu-trigger, flow-prompt-box button:has(mat-icon:text-is('add'))"
-      )
-      .first();
-    for (const filePath of referenceImagePaths) {
-      await uploadSingleFileViaTrigger(page, addBtn, filePath, signal, {
-        verifyImageIdentity: mode === "image",
-      });
-    }
+  {
+    mode,
+    videoMode,
+    referenceImagePaths,
+    endFramePath,
+    signal,
+    compressLargeReferenceImages = false,
   }
+) {
+  const tempFiles = [];
+  try {
+    const preparedRefs = (referenceImagePaths || []).map((filePath) => {
+      const res = prepareReferenceImageForUpload(filePath, {
+        enabled: compressLargeReferenceImages,
+      });
+      if (res.tempFile) tempFiles.push(res.tempFile);
+      return res.path;
+    });
+    let preparedEndFrame = endFramePath;
+    if (endFramePath) {
+      const res = prepareReferenceImageForUpload(endFramePath, {
+        enabled: compressLargeReferenceImages,
+      });
+      if (res.tempFile) tempFiles.push(res.tempFile);
+      preparedEndFrame = res.path;
+    }
 
-  const chipCount = await page
-    .locator(PROMPT_CHIP_SELECTOR)
-    .count()
-    .catch(() => 0);
-  if (chipCount === 0) {
-    throw new FlowBrowserError(
-      "REFERENCE_ERROR",
-      "参考图上传后未能确认绑定到提示词输入框 (未检测到附件 Chip)。"
-    );
+    // Clear any residual attachment chips left in flow-prompt-box from a previous run
+    await clearStalePromptAttachments(page);
+
+    const isFramesMode =
+      mode === "video" &&
+      (Boolean(preparedEndFrame) ||
+        (videoMode ? videoMode === "frames" : preparedRefs.length === 1));
+
+    if (isFramesMode) {
+      if (preparedRefs[0]) {
+        const startChip = page.locator("flow-prompt-box .empty-chip:has-text('Start')").first();
+        const fallbackAdd = page
+          .locator("button[aria-label='Add ingredients to the prompt box'], flow-prompt-box button.add-menu-trigger")
+          .first();
+        const trigger = (await waitVisible(startChip, 1000)) ? startChip : fallbackAdd;
+        await uploadSingleFileViaTrigger(page, trigger, preparedRefs[0], signal);
+      }
+      if (preparedEndFrame) {
+        const endChip = page.locator("flow-prompt-box .empty-chip:has-text('End')").first();
+        if (!(await waitVisible(endChip, 1500))) {
+          throw new FlowBrowserError(
+            "REFERENCE_ERROR",
+            "未找到 Video Frames 模式下的 End 尾帧插槽 (.empty-chip:has-text('End'))。"
+          );
+        }
+        await uploadSingleFileViaTrigger(page, endChip, preparedEndFrame, signal);
+      }
+    } else {
+      const addBtn = page
+        .locator(
+          "button[aria-label='Add ingredients to the prompt box'], flow-prompt-box button.add-menu-trigger, flow-prompt-box button:has(mat-icon:text-is('add'))"
+        )
+        .first();
+      for (const filePath of preparedRefs) {
+        await uploadSingleFileViaTrigger(page, addBtn, filePath, signal, {
+          verifyImageIdentity: mode === "image",
+        });
+      }
+    }
+
+    const chipCount = await page
+      .locator(PROMPT_CHIP_SELECTOR)
+      .count()
+      .catch(() => 0);
+    if (chipCount === 0) {
+      throw new FlowBrowserError(
+        "REFERENCE_ERROR",
+        "参考图上传后未能确认绑定到提示词输入框 (未检测到附件 Chip)。"
+      );
+    }
+  } finally {
+    for (const tmp of tempFiles) {
+      try {
+        fs.rmSync(tmp, { force: true });
+      } catch {
+        // ignore temp cleanup errors
+      }
+    }
   }
 }
 
@@ -3068,6 +3246,8 @@ export async function executeFlowGeneration({ browserMgr, store, job, signal }) 
           referenceImagePaths: validated.referenceImagePaths,
           endFramePath: validated.endFramePath,
           signal,
+          compressLargeReferenceImages:
+            store.getState().settings?.compressLargeReferenceImages !== false,
         });
         await dismissOverlays(page);
         // Allow uploaded reference thumbnails to settle in DOM before taking pre-submit snapshot

@@ -80,6 +80,7 @@ export interface StudioSettings {
   flowUrl: string;
   proxyServer: string;
   chromeExecutablePath?: string;
+  compressLargeReferenceImages?: boolean;
   defaultMode: JobMode;
   defaultImageModel: string;
   defaultVideoModel: string;
@@ -277,6 +278,7 @@ export interface DraftSettingsState {
   proxyServer: string;
   flowUrl: string;
   chromeExecutablePath: string;
+  compressLargeReferenceImages: boolean;
   outputDir: string;
   defaultImageModel: string;
   defaultVideoModel: string;

@@ -4,6 +4,8 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import zlib from "node:zlib";
+import { execFileSync } from "node:child_process";
 
 import { FlowStore } from "../server/store.mjs";
 import {
@@ -45,6 +47,8 @@ import {
   DRAWER_STALE_REFRESH_AFTER_MS,
   PROMPT_CHIP_BIND_TIMEOUT_MS,
   PROMPT_CHIP_SELECTOR,
+  REFERENCE_COMPRESS_MAX_BYTES,
+  REFERENCE_COMPRESS_MAX_DIM,
   UPLOAD_RPC_WAIT_TIMEOUT_MS,
   bindPickedAssetToPrompt,
   classifyPublicError,
@@ -52,13 +56,16 @@ import {
   formatReferenceBindDiagnostic,
   identifyImagesFromGallery,
   inspectBatchExecuteSubmitCandidate,
+  isAnimatedWebpFile,
   isFlowUploadRpcUrl,
   pickUploadedAssetCandidate,
   pollUploadedAssetCandidate,
+  prepareReferenceImageForUpload,
   resolveMediaUrlsFromDom,
   snapshotDrawerAssetItems,
   verifyBoundPromptImages,
 } from "../server/flow-driver.mjs";
+import { resolveFfmpegBinary } from "../server/video-concat.mjs";
 
 function makeTempDir(prefix = "flow-proto-test-") {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -3379,5 +3386,326 @@ test("findChromeExecutable handles customPath, env vars, Registry, where.exe, Li
       err.code === "BROWSER_NOT_FOUND" &&
       err.message.includes("设置 → 通用 → 浏览器路径") &&
       err.message.includes("GOOGLE_FLOW_CHROME_PATH")
+  );
+});
+
+test("prepareReferenceImageForUpload skips disabled, small, and GIF inputs, compresses oversized images, and cleans up temp files", (t) => {
+  const dir = makeTempDir("flow-ref-cmp-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  assert.equal(REFERENCE_COMPRESS_MAX_BYTES, 1536 * 1024);
+  assert.equal(REFERENCE_COMPRESS_MAX_DIM, 1600);
+
+  const smallPng = path.join(dir, "small.png");
+  fs.writeFileSync(smallPng, Buffer.alloc(1024, 1));
+  const largePng = path.join(dir, "large.png");
+  fs.writeFileSync(largePng, Buffer.alloc(2048, 2));
+  const largeGif = path.join(dir, "anim.gif");
+  fs.writeFileSync(largeGif, Buffer.alloc(2048, 3));
+
+  let ffmpegCalls = 0;
+  const unexpectedExec = () => {
+    ffmpegCalls += 1;
+    throw new Error("should not run ffmpeg");
+  };
+
+  // 1. Disabled skips
+  assert.deepEqual(
+    prepareReferenceImageForUpload(largePng, {
+      enabled: false,
+      maxBytes: 1500,
+      tempDir: dir,
+      ffmpegBin: "ffmpeg-stub",
+      execFileSyncFn: unexpectedExec,
+    }),
+    { path: largePng, tempFile: null, compressed: false, originalBytes: 0, outputBytes: 0 }
+  );
+
+  // 2. Missing file / directory skips
+  assert.deepEqual(
+    prepareReferenceImageForUpload(path.join(dir, "missing.png"), {
+      enabled: true,
+      maxBytes: 1500,
+      tempDir: dir,
+      ffmpegBin: "ffmpeg-stub",
+      execFileSyncFn: unexpectedExec,
+    }),
+    {
+      path: path.join(dir, "missing.png"),
+      tempFile: null,
+      compressed: false,
+      originalBytes: 0,
+      outputBytes: 0,
+    }
+  );
+  assert.deepEqual(
+    prepareReferenceImageForUpload(dir, {
+      enabled: true,
+      maxBytes: 1500,
+      tempDir: dir,
+      ffmpegBin: "ffmpeg-stub",
+      execFileSyncFn: unexpectedExec,
+    }),
+    { path: dir, tempFile: null, compressed: false, originalBytes: 0, outputBytes: 0 }
+  );
+
+  // 3. <= maxBytes skips
+  assert.deepEqual(
+    prepareReferenceImageForUpload(smallPng, {
+      enabled: true,
+      maxBytes: 1500,
+      tempDir: dir,
+      ffmpegBin: "ffmpeg-stub",
+      execFileSyncFn: unexpectedExec,
+    }),
+    { path: smallPng, tempFile: null, compressed: false, originalBytes: 1024, outputBytes: 1024 }
+  );
+
+  // 4. Animated .gif skips even when > maxBytes
+  assert.deepEqual(
+    prepareReferenceImageForUpload(largeGif, {
+      enabled: true,
+      maxBytes: 1500,
+      tempDir: dir,
+      ffmpegBin: "ffmpeg-stub",
+      execFileSyncFn: unexpectedExec,
+    }),
+    { path: largeGif, tempFile: null, compressed: false, originalBytes: 2048, outputBytes: 2048 }
+  );
+  assert.equal(ffmpegCalls, 0);
+
+  // 5. > maxBytes compresses and returns smaller temp JPEG
+  let capturedBin = "";
+  let capturedArgs = [];
+  const compressedRes = prepareReferenceImageForUpload(largePng, {
+    enabled: true,
+    maxBytes: 1500,
+    maxDimension: 1200,
+    tempDir: dir,
+    ffmpegBin: "ffmpeg-stub",
+    execFileSyncFn: (bin, args) => {
+      capturedBin = bin;
+      capturedArgs = args;
+      const outPath = args[args.length - 1];
+      fs.writeFileSync(outPath, Buffer.alloc(600, 9));
+    },
+  });
+  assert.equal(capturedBin, "ffmpeg-stub");
+  assert.equal(
+    capturedArgs.includes(
+      "format=rgba,scale='min(1200,iw)':'min(1200,ih)':force_original_aspect_ratio=decrease,split[bg][fg];[bg]drawbox=x=0:y=0:w=iw:h=ih:color=white:t=fill:replace=1[w];[w][fg]overlay=format=auto"
+    ),
+    true
+  );
+  assert.equal(capturedArgs.includes("-q:v"), true);
+  assert.equal(capturedArgs.includes("-frames:v"), true);
+  assert.equal(compressedRes.compressed, true);
+  assert.equal(compressedRes.originalBytes, 2048);
+  assert.equal(compressedRes.outputBytes, 600);
+  assert.equal(compressedRes.path, compressedRes.tempFile);
+  assert.equal(path.extname(compressedRes.tempFile), ".jpg");
+  assert.equal(fs.existsSync(compressedRes.tempFile), true);
+  fs.rmSync(compressedRes.tempFile, { force: true });
+
+  // 6. Non-smaller output removes temp file and falls back to original
+  let nonSmallerOut = "";
+  const nonSmallerRes = prepareReferenceImageForUpload(largePng, {
+    enabled: true,
+    maxBytes: 1500,
+    tempDir: dir,
+    ffmpegBin: "ffmpeg-stub",
+    execFileSyncFn: (_bin, args) => {
+      nonSmallerOut = args[args.length - 1];
+      fs.writeFileSync(nonSmallerOut, Buffer.alloc(2048, 8));
+    },
+  });
+  assert.deepEqual(nonSmallerRes, {
+    path: largePng,
+    tempFile: null,
+    compressed: false,
+    originalBytes: 2048,
+    outputBytes: 2048,
+  });
+  assert.equal(fs.existsSync(nonSmallerOut), false);
+
+  // 7. ffmpeg error removes partial temp file and falls back to original
+  let failedOut = "";
+  const failedRes = prepareReferenceImageForUpload(largePng, {
+    enabled: true,
+    maxBytes: 1500,
+    tempDir: dir,
+    ffmpegBin: "ffmpeg-stub",
+    execFileSyncFn: (_bin, args) => {
+      failedOut = args[args.length - 1];
+      fs.writeFileSync(failedOut, Buffer.alloc(128, 7));
+      throw new Error("ffmpeg failed");
+    },
+  });
+  assert.deepEqual(failedRes, {
+    path: largePng,
+    tempFile: null,
+    compressed: false,
+    originalBytes: 2048,
+    outputBytes: 2048,
+  });
+  assert.equal(fs.existsSync(failedOut), false);
+});
+
+test("prepareReferenceImageForUpload skips animated WebP and composites transparent PNG onto white with real ffmpeg", (t) => {
+  const dir = makeTempDir("flow-ref-alpha-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  function makeWebpHeader(flags) {
+    const buf = Buffer.alloc(2048, 0);
+    buf.write("RIFF", 0, "ascii");
+    buf.writeUInt32LE(buf.length - 8, 4);
+    buf.write("WEBP", 8, "ascii");
+    buf.write("VP8X", 12, "ascii");
+    buf.writeUInt32LE(10, 16);
+    buf[20] = flags;
+    return buf;
+  }
+
+  const animWebp = path.join(dir, "anim.webp");
+  fs.writeFileSync(animWebp, makeWebpHeader(0x02));
+  const staticAlphaWebp = path.join(dir, "static-alpha.webp");
+  fs.writeFileSync(staticAlphaWebp, makeWebpHeader(0x10));
+
+  assert.equal(isAnimatedWebpFile(animWebp), true);
+  assert.equal(isAnimatedWebpFile(staticAlphaWebp), false);
+
+  let ffmpegCalls = 0;
+  const animRes = prepareReferenceImageForUpload(animWebp, {
+    enabled: true,
+    maxBytes: 1024,
+    tempDir: dir,
+    ffmpegBin: "ffmpeg-stub",
+    execFileSyncFn: () => {
+      ffmpegCalls += 1;
+      throw new Error("should not compress animated WebP");
+    },
+  });
+  assert.equal(ffmpegCalls, 0);
+  assert.equal(animRes.compressed, false);
+  assert.equal(animRes.path, animWebp);
+
+  // Real ffmpeg-static integration test: transparent RGBA(255,0,0,0) PNG -> solid white JPEG
+  function crc32(buf) {
+    let c = -1;
+    for (let i = 0; i < buf.length; i += 1) {
+      c ^= buf[i];
+      for (let k = 0; k < 8; k += 1) {
+        c = (c >>> 1) ^ (0xedb88320 & -(c & 1));
+      }
+    }
+    return (c ^ -1) >>> 0;
+  }
+  function pngChunk(type, data) {
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length, 0);
+    const t = Buffer.from(type, "ascii");
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32BE(crc32(Buffer.concat([t, data])), 0);
+    return Buffer.concat([len, t, data, crc]);
+  }
+  function makeUncompressedRgbaPng(w, h, rgba) {
+    const sig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(w, 0);
+    ihdr.writeUInt32BE(h, 4);
+    ihdr[8] = 8; // bit depth
+    ihdr[9] = 6; // RGBA
+    const raw = Buffer.alloc(h * (1 + w * 4));
+    for (let y = 0; y < h; y += 1) {
+      const row = y * (1 + w * 4);
+      raw[row] = 0;
+      for (let x = 0; x < w; x += 1) {
+        const p = row + 1 + x * 4;
+        raw[p] = rgba[0];
+        raw[p + 1] = rgba[1];
+        raw[p + 2] = rgba[2];
+        raw[p + 3] = rgba[3];
+      }
+    }
+    // level: 0 keeps the PNG uncompressed (> maxBytes) so compression is guaranteed to shrink it
+    const idat = zlib.deflateSync(raw, { level: 0 });
+    return Buffer.concat([sig, pngChunk("IHDR", ihdr), pngChunk("IDAT", idat), pngChunk("IEND", Buffer.alloc(0))]);
+  }
+
+  const ffmpegBin = resolveFfmpegBinary();
+  const transPng = path.join(dir, "transparent-cutout.png");
+  const bluePng = path.join(dir, "opaque-blue.png");
+  fs.writeFileSync(transPng, makeUncompressedRgbaPng(64, 64, [255, 0, 0, 0]));
+  fs.writeFileSync(bluePng, makeUncompressedRgbaPng(64, 64, [10, 60, 220, 255]));
+
+  const transRes = prepareReferenceImageForUpload(transPng, {
+    enabled: true,
+    maxBytes: 1024,
+    tempDir: dir,
+    ffmpegBin,
+  });
+  t.after(() => {
+    if (transRes.tempFile) fs.rmSync(transRes.tempFile, { force: true });
+  });
+  assert.equal(transRes.compressed, true);
+  assert.ok(transRes.outputBytes < transRes.originalBytes);
+  const transRgb = execFileSync(ffmpegBin, [
+    "-v",
+    "error",
+    "-i",
+    transRes.path,
+    "-f",
+    "rawvideo",
+    "-pix_fmt",
+    "rgb24",
+    "-",
+  ]);
+  assert.ok(
+    transRgb[0] >= 245 && transRgb[1] >= 245 && transRgb[2] >= 245,
+    `Expected transparent PNG to composite onto white, got RGB(${transRgb[0]}, ${transRgb[1]}, ${transRgb[2]})`
+  );
+
+  const blueRes = prepareReferenceImageForUpload(bluePng, {
+    enabled: true,
+    maxBytes: 1024,
+    tempDir: dir,
+    ffmpegBin,
+  });
+  t.after(() => {
+    if (blueRes.tempFile) fs.rmSync(blueRes.tempFile, { force: true });
+  });
+  assert.equal(blueRes.compressed, true);
+  const blueRgb = execFileSync(ffmpegBin, [
+    "-v",
+    "error",
+    "-i",
+    blueRes.path,
+    "-f",
+    "rawvideo",
+    "-pix_fmt",
+    "rgb24",
+    "-",
+  ]);
+  assert.ok(
+    blueRgb[0] <= 30 && blueRgb[1] >= 40 && blueRgb[1] <= 80 && blueRgb[2] >= 200,
+    `Expected opaque blue PNG to preserve blue, got RGB(${blueRgb[0]}, ${blueRgb[1]}, ${blueRgb[2]})`
+  );
+});
+
+test("flow-driver.mjs cleans up compressed reference temp files in finally and reads compressLargeReferenceImages", () => {
+  const src = fs.readFileSync(
+    path.join(import.meta.dirname, "..", "server", "flow-driver.mjs"),
+    "utf8"
+  );
+  const uploadFnMatch = src.match(/async function uploadReferenceFiles\([\s\S]*?\n\}/);
+  assert.ok(uploadFnMatch, "uploadReferenceFiles function must exist");
+  const uploadFnBody = uploadFnMatch[0];
+  assert.match(
+    uploadFnBody,
+    /const tempFiles = \[\];\s*try\s*\{[\s\S]*?prepareReferenceImageForUpload\([\s\S]*?finally\s*\{[\s\S]*?fs\.rmSync\(tmp,\s*\{\s*force:\s*true\s*\}\)/
+  );
+  assert.match(
+    src,
+    /uploadReferenceFiles\(page,\s*\{[\s\S]*?compressLargeReferenceImages:\s*store\.getState\(\)\.settings\?\.compressLargeReferenceImages\s*!==\s*false/
   );
 });

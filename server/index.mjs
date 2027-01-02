@@ -613,6 +613,7 @@ server.registerTool(
       flowUrl: z.string().optional(),
       proxyServer: z.string().optional(),
       chromeExecutablePath: z.string().max(1024).optional(),
+      compressLargeReferenceImages: z.boolean().optional(),
       defaultMode: z.enum(["image", "video"]).optional(),
       defaultImageModel: z.string().optional(),
       defaultVideoModel: z.string().optional(),
