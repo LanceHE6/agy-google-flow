@@ -540,105 +540,344 @@ function findFreePort() {
   });
 }
 
-function findChromeExecutable() {
-  if (process.env.GOOGLE_FLOW_CHROME_PATH && fs.existsSync(process.env.GOOGLE_FLOW_CHROME_PATH)) {
-    return process.env.GOOGLE_FLOW_CHROME_PATH;
+export function normalizeExecutablePathInput(raw) {
+  let s = String(raw ?? "")
+    .replace(/[\u0000-\u001f\u007f]/g, "")
+    .trim();
+  while (
+    s.length >= 2 &&
+    ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'")))
+  ) {
+    s = s.slice(1, -1).trim();
+  }
+  return s;
+}
+
+export function resolveExecutableFilePath(
+  rawPath,
+  { platform = process.platform, statSync = fs.statSync } = {}
+) {
+  const normalized = normalizeExecutablePathInput(rawPath);
+  if (!normalized) return "";
+
+  let stat;
+  try {
+    stat = statSync(normalized);
+  } catch {
+    return "";
   }
 
-  // 1. Platform-specific system Chrome / Edge / Chromium locations
-  if (process.platform === "darwin") {
-    const macCandidates = [
-      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-      path.join(os.homedir(), "Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
-      "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-      "/Applications/Chromium.app/Contents/MacOS/Chromium",
-      "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
-    ];
-    for (const p of macCandidates) {
-      if (fs.existsSync(p)) return p;
+  if (stat?.isFile?.()) {
+    return normalized;
+  }
+
+  if (stat?.isDirectory?.()) {
+    const pathMod = platform === "win32" ? path.win32 : path.posix;
+    const candidates = [];
+    if (platform === "darwin") {
+      const trimmedDir = normalized.replace(/[\\/]+$/, "");
+      if (/\.app$/i.test(trimmedDir)) {
+        const bundleBase = pathMod.basename(trimmedDir).replace(/\.app$/i, "");
+        if (bundleBase) {
+          candidates.push(pathMod.join(trimmedDir, "Contents", "MacOS", bundleBase));
+        }
+        for (const name of [
+          "Google Chrome",
+          "Microsoft Edge",
+          "Brave Browser",
+          "Chromium",
+          "Arc",
+          "Vivaldi",
+        ]) {
+          candidates.push(pathMod.join(trimmedDir, "Contents", "MacOS", name));
+        }
+      }
+    } else if (platform === "win32") {
+      for (const name of ["chrome.exe", "msedge.exe", "brave.exe", "chromium.exe"]) {
+        candidates.push(pathMod.join(normalized, name));
+      }
+    } else {
+      for (const name of ["chrome", "google-chrome", "chromium", "msedge", "brave"]) {
+        candidates.push(pathMod.join(normalized, name));
+      }
     }
-  } else if (process.platform === "win32") {
-    const localAppData = process.env.LOCALAPPDATA || "";
-    const programFiles = process.env.PROGRAMFILES || "C:\\Program Files";
-    const programFilesX86 = process.env["PROGRAMFILES(X86)"] || "C:\\Program Files (x86)";
-    const winCandidates = [
-      path.join(programFiles, "Google", "Chrome", "Application", "chrome.exe"),
-      path.join(programFilesX86, "Google", "Chrome", "Application", "chrome.exe"),
-      localAppData ? path.join(localAppData, "Google", "Chrome", "Application", "chrome.exe") : "",
-      path.join(programFilesX86, "Microsoft", "Edge", "Application", "msedge.exe"),
-      path.join(programFiles, "Microsoft", "Edge", "Application", "msedge.exe"),
-      localAppData ? path.join(localAppData, "Chromium", "Application", "chrome.exe") : "",
-    ].filter(Boolean);
-    for (const p of winCandidates) {
-      if (fs.existsSync(p)) return p;
+
+    for (const cand of candidates) {
+      try {
+        if (statSync(cand)?.isFile?.()) {
+          return cand;
+        }
+      } catch {
+        // continue
+      }
+    }
+  }
+
+  return "";
+}
+
+export function compareChromiumRevisionDirs(a, b) {
+  const ma = /-(\d+)/.exec(String(a || ""));
+  const mb = /-(\d+)/.exec(String(b || ""));
+  if (ma && mb) {
+    const diff = Number(mb[1]) - Number(ma[1]);
+    if (diff !== 0) return diff;
+  }
+  return String(b || "").localeCompare(String(a || ""));
+}
+
+export function parseWindowsRegAppPathOutput(stdout, env = process.env) {
+  const lines = String(stdout ?? "").split(/\r?\n/);
+  let envLookup = null;
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const match = /\b(REG_(?:EXPAND_)?SZ)\s+(.+)$/i.exec(line);
+    if (!match) continue;
+    const regType = match[1].toUpperCase();
+    const rawVal = match[2].trim();
+    if (/^\((?:value not set|数值未设置)\)$/i.test(rawVal)) continue;
+    let normalized = normalizeExecutablePathInput(rawVal);
+    if (!normalized) continue;
+    if (regType === "REG_EXPAND_SZ" && normalized.includes("%")) {
+      if (!envLookup) {
+        envLookup = new Map();
+        if (env && typeof env === "object") {
+          for (const [k, v] of Object.entries(env)) {
+            if (v !== undefined && v !== null) {
+              envLookup.set(String(k).toLowerCase(), String(v));
+            }
+          }
+        }
+      }
+      normalized = normalized.replace(/%([^%]+)%/g, (full, name) => {
+        const key = String(name || "").toLowerCase();
+        return envLookup.has(key) ? envLookup.get(key) : full;
+      });
+      normalized = normalizeExecutablePathInput(normalized);
+    }
+    if (normalized) return normalized;
+  }
+  return "";
+}
+
+export function findChromeExecutable(options = {}) {
+  const {
+    customPath = "",
+    env = process.env,
+    platform = process.platform,
+    homedir = os.homedir(),
+    statSync = fs.statSync,
+    readdirSync = fs.readdirSync,
+    execFileSyncFn = execFileSync,
+  } = options || {};
+
+  const pathMod = platform === "win32" ? path.win32 : path.posix;
+  const tryCandidate = (p) => resolveExecutableFilePath(p, { platform, statSync });
+
+  // 1. Explicit customPath (never silently ignore an invalid explicit path)
+  const cleanedCustomPath = normalizeExecutablePathInput(customPath);
+  if (cleanedCustomPath) {
+    const resolvedCustom = tryCandidate(cleanedCustomPath);
+    if (resolvedCustom) return resolvedCustom;
+    throw new FlowBrowserError(
+      "BROWSER_NOT_FOUND",
+      `配置的浏览器可执行文件不存在或无效: ${cleanedCustomPath}。请在「设置 → 通用 → 浏览器路径」重新填写或清空以自动检测。`
+    );
+  }
+
+  // 2. Environment variables
+  for (const envCandidate of [
+    env?.GOOGLE_FLOW_CHROME_PATH,
+    env?.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH,
+  ]) {
+    const resolved = tryCandidate(envCandidate);
+    if (resolved) return resolved;
+  }
+
+  // 3. Platform-specific system Chrome / Edge / Brave / Chromium locations
+  if (platform === "darwin") {
+    const appNames = [
+      "Google Chrome.app",
+      "Google Chrome Beta.app",
+      "Google Chrome Canary.app",
+      "Microsoft Edge.app",
+      "Brave Browser.app",
+      "Chromium.app",
+      "Arc.app",
+      "Vivaldi.app",
+    ];
+    const roots = ["/Applications", pathMod.join(homedir, "Applications")];
+    for (const root of roots) {
+      for (const appName of appNames) {
+        const resolved = tryCandidate(pathMod.join(root, appName));
+        if (resolved) return resolved;
+      }
+    }
+  } else if (platform === "win32") {
+    const programFiles = env?.PROGRAMFILES || "C:\\Program Files";
+    const programFilesX86 = env?.["PROGRAMFILES(X86)"] || "C:\\Program Files (x86)";
+    const localAppData = env?.LOCALAPPDATA || "";
+    const baseDirs = [programFiles, programFilesX86, localAppData].filter(Boolean);
+    const relPaths = [
+      ["Google", "Chrome", "Application", "chrome.exe"],
+      ["Google", "Chrome Beta", "Application", "chrome.exe"],
+      ["Google", "Chrome SxS", "Application", "chrome.exe"],
+      ["Microsoft", "Edge", "Application", "msedge.exe"],
+      ["Microsoft", "Edge Beta", "Application", "msedge.exe"],
+      ["BraveSoftware", "Brave-Browser", "Application", "brave.exe"],
+      ["Chromium", "Application", "chrome.exe"],
+    ];
+    for (const base of baseDirs) {
+      for (const parts of relPaths) {
+        const resolved = tryCandidate(pathMod.join(base, ...parts));
+        if (resolved) return resolved;
+      }
+    }
+
+    // Windows Registry App Paths (handles D:\ or custom install directories)
+    for (const hive of ["HKCU", "HKLM"]) {
+      for (const exe of ["chrome.exe", "msedge.exe", "brave.exe"]) {
+        const key = `${hive}\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\${exe}`;
+        try {
+          const out = execFileSyncFn("reg", ["query", key, "/ve"], {
+            encoding: "utf8",
+            timeout: 2000,
+            windowsHide: true,
+            stdio: ["ignore", "pipe", "ignore"],
+          });
+          const parsed = parseWindowsRegAppPathOutput(out, env);
+          const resolved = tryCandidate(parsed);
+          if (resolved) return resolved;
+        } catch {
+          // continue
+        }
+      }
+    }
+
+    // Windows where.exe lookup
+    for (const bin of ["chrome", "msedge", "brave", "chromium"]) {
+      try {
+        const out = execFileSyncFn("where.exe", [bin], {
+          encoding: "utf8",
+          timeout: 2000,
+          windowsHide: true,
+          stdio: ["ignore", "pipe", "ignore"],
+        });
+        for (const line of String(out ?? "").split(/\r?\n/)) {
+          const resolved = tryCandidate(line);
+          if (resolved) return resolved;
+        }
+      } catch {
+        // continue
+      }
     }
   } else {
     const candidates = [
       "google-chrome",
       "google-chrome-stable",
+      "google-chrome-beta",
       "chromium",
       "chromium-browser",
       "microsoft-edge",
+      "microsoft-edge-stable",
+      "brave-browser",
     ];
     for (const bin of candidates) {
       try {
-        const resolved = execFileSync("which", [bin], {
+        const out = execFileSyncFn("which", [bin], {
           encoding: "utf8",
+          timeout: 1500,
           stdio: ["ignore", "pipe", "ignore"],
-        }).trim();
-        if (resolved && fs.existsSync(resolved)) {
-          return resolved;
+        });
+        for (const line of String(out ?? "").split(/\r?\n/)) {
+          const resolved = tryCandidate(line);
+          if (resolved) return resolved;
         }
       } catch {
         // ignore
       }
     }
+
+    const fallbackPaths = [
+      "/usr/bin/google-chrome",
+      "/usr/bin/google-chrome-stable",
+      "/usr/bin/chromium",
+      "/usr/bin/chromium-browser",
+      "/usr/bin/microsoft-edge",
+      "/usr/bin/brave-browser",
+      "/snap/bin/chromium",
+      "/usr/local/bin/chromium",
+    ];
+    for (const p of fallbackPaths) {
+      const resolved = tryCandidate(p);
+      if (resolved) return resolved;
+    }
   }
 
-  // 2. Playwright cached Chromium fallback (cross-platform)
-  const pwCacheCandidates =
-    process.platform === "win32"
+  // 4. Playwright cached Chromium fallback (cross-platform)
+  const pwCacheCandidates = [];
+  const rawPwEnv = String(env?.PLAYWRIGHT_BROWSERS_PATH || "");
+  const wholePwNormalized = normalizeExecutablePathInput(rawPwEnv);
+  if (wholePwNormalized && wholePwNormalized !== "0") {
+    const delim = platform === "win32" ? ";" : ":";
+    for (const entry of rawPwEnv.split(delim)) {
+      const cleaned = normalizeExecutablePathInput(entry);
+      if (cleaned && cleaned !== "0") pwCacheCandidates.push(cleaned);
+    }
+  }
+  const defaultPwCaches =
+    platform === "win32"
       ? [
-          process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, "ms-playwright") : "",
-          path.join(os.homedir(), ".cache", "ms-playwright"),
-        ].filter(Boolean)
-      : process.platform === "darwin"
+          env?.LOCALAPPDATA ? pathMod.join(env.LOCALAPPDATA, "ms-playwright") : "",
+          pathMod.join(homedir, ".cache", "ms-playwright"),
+        ]
+      : platform === "darwin"
         ? [
-            path.join(os.homedir(), "Library", "Caches", "ms-playwright"),
-            path.join(os.homedir(), ".cache", "ms-playwright"),
+            pathMod.join(homedir, "Library", "Caches", "ms-playwright"),
+            pathMod.join(homedir, ".cache", "ms-playwright"),
           ]
-        : [path.join(os.homedir(), ".cache", "ms-playwright")];
+        : [pathMod.join(homedir, ".cache", "ms-playwright")];
+  for (const p of defaultPwCaches) {
+    if (p && !pwCacheCandidates.includes(p)) pwCacheCandidates.push(p);
+  }
 
   for (const pwCache of pwCacheCandidates) {
-    if (!fs.existsSync(pwCache)) continue;
-    const dirs = fs
-      .readdirSync(pwCache)
-      .filter((d) => d.startsWith("chromium-"))
-      .sort()
-      .reverse();
+    let dirs = [];
+    try {
+      dirs = readdirSync(pwCache)
+        .filter((d) => String(d).startsWith("chromium-"))
+        .sort(compareChromiumRevisionDirs);
+    } catch {
+      continue;
+    }
     for (const d of dirs) {
       const subpaths =
-        process.platform === "win32"
-          ? [path.join(pwCache, d, "chrome-win", "chrome.exe"), path.join(pwCache, d, "chrome-win64", "chrome.exe")]
-          : process.platform === "darwin"
+        platform === "win32"
+          ? [
+              pathMod.join(pwCache, d, "chrome-win", "chrome.exe"),
+              pathMod.join(pwCache, d, "chrome-win64", "chrome.exe"),
+            ]
+          : platform === "darwin"
             ? [
-                path.join(pwCache, d, "chrome-mac", "Chromium.app", "Contents", "MacOS", "Chromium"),
-                path.join(pwCache, d, "chrome-mac-arm64", "Chromium.app", "Contents", "MacOS", "Chromium"),
-                path.join(pwCache, d, "chrome-mac-x64", "Chromium.app", "Contents", "MacOS", "Chromium"),
+                pathMod.join(pwCache, d, "chrome-mac", "Chromium.app", "Contents", "MacOS", "Chromium"),
+                pathMod.join(pwCache, d, "chrome-mac-arm64", "Chromium.app", "Contents", "MacOS", "Chromium"),
+                pathMod.join(pwCache, d, "chrome-mac-x64", "Chromium.app", "Contents", "MacOS", "Chromium"),
               ]
             : [
-                path.join(pwCache, d, "chrome-linux64", "chrome"),
-                path.join(pwCache, d, "chrome-linux", "chrome"),
+                pathMod.join(pwCache, d, "chrome-linux64", "chrome"),
+                pathMod.join(pwCache, d, "chrome-linux", "chrome"),
               ];
       for (const p of subpaths) {
-        if (fs.existsSync(p)) return p;
+        const resolved = tryCandidate(p);
+        if (resolved) return resolved;
       }
     }
   }
 
   throw new FlowBrowserError(
     "BROWSER_NOT_FOUND",
-    "未找到可用的 Chrome/Edge/Chromium 可执行文件。请安装 Google Chrome 或设置环境变量 GOOGLE_FLOW_CHROME_PATH。"
+    "未找到可用的 Chrome/Edge/Chromium 可执行文件。请在「设置 → 通用 → 浏览器路径」填入 chrome.exe/msedge.exe 路径，或安装 Google Chrome / 设置环境变量 GOOGLE_FLOW_CHROME_PATH。"
   );
 }
 
@@ -1015,6 +1254,7 @@ export class FlowBrowserManager {
     this.page = null;
     this.cdpPort = null;
     this._activeProxy = "";
+    this._activeChromePath = "";
     this._starting = null;
     this._mutex = Promise.resolve();
     this._idleTimer = null;
@@ -1148,10 +1388,13 @@ export class FlowBrowserManager {
     const settingsProxy = settings.proxyServer || "";
     const effectiveProxy = resolveProxyServer(settingsProxy);
     const effectiveBrowserMode = resolveEffectiveBrowserMode(settings.browserMode);
+    const effectiveChromePath = normalizeExecutablePathInput(settings.chromeExecutablePath || "");
 
     if (
       this.isRunning() &&
-      (this._activeProxy !== effectiveProxy || this._activeBrowserMode !== effectiveBrowserMode)
+      (this._activeProxy !== effectiveProxy ||
+        this._activeBrowserMode !== effectiveBrowserMode ||
+        this._activeChromePath !== effectiveChromePath)
     ) {
       await this.close();
     }
@@ -1162,13 +1405,13 @@ export class FlowBrowserManager {
     if (this._starting) {
       return this._starting;
     }
-    this._starting = this._launch(effectiveProxy, effectiveBrowserMode).finally(() => {
+    this._starting = this._launch(effectiveProxy, effectiveBrowserMode, effectiveChromePath).finally(() => {
       this._starting = null;
     });
     return this._starting;
   }
 
-  async _launch(effectiveProxy = "", effectiveBrowserMode = "headless") {
+  async _launch(effectiveProxy = "", effectiveBrowserMode = "headless", customChromePath = "") {
     fs.mkdirSync(this.profileDir, { recursive: true });
     const lockCheck = cleanupStaleSingletonLock(this.profileDir);
     if (!lockCheck.cleaned && lockCheck.reason === "alive") {
@@ -1178,7 +1421,7 @@ export class FlowBrowserManager {
       );
     }
 
-    const chromePath = findChromeExecutable();
+    const chromePath = findChromeExecutable({ customPath: customChromePath });
     const port = await findFreePort();
 
     const args = buildChromeLaunchArgs({
@@ -1198,6 +1441,7 @@ export class FlowBrowserManager {
     this.cdpPort = port;
     this._activeProxy = effectiveProxy;
     this._activeBrowserMode = effectiveBrowserMode;
+    this._activeChromePath = customChromePath;
 
     proc.on("exit", () => {
       if (this.chromeProc === proc) {
@@ -1300,6 +1544,7 @@ export class FlowBrowserManager {
       }
       this.cdpPort = null;
       this._activeProxy = "";
+      this._activeChromePath = "";
     }
     return { running: false };
   }
@@ -3613,7 +3858,10 @@ export class FlowBrowserManager {
         );
       }
 
-      const chromePath = findChromeExecutable();
+      const customChromePath = normalizeExecutablePathInput(
+        this.store.getState().settings.chromeExecutablePath || ""
+      );
+      const chromePath = findChromeExecutable({ customPath: customChromePath });
       const settingsProxy = this.store.getState().settings.proxyServer || "";
       const effectiveProxy = resolveProxyServer(settingsProxy);
       const flowUrl = withEnglishLocaleUrl(

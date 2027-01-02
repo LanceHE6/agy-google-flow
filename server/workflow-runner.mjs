@@ -1566,6 +1566,7 @@ export class FlowWorkflowRunner {
         percent: cfg.percent ?? 50,
         outputPath,
         browserMgr: this.browserMgr,
+        chromeExecutablePath: this.store?.getState?.()?.settings?.chromeExecutablePath || "",
         signal,
       }).then((res) => ({
         kind: "completed",

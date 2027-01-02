@@ -765,3 +765,29 @@ test("FlowStore.attachJobMediaId backfills IDs and deleteMedia keeps mediaIds al
   assert.equal(remaining.outputs.length, 1);
   assert.deepEqual(remaining.mediaIds, ["bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"]);
 });
+
+test("FlowStore settings chromeExecutablePath defaults empty, sanitizes quotes/control chars, clamps length, and persists", (t) => {
+  const dir = makeTempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const store = new FlowStore(dir);
+  assert.equal(store.getState().settings.chromeExecutablePath, "");
+
+  store.updateSettings({
+    chromeExecutablePath: '  "D:\\Portable\u0000Chrome\\chrome.exe"  ',
+  });
+  assert.equal(store.getState().settings.chromeExecutablePath, "D:\\PortableChrome\\chrome.exe");
+
+  // Reload from disk to confirm persistence
+  const reloaded = new FlowStore(dir);
+  assert.equal(reloaded.getState().settings.chromeExecutablePath, "D:\\PortableChrome\\chrome.exe");
+
+  // Clamp max length to 1024
+  const longPath = "C:\\" + "a".repeat(1200);
+  reloaded.updateSettings({ chromeExecutablePath: longPath });
+  assert.equal(reloaded.getState().settings.chromeExecutablePath.length, 1024);
+
+  // Clearing persists empty string
+  reloaded.updateSettings({ chromeExecutablePath: "   " });
+  assert.equal(new FlowStore(dir).getState().settings.chromeExecutablePath, "");
+});

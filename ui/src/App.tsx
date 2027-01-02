@@ -157,6 +157,7 @@ function buildDraftSettingsFromState(s: StudioState, fallbackLang: UiLanguage): 
   return {
     proxyServer: st.proxyServer || "",
     flowUrl: st.flowUrl || "https://flow.google.com",
+    chromeExecutablePath: st.chromeExecutablePath || "",
     outputDir: s.outputDir || st.outputDir || "",
     defaultImageModel: st.defaultImageModel || "Nano Banana 3",
     defaultVideoModel: st.defaultVideoModel || "Omni 1.2 Flash",
@@ -2643,6 +2644,7 @@ export const App: React.FC = () => {
       const patch: Record<string, unknown> = {
         proxyServer: draftSettings.proxyServer.trim(),
         flowUrl: draftSettings.flowUrl.trim() || "https://flow.google.com",
+        chromeExecutablePath: draftSettings.chromeExecutablePath.trim(),
         outputDir: draftSettings.outputDir.trim(),
         defaultImageModel: draftSettings.defaultImageModel.trim() || undefined,
         defaultVideoModel: draftSettings.defaultVideoModel.trim() || undefined,

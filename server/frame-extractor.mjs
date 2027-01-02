@@ -2,8 +2,15 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import http from "node:http";
-import { execFile as nodeExecFile, execFileSync } from "node:child_process";
+import { execFile as nodeExecFile } from "node:child_process";
 import { chromium } from "playwright-core";
+import {
+  FlowBrowserError,
+  compareChromiumRevisionDirs,
+  findChromeExecutable,
+  normalizeExecutablePathInput,
+  resolveExecutableFilePath,
+} from "./browser.mjs";
 import { FlowStoreError, guessMimeType } from "./store.mjs";
 import { resolveFfmpegBinary } from "./video-concat.mjs";
 
@@ -191,17 +198,42 @@ async function tryExtractWithFfmpeg({
   };
 }
 
-export function findLocalChromiumExecutable() {
+export function findLocalChromiumExecutable(options = {}) {
+  const { customPath = "", findChromeFn = findChromeExecutable } = options || {};
+
+  // 0. Explicit customPath (never silently ignore an invalid explicit path)
+  const cleanedCustom = normalizeExecutablePathInput(customPath);
+  if (cleanedCustom) {
+    const resolvedCustom = resolveExecutableFilePath(cleanedCustom);
+    if (resolvedCustom) return resolvedCustom;
+    throw new FlowStoreError(
+      "BROWSER_NOT_FOUND",
+      `配置的浏览器可执行文件不存在或无效: ${cleanedCustom}。请在「设置 → 通用 → 浏览器路径」重新填写或清空以自动检测。`
+    );
+  }
+
+  // 1. Environment variables
   const envCandidates = [
     process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH,
     process.env.GOOGLE_FLOW_CHROME_PATH,
-  ].filter(Boolean);
+  ];
   for (const p of envCandidates) {
-    if (fs.existsSync(p)) return p;
+    const resolved = resolveExecutableFilePath(p);
+    if (resolved) return resolved;
   }
 
-  // 1. Playwright cached Chromium
-  const pwCacheCandidates =
+  // 2. Playwright cached Chromium (including chromium_headless_shell-* & PLAYWRIGHT_BROWSERS_PATH)
+  const pwCacheCandidates = [];
+  const rawPwEnv = String(process.env.PLAYWRIGHT_BROWSERS_PATH || "");
+  const wholePwNormalized = normalizeExecutablePathInput(rawPwEnv);
+  if (wholePwNormalized && wholePwNormalized !== "0") {
+    const delim = process.platform === "win32" ? ";" : ":";
+    for (const entry of rawPwEnv.split(delim)) {
+      const cleaned = normalizeExecutablePathInput(entry);
+      if (cleaned && cleaned !== "0") pwCacheCandidates.push(cleaned);
+    }
+  }
+  const defaultPwCaches =
     process.platform === "win32"
       ? [
           process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, "ms-playwright") : "",
@@ -213,18 +245,19 @@ export function findLocalChromiumExecutable() {
             path.join(os.homedir(), ".cache", "ms-playwright"),
           ]
         : [path.join(os.homedir(), ".cache", "ms-playwright")];
+  for (const p of defaultPwCaches) {
+    if (p && !pwCacheCandidates.includes(p)) pwCacheCandidates.push(p);
+  }
 
   for (const pwCache of pwCacheCandidates) {
-    if (!fs.existsSync(pwCache)) continue;
     let dirs = [];
     try {
       dirs = fs
         .readdirSync(pwCache)
         .filter((d) => d.startsWith("chromium-") || d.startsWith("chromium_headless_shell-"))
-        .sort()
-        .reverse();
+        .sort(compareChromiumRevisionDirs);
     } catch {
-      dirs = [];
+      continue;
     }
     for (const d of dirs) {
       const subpaths =
@@ -246,61 +279,24 @@ export function findLocalChromiumExecutable() {
                 path.join(pwCache, d, "chrome-headless-shell-linux64", "chrome-headless-shell"),
               ];
       for (const p of subpaths) {
-        if (fs.existsSync(p)) return p;
+        const resolved = resolveExecutableFilePath(p);
+        if (resolved) return resolved;
       }
     }
   }
 
-  // 2. System Chrome / Chromium
-  if (process.platform === "darwin") {
-    const macCandidates = [
-      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-      path.join(os.homedir(), "Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
-      "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-      "/Applications/Chromium.app/Contents/MacOS/Chromium",
-    ];
-    for (const p of macCandidates) {
-      if (fs.existsSync(p)) return p;
+  // 3. System Chrome / Edge / Brave / Chromium fallback (shared discovery logic)
+  try {
+    return findChromeFn({ customPath: "" });
+  } catch (err) {
+    if (err instanceof FlowBrowserError || err?.code === "BROWSER_NOT_FOUND") {
+      throw new FlowStoreError(
+        "BROWSER_NOT_FOUND",
+        "未找到可用的 Chrome/Chromium 可执行文件，无法执行视频截帧。"
+      );
     }
-  } else if (process.platform === "win32") {
-    const localAppData = process.env.LOCALAPPDATA || "";
-    const programFiles = process.env.PROGRAMFILES || "C:\\Program Files";
-    const programFilesX86 = process.env["PROGRAMFILES(X86)"] || "C:\\Program Files (x86)";
-    const winCandidates = [
-      path.join(programFiles, "Google", "Chrome", "Application", "chrome.exe"),
-      path.join(programFilesX86, "Google", "Chrome", "Application", "chrome.exe"),
-      localAppData ? path.join(localAppData, "Google", "Chrome", "Application", "chrome.exe") : "",
-      path.join(programFiles, "Microsoft", "Edge", "Application", "msedge.exe"),
-    ].filter(Boolean);
-    for (const p of winCandidates) {
-      if (fs.existsSync(p)) return p;
-    }
-  } else {
-    for (const bin of [
-      "google-chrome",
-      "google-chrome-stable",
-      "chromium",
-      "chromium-browser",
-      "microsoft-edge",
-    ]) {
-      try {
-        const resolved = execFileSync("which", [bin], {
-          encoding: "utf8",
-          stdio: ["ignore", "pipe", "ignore"],
-        }).trim();
-        if (resolved && fs.existsSync(resolved)) {
-          return resolved;
-        }
-      } catch {
-        // continue
-      }
-    }
+    throw err;
   }
-
-  throw new FlowStoreError(
-    "BROWSER_NOT_FOUND",
-    "未找到可用的 Chrome/Chromium 可执行文件，无法执行视频截帧。"
-  );
 }
 
 function startEphemeralVideoServer(videoPath) {
@@ -561,6 +557,7 @@ async function extractWithChromiumFallback({
   percent,
   outputPath,
   browserMgr,
+  chromeExecutablePath = "",
   signal,
 }) {
   checkAborted(signal);
@@ -585,7 +582,7 @@ async function extractWithChromiumFallback({
         }
       });
     } else {
-      const executablePath = findLocalChromiumExecutable();
+      const executablePath = findLocalChromiumExecutable({ customPath: chromeExecutablePath });
       const browser = await chromium.launch({
         executablePath,
         headless: true,
@@ -649,6 +646,7 @@ export async function extractVideoFrame({
   percent = 50,
   outputPath,
   browserMgr = null,
+  chromeExecutablePath = "",
   signal,
   forceFallback = false,
   execFileFn = nodeExecFile,
@@ -706,6 +704,7 @@ export async function extractVideoFrame({
     percent,
     outputPath: resolvedOut,
     browserMgr,
+    chromeExecutablePath,
     signal,
   });
 }

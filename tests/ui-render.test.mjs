@@ -3885,4 +3885,114 @@ test("Google Flow Studio UI acceptance suite (static CSP, multi-viewport, themes
     assert.deepEqual(errors, []);
     await context.close();
   });
+
+  await t.test("SettingsModal general tab renders cfg-chrome-path cleanly in zh-CN and en without middle dots", async () => {
+    const context = await browser.newContext({ viewport: { width: 1280, height: 860 } });
+    const page = await context.newPage();
+    const errors = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") errors.push(`console.error: ${msg.text()}`);
+    });
+    page.on("pageerror", (err) => errors.push(`pageerror: ${err.message}`));
+
+    await page.goto(server.url);
+
+    let storedSettings = {
+      flowUrl: "https://flow.google.com",
+      proxyServer: "",
+      chromeExecutablePath: "",
+      defaultMode: "image",
+      defaultImageModel: "Nano Banana 3",
+      defaultVideoModel: "Omni 1.2 Flash",
+      defaultAspectRatio: "16:9",
+      defaultCount: 1,
+      outputDir: "/tmp/flow-outputs",
+      language: "zh-CN",
+    };
+
+    await page.exposeFunction("__handleToolCall", async (name, args) => {
+      if (name === "get_state") {
+        return {
+          content: [{ type: "text", text: "ok" }],
+          structuredContent: {
+            auth: { status: "logged_in", accountHint: "studio.user@example.com" },
+            account: { email: "studio.user@example.com", credits: 900, recaptchaReady: true, projects: [] },
+            settings: storedSettings,
+            jobs: [],
+            outputDir: "/tmp/flow-outputs",
+          },
+        };
+      }
+      if (name === "flow_list_models") return defaultModelsResponse();
+      if (name === "update_settings") {
+        storedSettings = { ...storedSettings, ...args };
+        return {
+          content: [{ type: "text", text: "ok" }],
+          structuredContent: { ok: true, settings: storedSettings },
+        };
+      }
+      return { content: [{ type: "text", text: "ok" }], structuredContent: { ok: true } };
+    });
+
+    await page.evaluate(() => window.__mountStudio());
+    const frame = page.frameLocator("#studio-frame");
+    const frameHandle = await page.$("#studio-frame");
+    const contentFrame = await frameHandle.contentFrame();
+
+    await frame.locator("#btn-sidebar-settings").click();
+    await frame.locator("#settings-panel-general").waitFor({ state: "visible" });
+
+    const zhCheck = await contentFrame.evaluate(() => {
+      const panel = document.getElementById("settings-panel-general");
+      const input = document.getElementById("cfg-chrome-path");
+      const label = document.querySelector('label[for="cfg-chrome-path"]');
+      return {
+        exists: Boolean(input),
+        labelText: label?.textContent || "",
+        placeholder: input?.getAttribute("placeholder") || "",
+        hasMiddleDot: (panel?.textContent || "").includes("·") || (input?.getAttribute("placeholder") || "").includes("·"),
+      };
+    });
+    assert.equal(zhCheck.exists, true);
+    assert.equal(zhCheck.labelText, "浏览器路径");
+    assert.equal(zhCheck.hasMiddleDot, false);
+
+    // Switch language to English and verify label/placeholder update cleanly
+    await frame.locator("#cfg-language").click();
+    await frame.locator('#cfg-language-menu [data-select-option="en"]').click();
+    await frame.locator("#cfg-chrome-path").fill('  "D:\\Apps\\Chrome\\chrome.exe"  ');
+    await frame.locator("#btn-save-settings").click();
+    await page.waitForTimeout(100);
+
+    assert.equal(storedSettings.chromeExecutablePath, '"D:\\Apps\\Chrome\\chrome.exe"');
+
+    // Reopen Settings modal to verify English label, placeholder, and persisted value
+    await frame.locator("#btn-sidebar-settings").click();
+    await frame.locator("#settings-panel-general").waitFor({ state: "visible" });
+
+    const enCheck = await contentFrame.evaluate(() => {
+      const panel = document.getElementById("settings-panel-general");
+      const input = document.getElementById("cfg-chrome-path");
+      const label = document.querySelector('label[for="cfg-chrome-path"]');
+      return {
+        labelText: label?.textContent || "",
+        placeholder: input?.getAttribute("placeholder") || "",
+        value: input?.value || "",
+        hasMiddleDot: (panel?.textContent || "").includes("·") || (input?.getAttribute("placeholder") || "").includes("·"),
+      };
+    });
+    assert.equal(enCheck.labelText, "Browser Executable Path");
+    assert.equal(enCheck.placeholder, "Leave empty to auto-detect Chrome / Edge / Chromium");
+    assert.equal(enCheck.value, '"D:\\Apps\\Chrome\\chrome.exe"');
+    assert.equal(enCheck.hasMiddleDot, false);
+
+    // Clear cfg-chrome-path and confirm it saves empty string
+    await frame.locator("#cfg-chrome-path").fill("");
+    await frame.locator("#btn-save-settings").click();
+    await page.waitForTimeout(100);
+    assert.equal(storedSettings.chromeExecutablePath, "");
+
+    assert.deepEqual(errors, []);
+    await context.close();
+  });
 });

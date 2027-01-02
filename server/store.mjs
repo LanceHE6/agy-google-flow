@@ -227,6 +227,19 @@ function maskSecretToken(rawToken = "") {
   return `••••${s.slice(-4)}`;
 }
 
+function sanitizeExecutablePathInput(raw) {
+  let s = String(raw ?? "")
+    .replace(/[\u0000-\u001f\u007f]/g, "")
+    .trim();
+  while (
+    s.length >= 2 &&
+    ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'")))
+  ) {
+    s = s.slice(1, -1).trim();
+  }
+  return s.slice(0, 1024).trim();
+}
+
 export class FlowStoreError extends Error {
   constructor(code, message) {
     super(message);
@@ -573,6 +586,7 @@ export class FlowStore {
       settings: {
         flowUrl: DEFAULT_FLOW_URL,
         proxyServer: "",
+        chromeExecutablePath: "",
         defaultMode: "image",
         defaultImageModel: DEFAULT_IMAGE_MODEL,
         defaultVideoModel: DEFAULT_VIDEO_MODEL,
@@ -684,6 +698,10 @@ export class FlowStore {
               })()
             : base.settings.remoteWorkerAllowedGpus,
           outputDir: parsedSettings.outputDir || this.defaultOutputDir,
+          chromeExecutablePath:
+            typeof parsedSettings.chromeExecutablePath === "string"
+              ? sanitizeExecutablePathInput(parsedSettings.chromeExecutablePath)
+              : "",
           autoCheckUpdates:
             parsedSettings.autoCheckUpdates === undefined
               ? true
@@ -1003,6 +1021,9 @@ export class FlowStore {
     }
     if (patch.proxyServer !== undefined) {
       next.proxyServer = String(patch.proxyServer || "").trim();
+    }
+    if (patch.chromeExecutablePath !== undefined) {
+      next.chromeExecutablePath = sanitizeExecutablePathInput(patch.chromeExecutablePath);
     }
     if (patch.defaultMode === "image" || patch.defaultMode === "video") {
       next.defaultMode = patch.defaultMode;

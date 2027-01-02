@@ -79,6 +79,7 @@ export interface RemoteLedgerState {
 export interface StudioSettings {
   flowUrl: string;
   proxyServer: string;
+  chromeExecutablePath?: string;
   defaultMode: JobMode;
   defaultImageModel: string;
   defaultVideoModel: string;
@@ -275,6 +276,7 @@ export interface DraftState {
 export interface DraftSettingsState {
   proxyServer: string;
   flowUrl: string;
+  chromeExecutablePath: string;
   outputDir: string;
   defaultImageModel: string;
   defaultVideoModel: string;

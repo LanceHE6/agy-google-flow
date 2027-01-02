@@ -6,6 +6,7 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { chromium } from "playwright-core";
 
+import { FlowBrowserError } from "../server/browser.mjs";
 import { FlowStoreError } from "../server/store.mjs";
 import {
   extractVideoFrame,
@@ -275,5 +276,49 @@ test("extractVideoKeyframes batch-extracts PNG keyframes by count and explicit t
     assert.ok(byTs.frames[2].timestampSec <= byTs.duration);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("findLocalChromiumExecutable rejects invalid customPath and wraps FlowBrowserError as FlowStoreError", () => {
+  assert.throws(
+    () => findLocalChromiumExecutable({ customPath: "/nonexistent/browser" }),
+    (err) =>
+      err instanceof FlowStoreError &&
+      err.code === "BROWSER_NOT_FOUND" &&
+      err.message.includes("/nonexistent/browser")
+  );
+
+  // Temporarily clear env & Playwright cache path to exercise the fallback wrapper path
+  const prevEnv = {
+    PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH,
+    GOOGLE_FLOW_CHROME_PATH: process.env.GOOGLE_FLOW_CHROME_PATH,
+    PLAYWRIGHT_BROWSERS_PATH: process.env.PLAYWRIGHT_BROWSERS_PATH,
+    LOCALAPPDATA: process.env.LOCALAPPDATA,
+  };
+  const emptyTmp = makeTempDir("flow-empty-cache-");
+  try {
+    delete process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
+    delete process.env.GOOGLE_FLOW_CHROME_PATH;
+    process.env.PLAYWRIGHT_BROWSERS_PATH = emptyTmp;
+    process.env.LOCALAPPDATA = emptyTmp;
+
+    assert.throws(
+      () =>
+        findLocalChromiumExecutable({
+          findChromeFn: () => {
+            throw new FlowBrowserError("BROWSER_NOT_FOUND", "mock missing");
+          },
+        }),
+      (err) =>
+        err instanceof FlowStoreError &&
+        err.code === "BROWSER_NOT_FOUND" &&
+        err.message === "未找到可用的 Chrome/Chromium 可执行文件，无法执行视频截帧。"
+    );
+  } finally {
+    fs.rmSync(emptyTmp, { recursive: true, force: true });
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
   }
 });

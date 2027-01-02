@@ -490,6 +490,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   />
                 </div>
 
+                <div className="field param-span-2">
+                  <label htmlFor="cfg-chrome-path">{t("chromeExecutablePathLabel")}</label>
+                  <input
+                    id="cfg-chrome-path"
+                    type="text"
+                    placeholder={t("chromeExecutablePathPlaceholder")}
+                    value={draftSettings.chromeExecutablePath}
+                    onChange={(e) => onChangeField("chromeExecutablePath", e.target.value)}
+                  />
+                </div>
+
                 <div className="field">
                   <label htmlFor="cfg-browser-mode">{t("browserModeLabel")}</label>
                   <SettingsDropdown

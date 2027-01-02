@@ -22,13 +22,17 @@ import {
   extractProjectsFromUpteDb,
   extractUuidFromText,
   extractVideoStatusFromJwpduf,
+  findChromeExecutable,
   getBatchExecuteRpcError,
   mergeImportedCookies,
+  normalizeExecutablePathInput,
   normalizeMediaUrlForSyncKey,
   normalizeUserAgent,
   parseBatchExecuteResponse,
   parseCookiesInput,
+  parseWindowsRegAppPathOutput,
   resolveEffectiveBrowserMode,
+  resolveExecutableFilePath,
   resolveProxyServer,
   sanitizeErrorMessage,
 } from "../server/browser.mjs";
@@ -3037,5 +3041,343 @@ test("isFlowUploadRpcUrl anchors upload endpoints to Flow/Google hosts and exclu
   assert.equal(
     isFlowUploadRpcUrl("https://other.internal/api/upload", "https://custom-flow.internal/project/1", "", "POST"),
     false
+  );
+});
+
+test("normalizeExecutablePathInput strips whitespace, control chars, and matching outer quotes", () => {
+  assert.equal(normalizeExecutablePathInput("  "), "");
+  assert.equal(
+    normalizeExecutablePathInput('  "C:\\Program Files\\Google\\Chrome\\chrome.exe"  '),
+    "C:\\Program Files\\Google\\Chrome\\chrome.exe"
+  );
+  assert.equal(
+    normalizeExecutablePathInput("'/Applications/Google Chrome.app'"),
+    "/Applications/Google Chrome.app"
+  );
+  assert.equal(
+    normalizeExecutablePathInput('"\'D:\\Browser\\chrome.exe\'"'),
+    "D:\\Browser\\chrome.exe"
+  );
+  assert.equal(
+    normalizeExecutablePathInput("  C:\\bad\u0000\u0007path\r\n\\chrome.exe  "),
+    "C:\\badpath\\chrome.exe"
+  );
+  // Mismatched quotes should be preserved
+  assert.equal(
+    normalizeExecutablePathInput('"C:\\Chrome\\chrome.exe'),
+    '"C:\\Chrome\\chrome.exe'
+  );
+  assert.equal(
+    normalizeExecutablePathInput("'C:\\Chrome\\chrome.exe\""),
+    "'C:\\Chrome\\chrome.exe\""
+  );
+});
+
+test("resolveExecutableFilePath resolves direct files, Windows dirs, and macOS .app bundles", () => {
+  const mkStatSync = (files, dirs) => (p) => {
+    if (files.has(p)) return { isFile: () => true, isDirectory: () => false };
+    const dirKey = String(p).replace(/[\\/]+$/, "");
+    if (dirs.has(p) || dirs.has(dirKey)) return { isFile: () => false, isDirectory: () => true };
+    const err = new Error(`ENOENT: ${p}`);
+    err.code = "ENOENT";
+    throw err;
+  };
+
+  const winStat = mkStatSync(
+    new Set([
+      "D:\\Apps\\Chrome\\chrome.exe",
+      "D:\\Apps\\EdgeDir\\msedge.exe",
+    ]),
+    new Set(["D:\\Apps\\Chrome", "D:\\Apps\\EdgeDir", "D:\\Apps\\EmptyDir"])
+  );
+  assert.equal(
+    resolveExecutableFilePath('"D:\\Apps\\Chrome\\chrome.exe"', {
+      platform: "win32",
+      statSync: winStat,
+    }),
+    "D:\\Apps\\Chrome\\chrome.exe"
+  );
+  assert.equal(
+    resolveExecutableFilePath("D:\\Apps\\Chrome", { platform: "win32", statSync: winStat }),
+    "D:\\Apps\\Chrome\\chrome.exe"
+  );
+  assert.equal(
+    resolveExecutableFilePath("D:\\Apps\\EdgeDir", { platform: "win32", statSync: winStat }),
+    "D:\\Apps\\EdgeDir\\msedge.exe"
+  );
+  assert.equal(
+    resolveExecutableFilePath("D:\\Apps\\EmptyDir", { platform: "win32", statSync: winStat }),
+    ""
+  );
+  assert.equal(
+    resolveExecutableFilePath("D:\\Apps\\Missing\\chrome.exe", {
+      platform: "win32",
+      statSync: winStat,
+    }),
+    ""
+  );
+
+  const macStat = mkStatSync(
+    new Set([
+      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+      "/Applications/CustomBrowser.app/Contents/MacOS/Chromium",
+    ]),
+    new Set(["/Applications/Google Chrome.app", "/Applications/CustomBrowser.app"])
+  );
+  assert.equal(
+    resolveExecutableFilePath("/Applications/Google Chrome.app", {
+      platform: "darwin",
+      statSync: macStat,
+    }),
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+  );
+  assert.equal(
+    resolveExecutableFilePath("/Applications/Google Chrome.app/", {
+      platform: "darwin",
+      statSync: macStat,
+    }),
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+  );
+  assert.equal(
+    resolveExecutableFilePath("/Applications/CustomBrowser.app", {
+      platform: "darwin",
+      statSync: macStat,
+    }),
+    "/Applications/CustomBrowser.app/Contents/MacOS/Chromium"
+  );
+});
+
+test("parseWindowsRegAppPathOutput parses English, localized, REG_EXPAND_SZ, quoted, and unset values", () => {
+  assert.equal(
+    parseWindowsRegAppPathOutput(
+      [
+        "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\chrome.exe",
+        '    (Default)    REG_SZ    "D:\\PortableChrome\\chrome.exe"',
+        "",
+      ].join("\r\n")
+    ),
+    "D:\\PortableChrome\\chrome.exe"
+  );
+  assert.equal(
+    parseWindowsRegAppPathOutput(
+      "HKEY_CURRENT_USER\\SOFTWARE\\...\r\n    (默认)    REG_SZ    D:\\Apps\\Edge\\msedge.exe\r\n"
+    ),
+    "D:\\Apps\\Edge\\msedge.exe"
+  );
+  assert.equal(
+    parseWindowsRegAppPathOutput(
+      "    (Default)    REG_EXPAND_SZ    C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe"
+    ),
+    "C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe"
+  );
+  assert.equal(
+    parseWindowsRegAppPathOutput(
+      '    (Default)    REG_EXPAND_SZ    "%localappdata%\\Google\\Chrome\\Application\\chrome.exe"',
+      { LOCALAPPDATA: "C:\\Users\\Alice\\AppData\\Local" }
+    ),
+    "C:\\Users\\Alice\\AppData\\Local\\Google\\Chrome\\Application\\chrome.exe"
+  );
+  assert.equal(
+    parseWindowsRegAppPathOutput(
+      "    (Default)    REG_EXPAND_SZ    %UNKNOWN_VAR%\\chrome.exe",
+      { LOCALAPPDATA: "C:\\Users\\Alice\\AppData\\Local" }
+    ),
+    "%UNKNOWN_VAR%\\chrome.exe"
+  );
+  assert.equal(
+    parseWindowsRegAppPathOutput("    (Default)    REG_EXPAND_SZ    (value not set)"),
+    ""
+  );
+  assert.equal(
+    parseWindowsRegAppPathOutput("    (Default)    REG_SZ    (value not set)"),
+    ""
+  );
+  assert.equal(
+    parseWindowsRegAppPathOutput("    (默认)    REG_SZ    (数值未设置)"),
+    ""
+  );
+  assert.equal(parseWindowsRegAppPathOutput(""), "");
+});
+
+test("findChromeExecutable handles customPath, env vars, Registry, where.exe, Linux fallbacks, PLAYWRIGHT_BROWSERS_PATH, and missing error", () => {
+  const mkStatSync = (files, dirs = new Set()) => (p) => {
+    if (files.has(p)) return { isFile: () => true, isDirectory: () => false };
+    if (dirs.has(p)) return { isFile: () => false, isDirectory: () => true };
+    const err = new Error(`ENOENT: ${p}`);
+    err.code = "ENOENT";
+    throw err;
+  };
+  const noopExec = () => {
+    throw new Error("not found");
+  };
+  const noopReaddir = () => {
+    throw new Error("ENOENT");
+  };
+
+  // 1. Valid customPath (quoted directory) takes precedence over env vars
+  assert.equal(
+    findChromeExecutable({
+      customPath: '"D:\\CustomDir"',
+      env: { GOOGLE_FLOW_CHROME_PATH: "C:\\Env\\chrome.exe" },
+      platform: "win32",
+      statSync: mkStatSync(
+        new Set(["D:\\CustomDir\\chrome.exe", "C:\\Env\\chrome.exe"]),
+        new Set(["D:\\CustomDir"])
+      ),
+      readdirSync: noopReaddir,
+      execFileSyncFn: noopExec,
+    }),
+    "D:\\CustomDir\\chrome.exe"
+  );
+
+  // 2. Invalid customPath throws BROWSER_NOT_FOUND immediately without falling through
+  assert.throws(
+    () =>
+      findChromeExecutable({
+        customPath: "D:\\DoesNotExist\\chrome.exe",
+        env: { GOOGLE_FLOW_CHROME_PATH: "C:\\Env\\chrome.exe" },
+        platform: "win32",
+        statSync: mkStatSync(new Set(["C:\\Env\\chrome.exe"])),
+        readdirSync: noopReaddir,
+        execFileSyncFn: noopExec,
+      }),
+    (err) =>
+      err instanceof FlowBrowserError &&
+      err.code === "BROWSER_NOT_FOUND" &&
+      err.message.includes("D:\\DoesNotExist\\chrome.exe")
+  );
+
+  // 3. Env vars: GOOGLE_FLOW_CHROME_PATH and PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH
+  assert.equal(
+    findChromeExecutable({
+      env: {
+        GOOGLE_FLOW_CHROME_PATH: "",
+        PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH: '"/opt/pw/chrome"',
+      },
+      platform: "linux",
+      statSync: mkStatSync(new Set(["/opt/pw/chrome"])),
+      readdirSync: noopReaddir,
+      execFileSyncFn: noopExec,
+    }),
+    "/opt/pw/chrome"
+  );
+
+  // 4. Windows Registry App Paths fallback
+  assert.equal(
+    findChromeExecutable({
+      env: {},
+      platform: "win32",
+      statSync: mkStatSync(new Set(["D:\\PortableChrome\\chrome.exe"])),
+      readdirSync: noopReaddir,
+      execFileSyncFn: (cmd, args) => {
+        if (cmd === "reg" && args[1]?.endsWith("App Paths\\chrome.exe")) {
+          return 'HKEY_LOCAL_MACHINE\\...\r\n    (默认)    REG_SZ    "D:\\PortableChrome\\chrome.exe"\r\n';
+        }
+        throw new Error("missing");
+      },
+    }),
+    "D:\\PortableChrome\\chrome.exe"
+  );
+
+  // 5. Windows where.exe fallback
+  assert.equal(
+    findChromeExecutable({
+      env: {},
+      platform: "win32",
+      statSync: mkStatSync(new Set(["E:\\Tools\\brave.exe"])),
+      readdirSync: noopReaddir,
+      execFileSyncFn: (cmd, args) => {
+        if (cmd === "where.exe" && args[0] === "brave") {
+          return "E:\\Tools\\brave.exe\r\n";
+        }
+        throw new Error("missing");
+      },
+    }),
+    "E:\\Tools\\brave.exe"
+  );
+
+  // 6. Linux absolute path fallback when `which` fails
+  assert.equal(
+    findChromeExecutable({
+      env: {},
+      platform: "linux",
+      statSync: mkStatSync(new Set(["/usr/bin/brave-browser"])),
+      readdirSync: noopReaddir,
+      execFileSyncFn: noopExec,
+    }),
+    "/usr/bin/brave-browser"
+  );
+
+  // 7. PLAYWRIGHT_BROWSERS_PATH multi-segment quoted cache dirs + numeric revision sorting (1200 > 999)
+  assert.equal(
+    findChromeExecutable({
+      env: { PLAYWRIGHT_BROWSERS_PATH: '"/custom/a":"/custom/b"' },
+      platform: "linux",
+      statSync: mkStatSync(
+        new Set([
+          "/custom/b/chromium-999/chrome-linux64/chrome",
+          "/custom/b/chromium-1200/chrome-linux64/chrome",
+        ])
+      ),
+      readdirSync: (dir) => {
+        if (dir === "/custom/b") return ["chromium-999", "chromium-1200"];
+        throw new Error("ENOENT");
+      },
+      execFileSyncFn: noopExec,
+    }),
+    "/custom/b/chromium-1200/chrome-linux64/chrome"
+  );
+  assert.equal(
+    findChromeExecutable({
+      env: { PLAYWRIGHT_BROWSERS_PATH: '"D:\\a";"D:\\b"' },
+      platform: "win32",
+      statSync: mkStatSync(
+        new Set([
+          "D:\\b\\chromium-999\\chrome-win64\\chrome.exe",
+          "D:\\b\\chromium-1200\\chrome-win64\\chrome.exe",
+        ])
+      ),
+      readdirSync: (dir) => {
+        if (dir === "D:\\b") return ["chromium-999", "chromium-1200"];
+        throw new Error("ENOENT");
+      },
+      execFileSyncFn: noopExec,
+    }),
+    "D:\\b\\chromium-1200\\chrome-win64\\chrome.exe"
+  );
+  // Windows Registry REG_EXPAND_SZ expansion passes env through
+  assert.equal(
+    findChromeExecutable({
+      env: { LOCALAPPDATA: "C:\\Users\\Bob\\AppData\\Local" },
+      platform: "win32",
+      statSync: mkStatSync(
+        new Set(["C:\\Users\\Bob\\AppData\\Local\\Portable\\chrome.exe"])
+      ),
+      readdirSync: noopReaddir,
+      execFileSyncFn: (cmd, args) => {
+        if (cmd === "reg" && args[1]?.endsWith("App Paths\\chrome.exe")) {
+          return '    (Default)    REG_EXPAND_SZ    "%localappdata%\\Portable\\chrome.exe"\r\n';
+        }
+        throw new Error("missing");
+      },
+    }),
+    "C:\\Users\\Bob\\AppData\\Local\\Portable\\chrome.exe"
+  );
+
+  // 8. Missing everywhere throws actionable BROWSER_NOT_FOUND
+  assert.throws(
+    () =>
+      findChromeExecutable({
+        env: {},
+        platform: "win32",
+        statSync: mkStatSync(new Set()),
+        readdirSync: noopReaddir,
+        execFileSyncFn: noopExec,
+      }),
+    (err) =>
+      err instanceof FlowBrowserError &&
+      err.code === "BROWSER_NOT_FOUND" &&
+      err.message.includes("设置 → 通用 → 浏览器路径") &&
+      err.message.includes("GOOGLE_FLOW_CHROME_PATH")
   );
 });
